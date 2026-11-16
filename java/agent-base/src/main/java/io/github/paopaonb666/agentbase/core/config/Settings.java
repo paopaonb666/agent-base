@@ -231,8 +231,14 @@ public final class Settings {
 
     /** 工具池与工具库配置节：env 前缀 {@code TOOLKIT_} / {@code TOOL_}。 */
     public static final class ToolkitSettings {
-        /** 要装配进共享池的基座内置工具名。 */
-        public List<String> enabled = List.of("current_time", "calculator", "json_query");
+        /**
+         * 要装配进共享池的基座内置工具名。GUI 验收三轮 R3-D5：默认名单纳入
+         * web_search——用户配好 TAVILY_API_KEY + SEARCH_ENGINE_PRIORITY 后
+         * 联网搜索应开箱可用（此前引擎配置与工具装配两处解耦，忘配后者时
+         * 搜索静默缺席且无启动告警）。未配 key 的部署由 Toolkits 装配期
+         * 跳过（available() 检测 + WARN），不再启动失败。
+         */
+        public List<String> enabled = List.of("current_time", "calculator", "json_query", "web_search");
         /** 每次工具执行的挂钟时间预算，由池的包装器强制执行。 */
         public double timeoutSeconds = 30.0;
         /** 工具调用审计（M5）：每条调用落 tool_call_records 表。 */

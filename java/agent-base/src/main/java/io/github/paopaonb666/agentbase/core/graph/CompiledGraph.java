@@ -351,9 +351,18 @@ public final class CompiledGraph {
                 // A-#26 审批暂停：状态带 pending_approval 标记落盘——悬挂
                 // tool_calls 有意保留（剥除守卫跳过），终态 PAUSED（wire
                 // "paused"，additive 值）；审批端点按 call_id 决策后续跑。
-                state.apply(Map.of("pending_approval", Map.of(
-                        "resume_node", pause.resumeNode(),
-                        "detail", pause.detail())));
+                // GUI 验收三轮 R3-D1/D2：标记带来源图名（resume 路由据此前
+                // 进选对图——auto 分流线程快照在请求模块命名空间、节点属于
+                // planner 图）与待审批调用明细（execute 子任务内暂停时快照
+                // 尾无悬挂 tool_calls，审批端点与 GUI 凭明细校验/渲染）。
+                Map<String, Object> marker = new java.util.LinkedHashMap<>();
+                marker.put("resume_node", pause.resumeNode());
+                marker.put("detail", pause.detail());
+                marker.put("graph", name);
+                if (pause.calls() != null) {
+                    marker.put("calls", pause.calls());
+                }
+                state.apply(Map.of("pending_approval", marker));
                 persistState(config, state);
                 if (sink != null) {
                     sink.accept(new Events.StepEvent("approval", "running", pause.detail()));
@@ -387,6 +396,16 @@ public final class CompiledGraph {
             } else if (state.extra().containsKey("pending_approval")) {
                 // A-#62：计划产出后暂停（tasks 已随 update 进状态并落盘），
                 // 等审批端点决定后以 entryOverride=resume_node 续跑。
+                // GUI 验收三轮 R3-D1：marker 统一补来源图名（节点写入方不
+                // 感知图身份；resume 路由据此选对图——auto 分流线程的快照
+                // 在请求模块命名空间、节点属于 planner 图）。
+                if (state.extra().get("pending_approval") instanceof Map<?, ?> pendingMarker
+                        && !pendingMarker.containsKey("graph")) {
+                    Map<String, Object> enriched = new java.util.LinkedHashMap<>();
+                    pendingMarker.forEach((k, v) -> enriched.put(String.valueOf(k), v));
+                    enriched.put("graph", name);
+                    state.extra().put("pending_approval", enriched);
+                }
                 persistState(config, state);
                 if (sink != null) {
                     sink.accept(new Events.StepEvent("approval", "running",

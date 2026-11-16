@@ -812,25 +812,33 @@ public class AgentsRoutes {
             throw new HttpError(400, ErrorCode.BAD_REQUEST,
                     "该运行已正常完成，无需恢复；请发起新一轮对话");
         }
+        // 先按请求模块图读快照（同一 checkpointer，命名空间由 fullThreadId
+        // 决定、与图实例无关）；auto 分流（GUI 验收三轮 R3-D1）的计划暂停
+        // 快照在请求模块命名空间、但 resume_node 属于 planner 图——按标记
+        // 的来源图名选执行图，否则 chat 图拒绝 execute 节点（ISE，批准即崩）。
+        RunConfig config = new RunConfig(fullThreadId, userId,
+                runtime.settings().agentRecursionLimit);
+        GraphState snapshot = graphOr404(module).getState(config);
+        String entryOverride = null;
         CompiledGraph graph = graphOr404(module);
+        if (snapshot != null
+                && snapshot.extra().get("pending_approval") instanceof Map<?, ?> pending) {
+            entryOverride = String.valueOf(pending.get("resume_node"));
+            if (pending.get("graph") instanceof String graphName
+                    && runtime.modules().containsKey(graphName)) {
+                graph = graphOr404(graphName);
+            }
+        }
         // 在途 run → 409（权威判定在图执行的 tryLock，探针提前报错——与
-        // invoke 同哲学：SSE 开始后只能以 error 事件收口）。
+        // invoke 同哲学：SSE 开始后只能以 error 事件收口）。busy 探针在选
+        // 定的执行图上做（图实例各自持锁）。
         if (graph.isThreadBusy(fullThreadId)) {
             response.setHeader("Retry-After", "5");
             throw new HttpError(409, ErrorCode.THREAD_BUSY, "线程忙：该 thread 已有进行中的对话（" + threadId
                     + "），请等待当前轮完成或稍后重试");
         }
-        RunConfig config = new RunConfig(fullThreadId, userId,
-                runtime.settings().agentRecursionLimit);
-        // A-#26：审批暂停快照带 resume_node——续跑从该节点（tools/execute）
-        // 继续，不重跑入口（被中断的 chat 轮不重新生成）。
-        String entryOverride = null;
-        GraphState snapshot = graph.getState(config);
-        if (snapshot != null
-                && snapshot.extra().get("pending_approval") instanceof Map<?, ?> pending) {
-            entryOverride = String.valueOf(pending.get("resume_node"));
-        }
         // 空输入续跑：快照即全部上下文（startStream 的空标题回退 userThreadId）。
+        // threadId/身份维持请求模块（决策 5——线程命名空间不变，仅执行图切换）。
         return startStream(graph, List.of(), java.util.Map.of(),
                 new RunConfig(fullThreadId, userId, runtime.settings().agentRecursionLimit,
                         entryOverride),
@@ -873,10 +881,13 @@ public class AgentsRoutes {
         CompiledGraph graph = graphOr404(module);
         GraphState snapshot = graph.getState(new RunConfig(fullThreadId, userId,
                 runtime.settings().agentRecursionLimit));
-        // call_id 校验：工具审批须在暂停快照的悬挂 tool_calls 里；计划审批
-        // （A-#62）用保留键 "plan"（pending detail=plan）。两者都走 404
-        // 掩蔽（不给枚举通道）。
+        // call_id 校验：工具审批须在暂停快照的悬挂 tool_calls 里，或在
+        // pending_approval 标记的 calls 明细里（GUI 验收三轮 R3-D2——
+        // planner execute 子任务内的暂停，快照尾无悬挂 tool_calls，明细
+        // 随标记落盘）；计划审批（A-#62）用保留键 "plan"（pending
+        // detail=plan）。两者都走 404 掩蔽（不给枚举通道）。
         boolean known = false;
+        String knownToolName = null;
         Object pendingRaw = snapshot == null ? null : snapshot.extra().get("pending_approval");
         boolean planPending = pendingRaw instanceof Map<?, ?> pending
                 && "plan".equals(String.valueOf(pending.get("detail")));
@@ -890,16 +901,31 @@ public class AgentsRoutes {
                         : ai.toolExecutionRequests()) {
                     if (callId.equals(request.id())) {
                         known = true;
+                        knownToolName = request.name();
                         break;
                     }
+                }
+            }
+        }
+        if (!known && pendingRaw instanceof Map<?, ?> pending
+                && pending.get("calls") instanceof List<?> calls) {
+            for (Object call : calls) {
+                if (call instanceof Map<?, ?> callMap
+                        && callId.equals(String.valueOf(callMap.get("id")))) {
+                    known = true;
+                    knownToolName = String.valueOf(callMap.get("name"));
+                    break;
                 }
             }
         }
         if (!known) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "未知 call_id（不在待审批清单）");
         }
-        io.github.paopaonb666.agentbase.core.tools.ApprovalLedger.record(
-                fullThreadId, callId, "approve".equals(decisionRaw));
+        // R3-D2：落账带工具名（byTool 副索引）——execute 子任务重跑重新生
+        // 成 provider call_id 时，门判定按工具名延续本决定，批准/拒绝一次
+        // 即生效（不产生二段式审批）。
+        io.github.paopaonb666.agentbase.core.tools.ApprovalLedger.recordWithTool(
+                fullThreadId, callId, knownToolName, "approve".equals(decisionRaw));
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("thread_id", threadId);
         out.put("call_id", callId);
@@ -1009,15 +1035,27 @@ public class AgentsRoutes {
      * 历史消息不可见，此端点是前端恢复暂停线程时唯一的权威来源。
      */
     private boolean planPendingApproval(String fullThreadId, String userId) {
+        Map<?, ?> marker = pendingMarker(fullThreadId, userId);
+        return marker != null && "plan".equals(String.valueOf(marker.get("detail")));
+    }
+
+    /**
+     * 暂停线程的 pending_approval 标记（R3-D2）：null=无暂停/非属主。此前
+     * 只有 detail=plan 的布尔判定——planner execute 子任务内撞工具门的暂停
+     * （detail=pending_calls=…，快照尾无悬挂 tool_calls）对前端不可发现，
+     * 审批三路死锁。线程命名空间与图实例无关（同一 checkpointer）。
+     */
+    private Map<?, ?> pendingMarker(String fullThreadId, String userId) {
         RunRegistry.LastRun last = RunRegistry.lastRun(fullThreadId);
         if (last == null || !"paused".equals(last.termination())) {
-            return false;
+            return null;
         }
         GraphState snapshot = runtime.graph("planner")
                 .getState(new RunConfig(fullThreadId, userId, runtime.settings().agentRecursionLimit));
         return snapshot != null
                 && snapshot.extra().get("pending_approval") instanceof Map<?, ?> pending
-                && "plan".equals(String.valueOf(pending.get("detail")));
+                ? pending
+                : null;
     }
 
     // ── DELETE /{module}/threads/{thread_id}：级联删除 ───────────────────

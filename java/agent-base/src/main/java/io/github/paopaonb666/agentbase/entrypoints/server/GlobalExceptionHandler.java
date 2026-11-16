@@ -59,6 +59,18 @@ public class GlobalExceptionHandler {
                 .body(Map.of("detail", "文件超出大小上限", "code", ErrorCode.BAD_REQUEST.wire()));
     }
 
+    @ExceptionHandler(org.springframework.web.servlet.resource.NoResourceFoundException.class)
+    public ResponseEntity<Map<String, Object>> noResource(
+            org.springframework.web.servlet.resource.NoResourceFoundException e) {
+        // GUI 验收三轮 R3-D4：Spring 6.1 把未映射路径包装成
+        // NoResourceFoundException 抛出——此前落入下方 Exception.class
+        // catch-all 变成 500+ERROR 日志（客户端打错路径即触发告警噪音，
+        // 监控语义失真）。FastAPI 对未知路径返回 404，这里对齐。
+        return ResponseEntity.status(404).body(Map.of(
+                "detail", "路径不存在：" + e.getResourcePath(),
+                "code", ErrorCode.NOT_FOUND.wire()));
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> internal(Exception e) {
         LOG.error("server: unhandled exception", e);

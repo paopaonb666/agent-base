@@ -3,8 +3,11 @@ package io.github.paopaonb666.agentbase.core.graphs;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import io.github.paopaonb666.agentbase.core.tools.ApprovalLedger;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -17,6 +20,14 @@ import java.util.Set;
  * ；有决定的请求按 {@link #hintText} 分桶：APPROVED → 正常执行（null）、
  * REJECTED/EXPIRED → 回喂提示文本不执行（循环拦截槽位同型）。决定被消费
  * （执行或回喂）后清账本。
+ *
+ * <p>GUI 验收三轮 R3-D2：新增 {@link #evaluate}——除 detail 摘要外同时
+ * 返回待审批调用的 id/name 明细，随 PauseForApprovalException 落盘进
+ * pending_approval 标记：此前 execute 子任务内的暂停只有摘要、调用 id
+ * 不可发现，审批三路死锁（GUI 死卡/approve 404/resume 无限环）。判定与
+ * 回喂均带「同线程+同工具名」决定回退——execute 子任务重跑会重新生成
+ * provider call_id，按工具名延续既有决定，批准/拒绝一次即生效（不产生
+ * 「批准→resume→重生成→再暂停」的二段式审批）。
  */
 public final class ToolApprovalGate {
 
@@ -37,19 +48,25 @@ public final class ToolApprovalGate {
         return dangerous.contains(name);
     }
 
+    /** 暂停判定结果：detail 摘要 + 待审批调用明细（id/name）。 */
+    public record PauseDecision(String detail, List<Map<String, Object>> calls) {
+    }
+
     /**
-     * 暂停判定：任一请求命中名单且无有效决定（ABSENT——EXPIRED 视同已
-     * 拒绝，不暂停）→ 返回暂停 detail（pending_calls=N;tools=a|b），否则
+     * 暂停判定（全量形态）：任一请求命中名单且无有效决定（ABSENT——
+     * EXPIRED 视同已拒绝，不暂停）→ 返回 detail + 待审批调用明细，否则
      * null。判定在<b>任何执行之前</b>：一个未决调用即整批暂停（无副作用的
      * 调用也不跑——避免「批一半」的不可回退状态）。
      */
-    public static String pauseReason(List<ToolExecutionRequest> requests, Set<String> dangerous,
-                                     String threadId, long ttlSeconds) {
+    public static PauseDecision evaluate(List<ToolExecutionRequest> requests,
+                                         Set<String> dangerous, String threadId,
+                                         long ttlSeconds) {
         if (dangerous.isEmpty()) {
             return null;
         }
         int pending = 0;
         StringBuilder names = new StringBuilder();
+        List<Map<String, Object>> calls = new ArrayList<>();
         for (ToolExecutionRequest request : requests) {
             if (!isDangerous(request, dangerous)) {
                 continue;
@@ -57,24 +74,54 @@ public final class ToolApprovalGate {
             // 判定不消费（D6）：EXPIRED 记录留待同一次门判定里 hintText
             // 消费——否则回喂文本落到 ABSENT 分支（「缺少审批决定」冒充
             // 「审批已超时」，模型收到错误归因）。
-            ApprovalLedger.Status status =
-                    ApprovalLedger.status(threadId, request.id(), ttlSeconds, false);
+            ApprovalLedger.Status status = statusOf(request, dangerous, threadId, ttlSeconds);
             if (status == ApprovalLedger.Status.ABSENT) {
                 pending++;
                 if (names.length() > 0) {
                     names.append('|');
                 }
                 names.append(request.name() == null ? "" : request.name());
+                Map<String, Object> call = new LinkedHashMap<>();
+                call.put("id", request.id() == null ? "" : request.id());
+                call.put("name", request.name() == null ? "" : request.name());
+                calls.add(call);
             }
         }
         return pending == 0 ? null
-                : "pending_calls=" + pending + ";tools=" + names;
+                : new PauseDecision("pending_calls=" + pending + ";tools=" + names, calls);
+    }
+
+    /**
+     * 暂停判定（兼容形态）：只返回 detail 摘要（既有调用方逐字节兼容）。
+     */
+    public static String pauseReason(List<ToolExecutionRequest> requests, Set<String> dangerous,
+                                     String threadId, long ttlSeconds) {
+        PauseDecision decision = evaluate(requests, dangerous, threadId, ttlSeconds);
+        return decision == null ? null : decision.detail();
+    }
+
+    /**
+     * 单请求决定状态（R3-D2）：call_id 精确匹配优先；ABSENT 时回退「同
+     * 线程 + 同工具名」的最近决定——execute 子任务重跑（含 resume 续跑）
+     * 会重新生成 provider call_id，按工具名延续既有批准/拒绝，避免二段式
+     * 审批。判定不消费（D6 同理）。
+     */
+    private static ApprovalLedger.Status statusOf(ToolExecutionRequest request,
+                                                  Set<String> dangerous, String threadId,
+                                                  long ttlSeconds) {
+        ApprovalLedger.Status status =
+                ApprovalLedger.status(threadId, request.id(), ttlSeconds, false);
+        if (status != ApprovalLedger.Status.ABSENT) {
+            return status;
+        }
+        return ApprovalLedger.decisionForTool(threadId, request.name(), ttlSeconds, false);
     }
 
     /**
      * 决定分桶（在 {@link #pauseReason} 通过后逐请求调用）：APPROVED →
      * null（照常执行）；REJECTED → 拒绝提示；EXPIRED → 超时提示——两种
-     * 提示都清账本并回喂（循环拦截槽位同型：配对完整、协议安全）。
+     * 提示都清账本并回喂（循环拦截槽位同型：配对完整、协议安全）。回退查
+     * 询与判定同口径（byTool），决定消费照旧精确清 call_id 键。
      */
     public static String hintText(ToolExecutionRequest request, Set<String> dangerous,
                                   String threadId, long ttlSeconds) {
@@ -82,7 +129,7 @@ public final class ToolApprovalGate {
             return null;
         }
         String callId = request.id();
-        ApprovalLedger.Status status = ApprovalLedger.status(threadId, callId, ttlSeconds);
+        ApprovalLedger.Status status = statusOf(request, dangerous, threadId, ttlSeconds);
         switch (status) {
             case APPROVED -> {
                 return null;

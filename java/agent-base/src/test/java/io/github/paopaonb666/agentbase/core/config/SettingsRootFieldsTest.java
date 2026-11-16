@@ -123,8 +123,9 @@ class SettingsRootFieldsTest {
                 "ENV", "development",
                 "TOOLKIT_ENABLED", "python_repl"), null);
         assertEquals(List.of("python_repl"), s.toolkit.enabled);
-        // 默认 enabled 通过。
-        assertEquals(List.of("current_time", "calculator", "json_query"),
+        // 默认 enabled 通过（GUI 验收三轮 R3-D5 起 web_search 在默认名单，
+        // 引擎缺席由装配期降级为跳过 + WARN，不影响名单本身）。
+        assertEquals(List.of("current_time", "calculator", "json_query", "web_search"),
                 Settings.load(Map.of("ENV", "development"), null).toolkit.enabled);
     }
 
