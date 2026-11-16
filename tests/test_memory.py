@@ -131,11 +131,13 @@ async def test_mysql_backend_builds_and_probes() -> None:
     except Exception as exc:
         pytest.skip(f"MySQL 不可用：{exc}")
 
-    # 测试库名用固定字面量：DDL 标识符无法参数绑定，动态库名会让 SQL 退化为
-    # 字符串拼装（静态扫描拦截）；串行测试 + IF NOT EXISTS/IF EXISTS 语义等价。
-    db = "agent_base_test"
+    # DDL 标识符无法参数化：固定库名字面量（无拼接面），残留由 DROP 回收。
+    db = "agent_base_checkpointer_test"
     async with conn.cursor() as cur:
-        await cur.execute("CREATE DATABASE IF NOT EXISTS `agent_base_test` CHARACTER SET utf8mb4")
+        await cur.execute("DROP DATABASE IF EXISTS `agent_base_checkpointer_test`")
+        await cur.execute(
+            "CREATE DATABASE `agent_base_checkpointer_test` CHARACTER SET utf8mb4"
+        )
     conn.close()
 
     saver = None
@@ -159,5 +161,5 @@ async def test_mysql_backend_builds_and_probes() -> None:
             host=host, port=port, user=user, password=password, autocommit=True
         )
         async with cleanup.cursor() as cur:
-            await cur.execute("DROP DATABASE IF EXISTS `agent_base_test`")
+            await cur.execute("DROP DATABASE IF EXISTS `agent_base_checkpointer_test`")
         cleanup.close()

@@ -26,6 +26,10 @@ from agent_base.extensions.costmeter import (
 
 _SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
+# 集成测试库名：DDL 标识符无法参数化，用固定字面量（无拼接面）；崩溃
+# 残留由用例开头的 DROP IF EXISTS 回收。
+_COST_TEST_DB = "agent_base_cost_test"
+
 
 def _settings(**overrides: object) -> Settings:
     defaults: dict[str, object] = {"llm_api_key": "sk-test"}
@@ -522,14 +526,11 @@ async def test_mysql_ledger_roundtrip() -> None:
     except Exception as exc:
         pytest.skip(f"MySQL 不可用：{exc}")
 
-    # 测试库名用固定字面量：DDL 标识符无法参数绑定，动态库名会让 SQL 退化为
-    # 字符串拼装（静态扫描拦截）；串行测试 + IF NOT EXISTS/IF EXISTS 语义等价。
-    db = "agent_base_cost_test"
     async with conn.cursor() as cur:
-        await cur.execute(
-            "CREATE DATABASE IF NOT EXISTS `agent_base_cost_test` CHARACTER SET utf8mb4"
-        )
+        await cur.execute("DROP DATABASE IF EXISTS `agent_base_cost_test`")
+        await cur.execute("CREATE DATABASE `agent_base_cost_test` CHARACTER SET utf8mb4")
     conn.close()
+    db = _COST_TEST_DB
 
     settings = _settings(
         checkpointer_backend="mysql",
