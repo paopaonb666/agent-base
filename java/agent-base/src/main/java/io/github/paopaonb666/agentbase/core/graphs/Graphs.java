@@ -145,11 +145,14 @@ public final class Graphs {
                         loopExecutable.add(requests.get(i));
                     }
                 }
-                String pauseReason = ToolApprovalGate.pauseReason(
+                ToolApprovalGate.PauseDecision pauseDecision = ToolApprovalGate.evaluate(
                         loopExecutable, approvalList, threadId, approvalTtl);
-                if (pauseReason != null) {
+                if (pauseDecision != null) {
+                    // R3-D2：待审批调用明细随暂停落盘（审批端点按明细校验
+                    // call_id、GUI 渲染逐调用按钮——tools 节点暂停的历史尾
+                    // 本有悬挂 tool_calls，明细是冗余保险而非缺口）。
                     throw new io.github.paopaonb666.agentbase.core.graph.PauseForApprovalException(
-                            "tools", pauseReason);
+                            "tools", pauseDecision.detail(), pauseDecision.calls());
                 }
                 String[] approvalHints = new String[requests.size()];
                 List<ToolExecutionRequest> approvable = new ArrayList<>();

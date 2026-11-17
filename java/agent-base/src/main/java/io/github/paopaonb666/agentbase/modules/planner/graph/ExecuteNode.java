@@ -166,12 +166,16 @@ public final class ExecuteNode {
                         loopExecutable.add(toolCalls.get(i));
                     }
                 }
-                String pauseReason = io.github.paopaonb666.agentbase.core.graphs.ToolApprovalGate
-                        .pauseReason(loopExecutable, approvalList,
+                io.github.paopaonb666.agentbase.core.graphs.ToolApprovalGate.PauseDecision pauseDecision =
+                        io.github.paopaonb666.agentbase.core.graphs.ToolApprovalGate.evaluate(
+                                loopExecutable, approvalList,
                                 nodeCtx.config().threadId(), approvalTtl);
-                if (pauseReason != null) {
+                if (pauseDecision != null) {
+                    // GUI 验收三轮 R3-D2：execute 子任务内的暂停，快照尾无悬
+                    // 挂 tool_calls（子任务转写私有）——调用明细必须随暂停标
+                    // 记落盘，否则审批端点 404、GUI 死卡、resume 无限环。
                     throw new io.github.paopaonb666.agentbase.core.graph.PauseForApprovalException(
-                            "execute", pauseReason);
+                            "execute", pauseDecision.detail(), pauseDecision.calls());
                 }
                 if (anyIntercepted) {
                     // 达阈值：被拦截的请求不执行、回喂提示 ToolMessage（配对
