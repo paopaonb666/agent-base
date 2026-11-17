@@ -74,6 +74,23 @@ class GlobalExceptionHandlerTest {
     }
 
     @Test
+    void noResourceFoundMapsTo404Not500() {
+        // GUI 验收三轮 R3-D4：Spring 6.1 把未映射路径包装成
+        // NoResourceFoundException——此前落 Exception.class catch-all 变
+        // 500+ERROR 日志（客户端打错路径即触发告警噪音，二轮曾把未知路径
+        // 500 误判为 /v1/threads 内部错误）。对齐 FastAPI 的 404 语义。
+        org.springframework.web.servlet.resource.NoResourceFoundException e =
+                new org.springframework.web.servlet.resource.NoResourceFoundException(
+                        org.springframework.http.HttpMethod.GET, "v1/costs/total");
+        ResponseEntity<Map<String, Object>> response = handler.noResource(e);
+        assertEquals(HttpStatus.NOT_FOUND, response.getStatusCode());
+        Map<String, Object> body = bodyOf(response);
+        assertEquals("not_found", body.get("code"));
+        assertTrue(String.valueOf(body.get("detail")).contains("v1/costs/total"),
+                "detail 应带路径线索: " + body.get("detail"));
+    }
+
+    @Test
     void errorCodeWireValuesCoverTheClosedSet() {
         // 封闭枚举的 wire 值锁定（前端按字面量匹配）。
         for (String wire : List.of("rate_limited", "budget_blocked", "run_gate_saturated",
