@@ -3,6 +3,33 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2026-11-17
+
+会话消息树（ADR-013）：在长对话的任意消息节点分出岔路，每个子节点消息
+完整保留、可维护。分岔 / 编辑重发 / 重新生成统一为"在任意节点下追加子
+节点"一个原语；活跃分支指针持久化，刷新/重启不回第一分支。
+
+### Added
+
+- 树存储三表：`message_nodes`（append-only + 软删除）、`tree_pointers`
+  （会话级活跃叶子指针）、`node_summaries`（分支感知摘要，记忆包 0002
+  迁移）；alembic `0010_message_tree` 主库迁移。树数据在 SQL，树写锁走
+  ADR-012 的 `RedisService`（`lock:tree:{thread_id}`，缺席退化进程内锁）。
+- 树路由 `/v1/agents/{module}/threads/{thread_id}/tree`（读）、
+  `/nodes/{node_id}` PATCH（重命名/星标）与 DELETE（子树软删）、
+  `/nodes/{node_id}/restore`（恢复）、`/jump`（切换活跃分支）、
+  `/export`（Markdown/JSON 导出）；全部属主校验（404 掩蔽）。
+- invoke 树钩子：请求体新增 `parent_node_id`（分岔挂载点）与
+  `regenerate`（不追加 human 节点，在既有 human 下重跑产生 AI 兄弟）；
+  轮次完成后按消息 id 判重回写锚点，锚点漂移/树被并发改动时自弃、
+  下轮物化自愈；`/threads/{id}` 历史端点首访自动迁移为树。
+- `materialize_branch`：jump/分岔后按 parent 链重写 checkpointer 活跃
+  路径——checkpointer 保持"活跃路径的执行缓存"定位，历史永不改写。
+- SSE 树事件：分支切换/节点追加经契约事件透传。
+- 开发验收工具 `scripts/dev/e2e_tree_check.py`（主阶段 + 重启持久化
+  阶段）与 `scripts/dev/mock_llm.py`（OpenAI 兼容 mock，零 key 全链路）。
+- 回归锁：`test_message_tree.py`（18 用例）、`test_tree_persistence.py`。
+
 ## [0.4.0] - 2026-11-02
 
 Redis 承载治理状态外置（ADR-012）：多 worker 部署从"不建议"变为
