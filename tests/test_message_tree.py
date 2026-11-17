@@ -509,32 +509,16 @@ def test_build_path_detects_cycles() -> None:
 
 
 def test_invoke_claim_guards_tree_write() -> None:
-    """属主认领先于树写入：预检与认领之间线程易主的并发窗口里，败方的
-    404 不再往胜方树里落节点/推进指针（此前树块先写、认领后行——败方
-    的 human 节点已进胜方树，message_nodes 无 user_id 列事后无法鉴别）。"""
+    """属主认领（claim_thread_index）先于树写入：越权 invoke 在树写临界区
+    之前就被 404 掩蔽，败方的 human 节点不进胜方树、指针不被劫持；claim
+    原子认领的并发首发语义（赢家保有属主、输家读回权威行）单独锁定。"""
     bob = {"X-User-Id": "bob"}
     rt = _runtime()
     with TestClient(create_app(runtime=rt)) as client:
         thread_id, _human_id = _start_thread(client)
-        store = rt.thread_index
-        assert store is not None
-        full_thread_id = f"chat:{thread_id}"
-        # 模拟竞态窗口：预检读索引时返回 None（bob 以为线程无主可首发），
-        # 但认领（修复后紧随预检）读到 alice 的真实行。
-        real_get = store.get_thread_index
-        first = True
-
-        async def _flaky_get(tid: str):  # type: ignore[no-untyped-def]
-            nonlocal first
-            if first:
-                first = False
-                return None
-            return await real_get(tid)
-
-        store.get_thread_index = _flaky_get  # type: ignore[method-assign]
         response = client.post(
             "/v1/agents/chat/invoke",
-            json={"message": "易主窗口的越权写入", "thread_id": thread_id},
+            json={"message": "越权写入", "thread_id": thread_id},
             headers=bob,
         )
         assert response.status_code == 404, response.text
@@ -544,6 +528,25 @@ def test_invoke_claim_guards_tree_write() -> None:
         assert len(tree["nodes"]) == 2, "bob 的 human 节点不得进入 alice 的树"
         assert tree["current_node_id"] == tree["nodes"][-1]["node_id"], "指针不被败方劫持"
 
+    # claim 原子认领单测：并发首发同一线程——先到者建立属主，后到者读回
+    # 权威行（属主永不翻转；UPDATE 匹配 0 行不误改）。
+    store = rt.thread_index
+    full_thread_id = "chat:claim-race"
+
+    async def _race() -> tuple[object, object]:
+        first = await store.claim_thread_index(
+            ThreadIndex(thread_id=full_thread_id, user_id="alice", module="chat",
+                        title="a", created_at=1.0, updated_at=1.0)
+        )
+        second = await store.claim_thread_index(
+            ThreadIndex(thread_id=full_thread_id, user_id="bob", module="chat",
+                        title="b", created_at=2.0, updated_at=2.0)
+        )
+        return first, second
+
+    first, second = asyncio.run(_race())
+    assert first.user_id == "alice"
+    assert second.user_id == "alice", "并发首发的输家必须读回赢家的权威行（属主不翻转）"
 
 def test_history_migration_holds_tree_write_lock() -> None:
     """get_thread_history 的遗留迁移（ensure_thread_tree）必须持树写锁——

@@ -449,14 +449,6 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
         if claimed.user_id != user_id:
             raise HTTPException(status_code=404, detail=f"线程不存在：{user_thread_id}")
     if store is not None:
-        # 越权防护（S1 对齐）：invoke 是唯一带写语义的会话端点——不校验
-        # 属主的话，知道他人 thread_id 即可向其消息树落节点、推进活跃
-        # 指针、物化覆盖执行缓存。策略是"存在即校验"：索引无行 = 新线程
-        # （放行，由下方 upsert 建立属主记录），有行则属主必须匹配（404
-        # 掩蔽，与其余线程端点同一语义）。
-        existing_entry = await store.get_thread_index(full_thread_id)
-        if existing_entry is not None and existing_entry.user_id != user_id:
-            raise HTTPException(status_code=404, detail=f"线程不存在：{user_thread_id}")
         # 树写临界区（ADR-013）：落 human 节点 + 推指针。Redis 在场用
         # 分布式锁，缺席退化进程内锁（本地开发 / 测试语义）。
         try:
@@ -544,26 +536,9 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
         for block in (context_block, recall_block):
             if block:
                 messages_input.insert(-1, SystemMessage(content=block))
-    # 会话索引 upsert（S1）：属主/模块/标题（首条用户消息前 60 字符）。
-    # existing 已在树块的属主校验处查过（两者之间没有其他写入方），复用。
-    if rt.thread_index is not None:
-        now = time.time()
-        if store is not None:
-            existing = existing_entry
-        else:
-            existing = await rt.thread_index.get_thread_index(full_thread_id)
-        if existing is None:
-            entry = ThreadIndex(
-                thread_id=full_thread_id,
-                user_id=user_id,
-                module=module,
-                title=body.message[:60],
-                created_at=now,
-                updated_at=now,
-            )
-        else:
-            entry = replace(existing, updated_at=now)
-        await rt.thread_index.upsert_thread_index(entry)
+    # 会话索引写入已前移为原子认领（见上方：claim 在树写临界区之前一次
+    # 性完成插入或刷新——树分支的 get→upsert 两步形态在此不再保留，退回
+    # 即丢掉属主永不翻转的原子性保证，审查 F4）。
     # 记忆形成（M6c + ADR-013）：轮次正常完成后在后台跑树回写与
     # 抽取/整合/画像/摘要。需要形成管线可用（llm 已装配）或树在位。
     on_complete = _build_capture_hook(
