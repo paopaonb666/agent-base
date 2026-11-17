@@ -249,6 +249,11 @@ class FakeRedisService:
         self._data[full] = repr(current)
         return current
 
+    async def incr_by_float_with_ttl(self, key: str, amount: float, *, ttl_seconds: int) -> None:
+        """INCRBYFLOAT + EXPIRE 合并投递（fake 即两条等价执行——fake 无崩溃窗口）。"""
+        await self.incr_by_float(key, amount)
+        await self.expire(key, ttl_seconds=ttl_seconds)
+
     async def expire(self, key: str, *, ttl_seconds: int) -> None:
         full = self._k(key)
         if full in self._data:
@@ -289,6 +294,14 @@ class FakeRedisService:
         if self._alive(full) and self._data.get(full) == token:
             self._data.pop(full, None)
             self._expiry.pop(full, None)
+            return True
+        return False
+
+    async def renew_lock(self, key: str, token: str, *, ttl_seconds: int) -> bool:
+        """续租（compare-and-expire）：token 匹配才刷新 TTL（对齐真实现语义）。"""
+        full = self._k(key)
+        if self._alive(full) and self._data.get(full) == token:
+            self._expiry[full] = time.monotonic() + max(ttl_seconds, 0)
             return True
         return False
 

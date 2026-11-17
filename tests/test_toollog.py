@@ -125,15 +125,31 @@ class _FakeConnection:
         self.closed = True
 
 
+class _FakePool:
+    """连接池替身（P2-8 池化后）：acquire 归还同一连接，release 无操作。"""
+
+    def __init__(self, conn: _FakeConnection) -> None:
+        self._conn = conn
+        self.released = 0
+
+    async def acquire(self) -> _FakeConnection:
+        return self._conn
+
+    def release(self, conn: _FakeConnection) -> None:
+        self.released += 1
+
+
 async def test_mysql_record_bridges_to_loop_and_writes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executed: list[tuple[str, object]] = []
 
-    async def fake_connect(**kwargs: object) -> _FakeConnection:
-        return _FakeConnection(executed)
+    async def fake_create_pool(**kwargs: object) -> _FakePool:
+        return _FakePool(_FakeConnection(executed))
 
-    monkeypatch.setitem(sys.modules, "aiomysql", types.SimpleNamespace(connect=fake_connect))
+    monkeypatch.setitem(
+        sys.modules, "aiomysql", types.SimpleNamespace(create_pool=fake_create_pool)
+    )
     settings = Settings(_env_file=None, checkpointer_backend="mysql")
     recorder = MySqlToolCallRecorder(settings)
     recorder.record(_record("chat:t1"))
@@ -146,13 +162,16 @@ async def test_mysql_record_bridges_to_loop_and_writes(
     assert "INSERT INTO tool_call_records" in executed[-1][0]
     rows = await recorder.list_for_thread("chat:t1")
     assert rows == []  # 替身查询返回空行，仅验证查询路径可执行
+    assert recorder._pool_handle.released >= 2, "写与读都应归还连接而非关闭"
 
 
 async def test_mysql_record_survives_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_connect(**kwargs: object) -> _FakeConnection:
+    async def fake_create_pool(**kwargs: object) -> _FakePool:
         raise RuntimeError("db down")
 
-    monkeypatch.setitem(sys.modules, "aiomysql", types.SimpleNamespace(connect=fake_connect))
+    monkeypatch.setitem(
+        sys.modules, "aiomysql", types.SimpleNamespace(create_pool=fake_create_pool)
+    )
     settings = Settings(_env_file=None, checkpointer_backend="mysql")
     recorder = MySqlToolCallRecorder(settings)
     recorder.record(_record("chat:t1"))

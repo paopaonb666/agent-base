@@ -512,7 +512,12 @@ class RedisCostCounters:
     （日键 40 天 / 月键 400 天，过期键自动清理）。
 
     - ``add``：按行的 ``ts`` 聚合到所属日/月键（flush 批次跨午夜也归位
-      正确）；失败向上抛，由调用方（flush 循环）保留积压重试；
+      正确），合并进**键级积压**后逐键投递——重试粒度是键不是批：成功的
+      键清账、失败的键留在积压下轮只重试未完成键。同一 delta 不会被加
+      两次（整批重试会把共享预算虚增、提前熔断，违反方向安全不变量——
+      审查 P1-1 的修复）；INCRBYFLOAT+EXPIRE 经
+      ``incr_by_float_with_ttl`` 单次 pipeline 投递，崩溃窗口不留无 TTL
+      的永生键。积压有界（丢最老，方向安全：只会少记不误熔断）；
     - ``totals``：读取**当日/当月**共享累计；Redis 故障返回 None，预算
       门回退进程内聚合值（方向安全：只会少记不误熔断）。
 
@@ -522,9 +527,14 @@ class RedisCostCounters:
 
     _DAY_TTL_SECONDS = 40 * 24 * 3600
     _MONTH_TTL_SECONDS = 400 * 24 * 3600
+    # 键级积压上限（丢最老；与账本侧重放缓冲同量级）。
+    _BACKLOG_MAX = 10_000
 
     def __init__(self, redis: RedisService) -> None:
         self._redis = redis
+        # 键 → (待投递增量, TTL)；dict 保插入序（丢最老语义）。
+        self._backlog: dict[str, tuple[float, int]] = {}
+        self._dropped_deltas = 0
 
     async def add(self, rows: list[UsageRecord]) -> None:
         if not rows:
@@ -537,12 +547,47 @@ class RedisCostCounters:
             month_sums[day[:7]] = month_sums.get(day[:7], 0.0) + row.cost_cny
         for day, delta in day_sums.items():
             key = f"cost:day:{day}"
-            await self._redis.incr_by_float(key, delta)
-            await self._redis.expire(key, ttl_seconds=self._DAY_TTL_SECONDS)
+            prev = self._backlog.get(key)
+            merged = delta + (prev[0] if prev else 0.0)
+            self._backlog[key] = (merged, self._DAY_TTL_SECONDS)
         for month, delta in month_sums.items():
             key = f"cost:month:{month}"
-            await self._redis.incr_by_float(key, delta)
-            await self._redis.expire(key, ttl_seconds=self._MONTH_TTL_SECONDS)
+            prev = self._backlog.get(key)
+            merged = delta + (prev[0] if prev else 0.0)
+            self._backlog[key] = (merged, self._MONTH_TTL_SECONDS)
+        await self._flush_backlog()
+
+    async def _flush_backlog(self) -> None:
+        """逐键投递积压：成功的清账，失败的留下轮（键级重试，不重不漏）。"""
+        done: list[str] = []
+        for key, (delta, ttl) in self._backlog.items():
+            try:
+                await self._redis.incr_by_float_with_ttl(key, delta, ttl_seconds=ttl)
+                done.append(key)
+            except Exception:
+                logger.warning(
+                    "cost: Redis 计数器累加失败（SQL 账本照写，键 %s 的差额"
+                    "留在积压下轮重试）",
+                    key,
+                    exc_info=True,
+                )
+                break  # 顺序投递：第一个失败即停，后面键原样留积压
+        for key in done:
+            self._backlog.pop(key, None)
+        while len(self._backlog) > self._BACKLOG_MAX:
+            oldest = next(iter(self._backlog))
+            self._backlog.pop(oldest, None)
+            self._dropped_deltas += 1
+
+    @property
+    def dropped_deltas(self) -> int:
+        """因积压满被丢弃的最老键级增量数（观测口径；少记不误熔断）。"""
+        return self._dropped_deltas
+
+    @property
+    def backlog_size(self) -> int:
+        """键级积压存量（观测口径）。"""
+        return len(self._backlog)
 
     async def totals(self) -> tuple[float, float] | None:
         day = datetime.fromtimestamp(time.time()).date().isoformat()

@@ -503,3 +503,79 @@ def test_build_path_detects_cycles() -> None:
     b = MessageNode(node_id="b", parent_id="a", seq=2, **base)
     with pytest.raises(tree_mod.TreeError):
         tree_mod.build_path([a, b], "a")
+
+
+# ─────────── 认领顺序与迁移锁（审查 P1-1 / P1-2 回归锁） ───────────
+
+
+def test_invoke_claim_guards_tree_write() -> None:
+    """属主认领先于树写入：预检与认领之间线程易主的并发窗口里，败方的
+    404 不再往胜方树里落节点/推进指针（此前树块先写、认领后行——败方
+    的 human 节点已进胜方树，message_nodes 无 user_id 列事后无法鉴别）。"""
+    bob = {"X-User-Id": "bob"}
+    rt = _runtime()
+    with TestClient(create_app(runtime=rt)) as client:
+        thread_id, _human_id = _start_thread(client)
+        store = rt.thread_index
+        assert store is not None
+        full_thread_id = f"chat:{thread_id}"
+        # 模拟竞态窗口：预检读索引时返回 None（bob 以为线程无主可首发），
+        # 但认领（修复后紧随预检）读到 alice 的真实行。
+        real_get = store.get_thread_index
+        first = True
+
+        async def _flaky_get(tid: str):  # type: ignore[no-untyped-def]
+            nonlocal first
+            if first:
+                first = False
+                return None
+            return await real_get(tid)
+
+        store.get_thread_index = _flaky_get  # type: ignore[method-assign]
+        response = client.post(
+            "/v1/agents/chat/invoke",
+            json={"message": "易主窗口的越权写入", "thread_id": thread_id},
+            headers=bob,
+        )
+        assert response.status_code == 404, response.text
+        tree = client.get(
+            f"/v1/agents/chat/threads/{thread_id}/tree", headers=ALICE
+        ).json()
+        assert len(tree["nodes"]) == 2, "bob 的 human 节点不得进入 alice 的树"
+        assert tree["current_node_id"] == tree["nodes"][-1]["node_id"], "指针不被败方劫持"
+
+
+def test_history_migration_holds_tree_write_lock() -> None:
+    """get_thread_history 的遗留迁移（ensure_thread_tree）必须持树写锁——
+    同一事件循环内两个并发首访（前端恢复会话 + 树面板）只迁移一条根链，
+    不产生双根（node_id 不同故 INSERT 不冲突，无报错只有树污染）。"""
+    rt = _runtime()
+    with TestClient(create_app(runtime=rt)) as client:
+        done = _invoke(client, {"message": "遗留对话"})
+        thread_id = done["thread_id"]
+        store = rt.thread_index
+        assert store is not None
+        full_thread_id = f"chat:{thread_id}"
+        # 清空树 → 变回"遗留线程"（checkpointer 有消息、树为空）。
+        async def _wipe() -> None:
+            await store.delete_nodes_for_thread(full_thread_id)
+
+        asyncio.run(_wipe())
+        # 直接在单一事件循环里并发调端点协程（进程内树锁按事件循环隔离，
+        # TestClient 每请求独立循环无法触发竞态——直接驱动才锁得住同一把）。
+        from types import SimpleNamespace
+
+        from agent_base.entrypoints.server.routes.agents import get_thread_history
+
+        stub_request = SimpleNamespace(app=client.app)
+
+        async def _two_history() -> tuple[dict[str, Any], dict[str, Any]]:
+            return await asyncio.gather(
+                get_thread_history("chat", thread_id, stub_request, "alice"),
+                get_thread_history("chat", thread_id, stub_request, "alice"),
+            )
+
+        asyncio.run(_two_history())
+        nodes = _all_nodes(rt, full_thread_id)
+        roots = [n for n in nodes if n.parent_id is None]
+        assert len(roots) == 1, f"并发首访产生 {len(roots)} 条根链（双根污染）"

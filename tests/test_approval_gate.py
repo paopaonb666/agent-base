@@ -257,3 +257,66 @@ def test_http_invoke_without_approval_config_unchanged() -> None:
         events = _frames(first.text)
         assert not [e for e in events if e["event"] == "approval_request"]
         assert any(e["event"] == "delta" and "完成" in e["content"] for e in events)
+
+
+# ─────────────────────────── 部分决策 fail-safe（审查 P1-3） ───────────────
+
+
+def _two_tool_call_msg() -> AIMessage:
+    """一轮两个待审批调用：interrupt 载荷携带全部，resume 需全部决策。"""
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "risky_tool", "args": {"x": 1}, "id": "call_1", "type": "tool_call"},
+            {"name": "risky_tool", "args": {"x": 2}, "id": "call_2", "type": "tool_call"},
+        ],
+    )
+
+
+async def test_partial_decision_fails_closed() -> None:
+    """resume 只覆盖部分待审批调用：未覆盖的调用缺省拒绝而不是放行。
+
+    「缺省即放行」与审批门的存在目的相反（审查 P1-3）：模型一轮请求两
+    个敏感工具、人只批复一个时，另一个必须拿到拒绝 ToolMessage，绝不
+    带原参数静默执行。
+    """
+    model = ScriptedChatModel([_two_tool_call_msg(), AIMessage(content="处理完了")])
+    settings = _settings(tool_approval_enabled=True, tool_approval_tools="risky_tool")
+    graph = build_single_agent_graph(_ctx(model, settings, [risky_tool]), name="t")
+    cfg: dict[str, Any] = {"configurable": {"thread_id": "partial-1"}}
+    await _collect(
+        graph.astream({"messages": [HumanMessage(content="go")]}, cfg, stream_mode=["updates"])
+    )
+    await _collect(
+        graph.astream(
+            Command(resume={"call_1": {"action": "approve"}}), cfg, stream_mode=["updates"]
+        )
+    )
+    snapshot = await graph.aget_state(cfg)
+    tool_msgs = [m for m in snapshot.values["messages"] if getattr(m, "type", "") == "tool"]
+    assert len(tool_msgs) == 2
+    contents = [str(m.content) for m in tool_msgs]
+    assert any("executed:1" in c for c in contents), "获得决策的调用正常执行"
+    assert any("未获得人工决策" in c for c in contents), "未覆盖的调用 fail-safe 拒绝"
+    assert not any("executed:2" in c for c in contents), "未覆盖的调用绝不执行"
+
+
+async def test_modify_without_args_fails_closed() -> None:
+    """modify 决策缺 args：按拒绝处理而不是「人意图改参却跑原参」。"""
+    model = ScriptedChatModel([_tool_call_msg(), AIMessage(content="收到")])
+    settings = _settings(tool_approval_enabled=True, tool_approval_tools="risky_tool")
+    graph = build_single_agent_graph(_ctx(model, settings, [risky_tool]), name="t")
+    cfg: dict[str, Any] = {"configurable": {"thread_id": "modify-1"}}
+    await _collect(
+        graph.astream({"messages": [HumanMessage(content="go")]}, cfg, stream_mode=["updates"])
+    )
+    await _collect(
+        graph.astream(
+            Command(resume={"call_1": {"action": "modify"}}), cfg, stream_mode=["updates"]
+        )
+    )
+    snapshot = await graph.aget_state(cfg)
+    tool_msgs = [m for m in snapshot.values["messages"] if getattr(m, "type", "") == "tool"]
+    assert len(tool_msgs) == 1
+    assert "缺少新参数" in str(tool_msgs[0].content)
+    assert "executed" not in str(tool_msgs[0].content)

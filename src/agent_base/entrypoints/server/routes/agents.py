@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -139,6 +140,36 @@ async def resume_thread(
     )
     if not pending:
         raise HTTPException(status_code=409, detail="该线程没有待决策的审批请求")
+    # 决策覆盖率校验（审查 P1-3）：interrupt 载荷里的**每个**待审批
+    # tool_call_id 都必须有决策——部分决策随 resume 恢复时，未覆盖的
+    # 调用会「缺省放行」执行（与审批门的存在目的相反）。多余决策同样
+    # 拒绝（防误批未知调用）。执行器侧另有缺省拒绝兜底（graphs.py）。
+    pending_call_ids: set[str] = set()
+    for task in (snapshot.tasks if snapshot else []):
+        for interrupt in (getattr(task, "interrupts", None) or []):
+            value = getattr(interrupt, "value", None)
+            if isinstance(value, dict):
+                for item in value.get("pending") or []:
+                    if isinstance(item, dict) and item.get("tool_call_id"):
+                        pending_call_ids.add(str(item["tool_call_id"]))
+    missing = sorted(pending_call_ids - set(body.decisions))
+    if pending_call_ids and missing:
+        raise HTTPException(
+            status_code=422,
+            detail=f"审批决策未覆盖全部待审批调用：缺少 {missing}",
+        )
+    extra = sorted(set(body.decisions) - pending_call_ids)
+    if pending_call_ids and extra:
+        raise HTTPException(
+            status_code=422,
+            detail=f"审批决策包含未待审批的调用：{extra}",
+        )
+    for call_id, d in body.decisions.items():
+        if d.action == "modify" and d.args is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"调用 {call_id} 的 modify 决策缺少新参数（args）",
+            )
     resume_value = {
         call_id: {"action": d.action, "args": d.args} for call_id, d in body.decisions.items()
     }
@@ -207,14 +238,27 @@ async def _resolve_tree_parent(
 ) -> Any:
     """解析新消息的挂载父节点：显式指定即"从此分岔"（校验存在性与角
     色），缺省为当前活跃叶子（指针优先，退化为 seq 最大的存活节点——
-    树按 seq 单调追加，最大 seq 即最新消息）。空树返回 None（新根）。"""
+    树按 seq 单调追加，最大 seq 即最新消息）。空树返回 None（新根）。
+
+    regenerate 模式（require_role="human"）且缺省解析落在非 human 节点
+    （首轮完成后指针在 AI 叶子上——前端自然的 ``{"regenerate": true}``
+    不带 parent_node_id）：向上找最近的人类节点作为挂载点（审查 P2-7
+    ——此前必然 400 且报错文案指向默认解析结果，没有任何"必填"提示）；
+    找不到才 400 说明。resume 侧 ``_interrupt_turn_anchor`` 同款范本。
+    """
     if parent_node_id is None:
         pointer = await store.get_current_node(full_thread_id)
         if pointer:
             node = next((n for n in nodes if n.node_id == pointer and not n.deleted), None)
             if node is not None:
-                return node
-        return nodes[-1] if nodes else None
+                if require_role is None or node.role == require_role:
+                    return node
+                if require_role == "human":
+                    return _nearest_human_above(nodes, node)
+        fallback = nodes[-1] if nodes else None
+        if fallback is not None and require_role == "human" and fallback.role != "human":
+            return _nearest_human_above(nodes, fallback)
+        return fallback
     node = next((n for n in nodes if n.node_id == parent_node_id), None)
     if node is None or node.deleted:
         raise HTTPException(status_code=404, detail=f"分岔节点不存在：{parent_node_id}")
@@ -224,6 +268,21 @@ async def _resolve_tree_parent(
             detail=f"重新生成的挂载点必须是用户消息（节点 {parent_node_id} 不是）",
         )
     return node
+
+
+def _nearest_human_above(nodes: list[Any], from_node: Any) -> Any:
+    """沿 parent 链向上找最近的人类节点（regenerate 挂载点兜底）；找不到
+    返回 None（调用方给"会话还没有用户消息"语义的 400）。"""
+    by_id = {n.node_id: n for n in nodes}
+    cursor = from_node.parent_id
+    while cursor is not None:
+        node = by_id.get(cursor)
+        if node is None or node.deleted:
+            break
+        if node.role == "human":
+            return node
+        cursor = node.parent_id
+    return None
 
 
 async def _thread_owner_or_404(rt: Any, module: str, thread_id: str, user_id: str) -> None:
@@ -366,6 +425,29 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
     # 新 id，树与 state 就对不上了（human 会被重复落树）。
     if not human_message.id:
         human_message.id = tree_mod.new_node_id()
+    # 会话索引原子认领（S1）——先于树写入（审查 P1-1：认领在树落库之后
+    # 的并发窗口里，跨用户首发的败方 404 时其 human 节点与指针已写进胜
+    # 方线程，message_nodes 无 user_id 列事后无法鉴别）：缺席则按本用户
+    # 插入（属主/模块/标题=首条用户消息前 60 字符），在席且属主一致则仅
+    # 刷新 updated_at，属主不符则不改动并以 404 拒绝。属主权威行先落定，
+    # 树写入只发生在认领成功的路径上。预检（invoke 开头）与认领之间属主
+    # 被并发改变（删除后被他人首发）由权威行在这里兜底——属主永不翻转。
+    # （树分支的 existing/replace 式 upsert 由认领取代：树落节点前后没有
+    # 其他索引写入方，认领一次性完成插入或刷新。）
+    if rt.thread_index is not None:
+        now = time.time()
+        claimed = await rt.thread_index.claim_thread_index(
+            ThreadIndex(
+                thread_id=full_thread_id,
+                user_id=user_id,
+                module=module,
+                title=body.message[:60],
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        if claimed.user_id != user_id:
+            raise HTTPException(status_code=404, detail=f"线程不存在：{user_thread_id}")
     if store is not None:
         # 越权防护（S1 对齐）：invoke 是唯一带写语义的会话端点——不校验
         # 属主的话，知道他人 thread_id 即可向其消息树落节点、推进活跃
@@ -414,6 +496,15 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
                     turn_node_id
                     or (parent_node.node_id if parent_node is not None else None),
                 )
+                # 物化父链（root→parent）——挪进树锁（审查 P2-5）：物化是
+                # REMOVE_ALL+全量替换的 state 写，锁外执行时并发 invoke 的
+                # 物化会插在本轮物化与 astream 之间，把本轮 LLM 输入换成
+                # 对方的祖先链（同分支 human 重复、跨分支上下文错支——
+                # 本轮即时污染，不是下轮可自愈的缓存脏写）。
+                if parent_node is not None:
+                    await tree_mod.materialize_branch(
+                        graph, config, tree_mod.build_path(nodes, parent_node.node_id)[:-1]
+                    )
         except TreeBusyError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         # 摘要候选（先近后远）：冻结段的会话摘要按"当前分支最近的祖先
@@ -427,11 +518,20 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
                     ]
                 )
             )
-            # 物化父链（root→parent）：state 与目标分支不一致时全量替换。
-            await tree_mod.materialize_branch(
-                graph, config, tree_mod.build_path(nodes, parent_node.node_id)[:-1]
+        # 摘要候选（先近后远）：冻结段的会话摘要按"当前分支最近的祖先
+        # 摘要"取——分支各自的摘要独立演进。
+        if parent_node is not None:
+            summary_nodes = list(
+                reversed(
+                    [
+                        node.node_id
+                        for node in tree_mod.build_path(nodes, parent_node.node_id)[:-1]
+                    ]
+                )
             )
     messages_input.append(human_message)
+    # 会话索引原子认领已前移到树写入之前（见上方：属主权威行先落定，
+    # 树写入只发生在认领成功的路径上——审查 P1-1 的顺序修复）。
     if memory is not None:
         context_block = await memory.compose_context(
             user_id=user_id,
@@ -520,12 +620,18 @@ async def observe_thread_events(
         async def _relay() -> None:
             # 订阅→解码→入队；连接断开（Redis 抖动/关停）时送哨兵结束流
             # ——客户端按 SSE 惯例重连，期间事件不补发（at-most-once）。
+            # 订阅生成器持引用并显式 aclose（审查 P2-2）：依赖 GC 触发
+            # asyncgen finalizer 会让 pubsub 订阅与池连接滞留到下个回收
+            # 周期——pool_max_connections=20 下反复重连可能瞬时耗尽池。
+            agen = redis.pubsub_messages(sse_channel(thread_id))
             try:
-                async for payload in redis.pubsub_messages(sse_channel(thread_id)):
+                async for payload in agen:
                     event = decode_event(payload)
                     if event is not None:
                         await queue.put(event)
             finally:
+                with contextlib.suppress(Exception):
+                    await agen.aclose()
                 while True:
                     try:
                         queue.put_nowait(None)
@@ -650,8 +756,16 @@ async def get_thread_history(
     config: RunnableConfig = {"configurable": {"thread_id": full_thread_id}}
     store = rt.thread_index
     if store is not None:
-        nodes = await tree_mod.ensure_thread_tree(store, graph, config, full_thread_id)
-        pointer = await store.get_current_node(full_thread_id)
+        # ensure_thread_tree 是"见空即迁移"的写操作（审查 P1-2）：必须在树
+        # 写锁内调用——与 tree.py 的 _load_tree 同款纪律（"调用方必须已持
+        # 有会话树写锁，否则两个并发首访会各迁移一条根链"）。前端恢复会话
+        # 与树面板并发拉取（或双标签页）即可触发双根链。
+        try:
+            async with tree_write_lock(rt.redis, full_thread_id):
+                nodes = await tree_mod.ensure_thread_tree(store, graph, config, full_thread_id)
+                pointer = await store.get_current_node(full_thread_id)
+        except TreeBusyError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         path: list[Any] = []
         if pointer:
             try:
@@ -763,17 +877,26 @@ async def delete_thread(
     if rt.file_store is not None:
         await rt.file_store.delete_for_thread(full_thread_id)
     # 消息树的节点 id 先取后删：记忆侧的节点摘要级联需要它（ADR-013）。
+    # 树删除持会话树写锁（审查 P2-4）：不持锁时与在途 invoke 的树临界区
+    # 交叠——invoke 的 append+推指针整体落在 delete_nodes 之后就是孤儿
+    # 行，随后的原子认领还会把刚删掉的索引行复活成只剩一条 human 的
+    # 僵尸线程。锁内先删树后删索引行，invoke 的"索引行消亡即自弃"闸门
+    # 与认领的属主校验在此窗口内互斥成立。
     tree_node_ids: list[str] = []
     if rt.thread_index is not None:
-        tree_node_ids = [
-            node.node_id for node in await rt.thread_index.list_nodes(full_thread_id)
-        ]
-        await rt.thread_index.delete_nodes_for_thread(full_thread_id)
-        # 索引行随线程消亡（store.delete_for_thread 也会清，这里显式
-        # 覆盖 memory 未启用、purge_thread 不可用的部署形态）；计划
-        # 快照同属线程作用域数据面（M10）。
-        await rt.thread_index.delete_thread_index(full_thread_id)
-        await rt.thread_index.delete_plan(full_thread_id)
+        try:
+            async with tree_write_lock(rt.redis, full_thread_id):
+                tree_node_ids = [
+                    node.node_id for node in await rt.thread_index.list_nodes(full_thread_id)
+                ]
+                await rt.thread_index.delete_nodes_for_thread(full_thread_id)
+                # 索引行随线程消亡（store.delete_for_thread 也会清，这里显式
+                # 覆盖 memory 未启用、purge_thread 不可用的部署形态）；计划
+                # 快照同属线程作用域数据面（M10）。
+                await rt.thread_index.delete_thread_index(full_thread_id)
+                await rt.thread_index.delete_plan(full_thread_id)
+        except TreeBusyError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     memory = memory_or_none(rt)
     if memory is not None:
         # 记忆级联（M6）：清该线程的滚动摘要与知识库分块；跨会话

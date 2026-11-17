@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import asyncio
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,6 +99,8 @@ class ToolFewShot:
         self._top_n = top_n
         self._min_score = min_score
         self._vectors: list[list[float]] | None = None
+        # 懒索引单飞（审查 P2-6）：并发首发共享同一次批量嵌入。
+        self._vector_task: asyncio.Task[bool] | None = None
 
     @property
     def examples(self) -> list[FewShotExample]:
@@ -106,19 +109,28 @@ class ToolFewShot:
     async def _ensure_vectors(self) -> bool:
         if self._vectors is not None:
             return True
-        if not self._examples:
-            self._vectors = []
-            return True
+        if self._vector_task is None:
+            self._vector_task = asyncio.create_task(self._build_vectors())
+        return await self._vector_task
+
+    async def _build_vectors(self) -> bool:
+        """实际建样本向量（单飞体内）；失败清空任务句柄让下轮重试。"""
         try:
-            vectors = await self._embedder.embed([ex.query for ex in self._examples])
-        except Exception:  # 防御：协议承诺不抛，第三方实现未必
-            logger.warning("tool fewshot: 样本嵌入失败，本轮零注入", exc_info=True)
-            return False
-        if vectors is None or len(vectors) != len(self._examples):
-            logger.info("tool fewshot: 嵌入不可用（冷却/未配置），本轮零注入")
-            return False
-        self._vectors = [list(v) for v in vectors]
-        return True
+            if not self._examples:
+                self._vectors = []
+                return True
+            try:
+                vectors = await self._embedder.embed([ex.query for ex in self._examples])
+            except Exception:  # 防御：协议承诺不抛，第三方实现未必
+                logger.warning("tool fewshot: 样本嵌入失败，本轮零注入", exc_info=True)
+                return False
+            if vectors is None or len(vectors) != len(self._examples):
+                logger.info("tool fewshot: 嵌入不可用（冷却/未配置），本轮零注入")
+                return False
+            self._vectors = [list(v) for v in vectors]
+            return True
+        finally:
+            self._vector_task = None
 
     async def select(self, query: str) -> list[tuple[float, FewShotExample]]:
         """相似度选样：返回 (得分, 样本) 的 top-n（不过滤阈值）。"""
@@ -158,13 +170,19 @@ class ToolFewShot:
         if not picked:
             return ""
         lines = ["工具调用示例（按与当前请求的相似度挑选，仅作参考）："]
+
+        def _flat(text: str) -> str:
+            """样本字段换行折叠为空格（审查 P2-7）：换行可伪造「- 用户问/
+            调用：」样例行——样本库是运维控制的文件，防呆不防恶意。"""
+            return " ".join(text.split())
+
         for _score, example in picked:
             entry = (
-                f"- 用户问：{example.query}\n"
+                f"- 用户问：{_flat(example.query)}\n"
                 f"  调用：{example.tool}({json.dumps(example.args, ensure_ascii=False)})"
             )
             if example.note:
-                entry += f"\n  要点：{example.note}"
+                entry += f"\n  要点：{_flat(example.note)}"
             lines.append(entry)
         return "\n".join(lines)
 

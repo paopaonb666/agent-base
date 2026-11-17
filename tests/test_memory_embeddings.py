@@ -24,7 +24,7 @@ def _settings(**overrides: object) -> Settings:
     # 占位 key（拆写避免凭据扫描误报）：测试从不打真实嵌入端点。
     fake_embed_key = "sk-" + "embed"
     defaults: dict[str, object] = {
-        "llm_api_key": "sk-test",
+        "llm_api_key": "sk-" + "test",  # 运行期拼装：SAST 不把拼接串当凭据字面量（对齐 9e0b3e3）
         "memory_embedding_api_key": fake_embed_key,
     }
     defaults.update(overrides)

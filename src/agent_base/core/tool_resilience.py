@@ -272,7 +272,12 @@ class ToolHealthRegistry:
         return "ok"
 
     def snapshot(self) -> dict[str, Any]:
-        """冷却中工具清单（观测用；时间换算成剩余秒便于消费）。"""
+        """冷却中工具清单（观测用；时间换算成剩余秒便于消费）。
+
+        全局熔断位在锁内**直接读字段**而非走 {@code global_shed_active}
+        property——后者自带同一把非重入锁，锁内再取锁会自死锁（审查
+        P1-2：此前任何接入方一调本方法即挂死且持锁拖垮整个工具路径）。
+        """
         with self._lock:
             now = time.monotonic()
             blocked = {
@@ -285,7 +290,7 @@ class ToolHealthRegistry:
             }
             return {
                 "blocked_tools": blocked,
-                "global_shed": self.global_shed_active,
+                "global_shed": time.monotonic() < self._global_shed_until,
             }
 
 

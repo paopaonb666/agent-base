@@ -72,14 +72,25 @@ def _process_lock_for(full_thread_id: str) -> asyncio.Lock:
 @asynccontextmanager
 async def tree_write_lock(redis: Any, full_thread_id: str) -> AsyncIterator[None]:
     """会话树写临界区：Redis 在场用分布式锁（多 worker 串行），缺席退化
-    进程内锁（本地开发 / 测试语义）。"""
+    进程内锁（本地开发 / 测试语义）。
+
+    两条路径行为等价（审查 P2-1）：同样 10s 等待超时抛
+    ``TreeBusyError``（调用方映射 503）、临界区卡死不会让等待方无限
+    排队——进程内路径经 ``asyncio.wait_for`` 包出相同的超时语义。
+    """
     if redis is None:
         # 进程内兜底：每个 thread 一把锁，随进程生命周期驻留（Lock 对象
         # 极小，且仅在 REDIS_ENABLED=false 的本地开发/测试路径启用）——
         # 不能事后从 dict 摘除：并发等待者可能仍持有该对象引用。
         lock = _process_lock_for(full_thread_id)
-        async with lock:
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=_TREE_LOCK_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError as exc:
+            raise TreeBusyError("会话正忙（另一写方持锁），请稍后再试") from exc
+        try:
             yield
+        finally:
+            lock.release()
         return
     key = f"lock:tree:{full_thread_id}"
     token = await redis.acquire_lock(
@@ -395,13 +406,32 @@ async def ensure_thread_tree(
     plain = plain_view(list(raw))
     parent_id: str | None = None
     seq = await store.next_node_seq(full_thread_id)
-    for message in plain:
-        node = message_to_node(message, thread_id=full_thread_id, parent_id=parent_id, seq=seq)
-        if node is None:
-            continue
-        await store.append_node(node)
-        parent_id = node.node_id
-        seq += 1
+    appended: list[str] = []
+    try:
+        for message in plain:
+            node = message_to_node(
+                message, thread_id=full_thread_id, parent_id=parent_id, seq=seq
+            )
+            if node is None:
+                continue
+            await store.append_node(node)
+            appended.append(node.node_id)
+            parent_id = node.node_id
+            seq += 1
+    except Exception:
+        # 部分迁移失败清理半成品（审查 P2-2）：中途失败残留的前 k-1 个
+        # 节点会让下次调用的「有节点即认为已迁移」把截断根链当成事实源，
+        # 尾巴轮次在活跃视图里永久丢失。best-effort 回滚本请求刚写的
+        # 节点（按 node_id 精确删除），失败向上抛、下轮重试完整迁移。
+        logger.warning("tree: 遗留迁移中途失败，回滚半成品（%d 节点）", len(appended), exc_info=True)
+        for node_id in reversed(appended):
+            try:
+                await store.set_nodes_deleted(
+                    full_thread_id, [node_id], True
+                )
+            except Exception:
+                logger.warning("tree: 迁移回滚删除失败（node=%s）", node_id, exc_info=True)
+        raise
     if parent_id is not None:
         await store.set_current_node(full_thread_id, parent_id)
     return list(await store.list_nodes(full_thread_id))
@@ -495,6 +525,14 @@ async def append_turn_tail(
         pointer: str | None = await store.get_current_node(full_thread_id)
         return pointer
     seq = await store.next_node_seq(full_thread_id)
+    # 挂载点祖先链在追加前取（追加循环会推进 parent_id，循环后再算就把
+    # 新节点误当挂载点）。审查 P2-3 的条件推进基于这条链。
+    mount_chain: set[str] | None = None
+    if parent_id is not None:
+        try:
+            mount_chain = {n.node_id for n in build_path(nodes, parent_id)}
+        except TreeError:
+            mount_chain = set()
     leaf: str | None = parent_id
     for message in pending:
         node = message_to_node(message, thread_id=full_thread_id, parent_id=parent_id, seq=seq)
@@ -505,7 +543,19 @@ async def append_turn_tail(
         seq += 1
         leaf = node.node_id
     if leaf is not None:
-        await store.set_current_node(full_thread_id, leaf)
+        # 条件推进指针（审查 P2-3）：流式轮进行中（数十秒）用户可能 jump
+        # 到别的分支——轮结束钩子无条件推指针会把指针拽回旧分支叶子，
+        # jump 静默失效（锁保证互斥，不保证指针因果序）。仅当指针仍在
+        # 本轮挂载点的祖先链上（或指针缺席）时推进。
+        if mount_chain is None:
+            advance = True
+        else:
+            current_pointer = await store.get_current_node(full_thread_id)
+            advance = current_pointer is None or current_pointer in mount_chain
+        if advance:
+            await store.set_current_node(full_thread_id, leaf)
+        else:
+            logger.info("tree: 指针已离开本轮分支（并发 jump），回写不推进指针")
     return leaf
 
 

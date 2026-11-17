@@ -14,6 +14,7 @@ cron 调 webhook 入口。任务类型是进程内注册表（``register_job_typ
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -151,7 +152,10 @@ async def run_memory_capture(
         logger.warning("scheduler: 记忆形成管线不可用，memory_nightly_capture 无事可做")
         return {"processed": 0, "skipped": 0, "failed": 0, "reason": "pipeline_unavailable"}
     # 多实例去重（ADR-012）：共享 Redis 在场时用全局锁保证"同一时刻只有
-    # 一个实例跑夜间批"——不等待，抢不到即让位（另一实例正在跑）。
+    # 一个实例跑夜间批"——不等待，抢不到即让位（另一实例正在跑）。持锁
+    # 期间每 TTL/3 心跳续租（compare-and-expire）——锁 TTL 兜底与真实批
+    # 时长的矛盾由续租解决：几百线程的批远超 300s TTL，无续租会让另一
+    # 实例在锁过期后再跑一份全量批（审查 P2-1）。
     lock_token: str | None = None
     if rt.redis is not None:
         lock_token = await rt.redis.acquire_lock(
@@ -162,8 +166,33 @@ async def run_memory_capture(
         if lock_token is None:
             logger.info("scheduler: 夜间批全局锁被持有（其他实例在跑），本实例让位")
             return {"processed": 0, "skipped": 0, "failed": 0, "reason": "locked"}
+
+    async def _renew_lock_heartbeat() -> None:
+        interval = max(1.0, rt.settings.redis.lock_ttl_seconds / 3.0)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                renewed = await rt.redis.renew_lock(
+                    "lock:nightly_capture",
+                    lock_token,  # type: ignore[arg-type]
+                    ttl_seconds=rt.settings.redis.lock_ttl_seconds,
+                )
+            except Exception:
+                logger.warning("scheduler: 夜间批锁续租请求失败（下个心跳重试）", exc_info=True)
+                continue
+            if not renewed:
+                logger.warning(
+                    "scheduler: 夜间批锁续租失败（锁已易主）——另一实例可能已接手，"
+                    "本实例继续完成当前批（下轮触发按新锁仲裁）"
+                )
+
+    renew_task: asyncio.Task[None] | None = None
     try:
-        assert rt.thread_index is not None
+        if rt.redis is not None and lock_token is not None:
+            renew_task = asyncio.create_task(_renew_lock_heartbeat())
+        # python -O 下 assert 会消失（退化为 AttributeError）——显式守卫。
+        if rt.thread_index is None:
+            raise RuntimeError("scheduler: thread_index 未装配，夜间批无法枚举线程")
         processed = skipped = failed = 0
         for user_id in user_ids:
             entries = await rt.thread_index.list_thread_index(user_id, limit=500)
@@ -203,6 +232,10 @@ async def run_memory_capture(
                     continue
                 processed += 1
     finally:
+        if renew_task is not None:
+            renew_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renew_task
         if lock_token is not None and rt.redis is not None:
             try:
                 await rt.redis.release_lock("lock:nightly_capture", lock_token)

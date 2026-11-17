@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from typing import Any
 
@@ -406,3 +407,41 @@ def test_resilience_env_vars_reach_toolkit_section(monkeypatch: pytest.MonkeyPat
 def test_resilience_validator_rejects_zero_attempts() -> None:
     with pytest.raises(Exception, match="retry_max_attempts"):
         Settings(_env_file=None, tool_retry_max_attempts=0)
+
+
+# ── snapshot 死锁回归锁（审查 P1-2） ────────────────────────────────────
+
+
+def test_snapshot_survives_global_shed_without_deadlock() -> None:
+    """全局熔断态下 snapshot() 必须返回而不是锁内自死锁。
+
+    此前实现：snapshot() 的 ``with self._lock`` 内再调 ``global_shed_active``
+    property（后者再次拿同一把非重入锁）——任何接入方一调即挂死且持锁，
+    随后整个工具路径瘫痪。锁内改为直读字段后必须可安全并发调用。
+    """
+    registry = _registry(global_failure_budget=2, global_failure_window_seconds=60.0)
+    registry.record("t1", "error")
+    registry.record("t2", "error")  # 达全局预算 → 熔断态
+    assert registry.global_shed_active
+
+    result: dict[str, Any] = {}
+    thread = threading.Thread(target=lambda: result.update(value=registry.snapshot()))
+    thread.start()
+    thread.join(timeout=3.0)
+    assert not thread.is_alive(), "snapshot() 在全局熔断态下自死锁（P1-2 复发）"
+    snap = result["value"]
+    assert snap["global_shed"] is True
+    assert isinstance(snap["blocked_tools"], dict)
+    # 熔断态下并发 snapshot 与 record 不互卡（快速冒烟）。
+    done = threading.Event()
+
+    def _hammer() -> None:
+        for _ in range(200):
+            registry.snapshot()
+        done.set()
+
+    hammer = threading.Thread(target=_hammer)
+    hammer.start()
+    registry.record("t3", "ok")
+    hammer.join(timeout=5.0)
+    assert done.is_set(), "并发 snapshot/record 死锁"

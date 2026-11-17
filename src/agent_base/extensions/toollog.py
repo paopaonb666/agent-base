@@ -257,6 +257,9 @@ class MySqlToolCallRecorder:
         self._table_ready = False
         # 持有 task 引用防止被事件循环 GC（asyncio 官方约定）。
         self._tasks: set[asyncio.Task[None]] = set()
+        # 小连接池（审查 P2-8）：此前每条记录一次 TCP+认证握手（高频
+        # 工具调用下纯浪费）；池化后写路径与 list_* 复用连接。池懒建。
+        self._pool_handle: Any = None
 
     def record(self, record: ToolCallRecord) -> None:
         try:
@@ -270,23 +273,29 @@ class MySqlToolCallRecorder:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _connect(self) -> Any:
-        import aiomysql  # type: ignore[import-untyped]
+    async def _acquire_conn(self) -> Any:
+        """从小连接池取连接（懒建；审查 P2-8）。"""
+        if self._pool_handle is None:
+            import aiomysql  # type: ignore[import-untyped]
 
-        s = self._settings
-        return await aiomysql.connect(
-            host=s.checkpointer_mysql_host,
-            port=s.checkpointer_mysql_port,
-            user=s.checkpointer_mysql_user,
-            password=s.checkpointer_mysql_password.get_secret_value(),
-            db=s.checkpointer_mysql_database,
-            autocommit=True,
-        )
+            s = self._settings
+            self._pool_handle = await aiomysql.create_pool(
+                host=s.checkpointer_mysql_host,
+                port=s.checkpointer_mysql_port,
+                user=s.checkpointer_mysql_user,
+                password=s.checkpointer_mysql_password.get_secret_value(),
+                db=s.checkpointer_mysql_database,
+                autocommit=True,
+                minsize=1,
+                maxsize=4,
+                pool_recycle=3600,
+            )
+        return await self._pool_handle.acquire()
 
     async def _write(self, record: ToolCallRecord) -> None:
         conn = None
         try:
-            conn = await self._connect()
+            conn = await self._acquire_conn()
             async with conn.cursor() as cur:
                 if not self._table_ready:
                     await cur.execute(_MYSQL_DDL)
@@ -312,10 +321,12 @@ class MySqlToolCallRecorder:
             logger.exception("toollog: mysql insert failed")
         finally:
             if conn is not None:
-                conn.close()
+                # 归还连接池（acquire 的配对释放；aiomysql 的 release 即
+                # 归还，连接保持打开复用——不再每条同步 close）。
+                self._pool_handle.release(conn)
 
     async def list_for_thread(self, thread_id: str, limit: int = 100) -> list[dict[str, Any]]:
-        conn = await self._connect()
+        conn = await self._acquire_conn()
         try:
             async with conn.cursor() as cur:
                 await cur.execute(
@@ -341,10 +352,10 @@ class MySqlToolCallRecorder:
                 for r in reversed(rows)
             ]
         finally:
-            conn.close()
+            self._pool_handle.release(conn)
 
     async def list_recent(self, *, since_ts: float, limit: int = 5000) -> list[dict[str, Any]]:
-        conn = await self._connect()
+        conn = await self._acquire_conn()
         try:
             async with conn.cursor() as cur:
                 await cur.execute(
@@ -365,7 +376,7 @@ class MySqlToolCallRecorder:
                 for r in reversed(rows)
             ]
         finally:
-            conn.close()
+            self._pool_handle.release(conn)
 
 
 def build_tool_call_recorder(settings: Settings) -> ToolCallRecorder | None:

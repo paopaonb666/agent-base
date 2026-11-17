@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import sys
 import time
@@ -21,7 +22,9 @@ from agent_base.extensions.costmeter import (
     MemoryCostLedger,
     MysqlCostLedger,
     SqliteCostLedger,
+    UsageRecord,
 )
+from fakes import FakeRedisService
 
 _SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -565,3 +568,52 @@ async def test_mysql_ledger_roundtrip() -> None:
         async with conn.cursor() as cur:
             await cur.execute("DROP DATABASE IF EXISTS `agent_base_cost_test`")
         conn.close()
+class _FlakyRedis(FakeRedisService):
+    """对指定键抛错的 fake：模拟 Redis 抖动窗口内的部分失败。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_keys: set[str] = set()
+
+    async def incr_by_float_with_ttl(self, key: str, amount: float, *, ttl_seconds: int) -> None:
+        if key in self.fail_keys:
+            raise RuntimeError("redis connection lost mid-batch")
+        await super().incr_by_float_with_ttl(key, amount, ttl_seconds=ttl_seconds)
+
+
+def _row(cost: float, ts: float) -> UsageRecord:
+    return UsageRecord(
+        ts=ts, request_id="", model="m", profile="main",
+        prompt_tokens=1, completion_tokens=1, cache_read_tokens=0,
+        cost_cny=cost,
+    )
+
+
+def test_counter_partial_failure_retries_per_key_not_per_batch() -> None:
+    """日键累加失败、月键成功后：重试只补日键——同一 delta 不被加两次。
+
+    整批重试会把共享预算虚增（day 2.0 → retry 后 4.0，误熔断方向），
+    违反「只会少记不误熔断」；键级积压保证 day == month == 1.5 恰好一次。
+    """
+    import time as _time
+
+    from agent_base.extensions.costmeter import RedisCostCounters
+
+    fake = _FlakyRedis()
+    counters = RedisCostCounters(fake)
+    now = _time.time()
+    day_iso = datetime.fromtimestamp(now).date().isoformat()
+    month_key = f"cost:month:{day_iso[:7]}"
+    fake.fail_keys.add(f"cost:day:{day_iso}")
+    assert asyncio.run(counters.add([_row(1.5, now)])) is None
+    # 顺序投递遇错即停：日键失败 → 日月两条差额都留积压（月键未尝试）。
+    assert counters.backlog_size == 2
+    day_value = asyncio.run(fake.get(f"cost:day:{day_iso}"))
+    month_value = asyncio.run(fake.get(month_key))
+    assert day_value is None and month_value is None, "抖动窗口内两边都未入账（不会虚增）"
+    # 抖动恢复：再喂一小笔，积压里的差额与新行合并后恰好一次入账。
+    fake.fail_keys.clear()
+    asyncio.run(counters.add([_row(0.5, now)]))
+    assert counters.backlog_size == 0
+    assert float(asyncio.run(fake.get(f"cost:day:{day_iso}"))) == 2.0, "1.5（差额重试）+ 0.5（新行）= 2.0，不是 3.5"
+    assert float(asyncio.run(fake.get(month_key))) == 2.0

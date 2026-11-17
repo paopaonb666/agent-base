@@ -154,8 +154,21 @@ def make_approval_tool_executor(
         async def _run_one(tc: dict[str, Any]) -> ToolMessage:
             call_id = str(tc.get("id"))
             tool_name = str(tc.get("name"))
-            decision = decisions.get(call_id)
-            if decision is not None and decision.get("action") == "reject":
+            gated = tool_name in approval_names
+            decision = decisions.get(call_id) if gated else None
+            if gated and decision is None:
+                # 缺省拒绝（审查 P1-3 fail-safe）：命中审批门的调用没有拿到
+                # 人工决策时不执行——「缺省即放行」与审批门的存在目的相反。
+                # 正常链路里 /resume 端点已 422 校验全覆盖，这里兜住任何
+                # 绕过端点的路径（时间旅行回放/测试直驱）。未命中名单的
+                # 调用不走此分支（直通语义不变）。
+                return ToolMessage(
+                    content=f"[审批] 工具 {tool_name} 未获得人工决策，按拒绝处理："
+                            "请重新发起该调用以进入审批。",
+                    tool_call_id=call_id,
+                    name=tool_name,
+                )
+            if gated and decision.get("action") == "reject":
                 return ToolMessage(
                     content=f"[审批] 人工拒绝执行工具 {tool_name}：请改用其他方式满足请求。",
                     tool_call_id=call_id,
@@ -163,11 +176,20 @@ def make_approval_tool_executor(
                 )
             args = dict(tc.get("args") or {})
             if (
-                decision is not None
+                gated
                 and decision.get("action") == "modify"
                 and isinstance(decision.get("args"), dict)
             ):
                 args = dict(decision["args"])
+            elif gated and decision.get("action") == "modify":
+                # modify 未带 args（端点已 422 拦截，这里兜底）：按拒绝处理
+                # 而不是「人意图改参却跑原参」——改参意图未落实即不执行。
+                return ToolMessage(
+                    content=f"[审批] 工具 {tool_name} 的修改决策缺少新参数（args），"
+                            "按拒绝处理：请重新发起该调用并给出参数。",
+                    tool_call_id=call_id,
+                    name=tool_name,
+                )
             tool = tool_map.get(tool_name)
             if tool is None:
                 return ToolMessage(
@@ -248,8 +270,11 @@ def build_single_agent_graph(
             # 的示例——教模型调不在绑定集里的工具等于教它幻觉。
             segment = await fewshot.render_segment(query, available=bound_names)
             if segment:
-                # 与模块提示词同规则：临时拼装、不落库、不参与去重。
-                model_input = [SystemMessage(content=segment), *model_input]
+                # 与模块提示词同规则：临时拼装、不落库、不参与去重。插入在
+                # 模块提示词**之后**（审查 P2-7：此前整体前插会让 few-shot
+                # 段跑到模块提示词前面，弱化提示词的首位权重）。
+                insert_at = 1 if system_prompt is not None else 0
+                model_input.insert(insert_at, SystemMessage(content=segment))
         final = await _stream_and_accumulate(bound, model_input)
         if final is None:
             return {"messages": []}

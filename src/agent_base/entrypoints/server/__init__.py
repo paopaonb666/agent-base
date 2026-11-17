@@ -165,28 +165,27 @@ def create_app(
                 counters=counters,
             )
 
-            # Redis 累加失败的积压行：下个 flush 周期连同新行重试（有界，
-            # 极端场景丢最老的——方向安全，只会少记不误熔断）。
-            counter_backlog: list[UsageRecord] = []
+            # 跨 worker 计数器（ADR-012）：积压在 RedisCostCounters 内部按
+            # **键**记账（失败的键下轮只重试未完成键——同一 delta 不会被加
+            # 两次；整批重试会虚增共享预算，审查 P1-1 的修复），flush 循环
+            # 只负责喂「本轮成功落库」的行。
 
             async def _flush_cost_ledger() -> None:
-                nonlocal counter_backlog
                 while True:
                     await asyncio.sleep(_COST_FLUSH_INTERVAL_SECONDS)
+                    # 快照 → 写库 → 成功才喂计数器：写失败的批次不再喂计数器
+                    # （否则存储恢复后同一批行会重复累加、虚增共享预算，误熔
+                    # 断方向）；计数器侧失败由其键级积压兜底（方向安全：只会
+                    # 少记，不会误熔断）。
                     rows = COST_METER.take_pending()
-                    if counters is not None and (counter_backlog or rows):
-                        attempt = counter_backlog + rows
-                        try:
-                            await counters.add(attempt)
-                            counter_backlog = []
-                        except Exception:
-                            counter_backlog = attempt[-10000:]
-                            logger.warning(
-                                "cost: Redis 计数器累加失败（SQL 账本照写，"
-                                "计数差额进入下个 flush 周期重试）",
-                                exc_info=True,
-                            )
-                    await ledger.insert(rows)
+                    ok = True
+                    try:
+                        await ledger.insert(rows)
+                    except Exception:
+                        ok = False
+                        logger.warning("cost: SQL 账本写失败（本轮明细不入账，计数器不喂）", exc_info=True)
+                    if counters is not None and ok and rows:
+                        await counters.add(rows)
 
             flush_task = asyncio.create_task(_flush_cost_ledger())
         else:

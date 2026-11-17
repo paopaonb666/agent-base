@@ -165,7 +165,39 @@ class VerificationLoop:
         )
 
 
-_JSON_BLOCK_RE = re.compile(r"\{[\s\S]*\}")
+def _extract_json_object(content: str) -> str:
+    """提取第一个括号平衡的 JSON 对象（字符串字面量与转义感知）。
+
+    审查 P2-9：贪婪 ``\\{[\\s\\S]*\\}`` 会吃到最后一个 ``}``——判官输出
+    JSON 后再带含花括号的说明文字时，匹配段 json.loads 必失败、一律
+    错杀 FAIL（错杀方向白烧重试预算）。逐字符配平后 JSON 后的尾注不再
+    影响解析；fail-closed 姿态不变（真提取不出仍按 FAIL 计）。
+    """
+    start = content.find("{")
+    if start < 0:
+        raise ValueError("响应中没有 JSON 对象")
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(content)):
+        ch = content[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return content[start : i + 1]
+    raise ValueError("响应中的 JSON 对象未闭合")
 
 _JUDGE_PROMPT = """你是一个输出质量评审专家。请依据下列标准评估给定输出的质量：
 
@@ -207,10 +239,7 @@ class LLMJudgeGrader:
         try:
             response = await self._chat.ainvoke(messages)
             content = str(getattr(response, "content", response))
-            match = _JSON_BLOCK_RE.search(content)
-            if match is None:
-                raise ValueError("响应中没有 JSON 对象")
-            data = json.loads(match.group())
+            data = json.loads(_extract_json_object(content))
             verdict = Grade(str(data["verdict"]).upper())
             score = float(data["overall_score"])
             if not (0.0 <= score <= 1.0):

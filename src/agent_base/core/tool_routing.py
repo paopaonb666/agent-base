@@ -25,6 +25,7 @@ core 不 import 记忆包（ADR-003 的约束方向，由测试静态把守）�
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from collections.abc import Iterable, Sequence
@@ -79,8 +80,16 @@ def build_tool_embedder(settings: Settings) -> ToolEmbedder:
     if not matches:
         logger.info("tool routing: 无 embedder 入口点（记忆包未安装），降级为全量池")
         return NullToolEmbedder()
-    factory = matches[0].load()
-    embedder = factory(settings)
+    try:
+        factory = matches[0].load()
+        embedder = factory(settings)
+    except Exception:
+        # 「装了但坏了」（版本漂移/入口抛错）也在降级链内（审查 P2-5）：
+        # 路由是优化不是依赖——记忆包损坏不该炸掉 create_runtime。
+        logger.warning(
+            "tool routing: embedder 入口点加载失败，降级为全量池", exc_info=True
+        )
+        return NullToolEmbedder()
     # 工厂自带降级（无 key → NullEmbedding）；返回值满足 ToolEmbedder 协议。
     return embedder if embedder is not None else NullToolEmbedder()
 
@@ -133,6 +142,10 @@ class ToolRouter:
         self._registry = registry
         self._active = not isinstance(embedder, NullToolEmbedder)
         self._vectors: dict[str, list[float]] | None = None
+        # 懒索引单飞（审查 P2-6）：首个请求并发到达时共享同一次批量嵌入
+        # （无单飞时各协程都看到 _vectors None，各自发一趟全池嵌入——
+        # 幂等但浪费钱与延迟）。
+        self._index_task: asyncio.Task[bool] | None = None
 
     @property
     def active(self) -> bool:
@@ -140,22 +153,35 @@ class ToolRouter:
         return self._active
 
     async def _ensure_index(self) -> bool:
-        """首次调用时建立工具向量索引；失败返回 False（本轮降级，下轮重试）。"""
+        """首次调用时建立工具向量索引；失败返回 False（本轮降级，下轮重试）。
+
+        并发首发经 in-flight task 单飞：后来者 await 同一个任务，全池批量
+        嵌入恰好一次。
+        """
         if self._vectors is not None:
             return True
-        if not self._pool:
-            self._vectors = {}
-            return True
+        if self._index_task is None:
+            self._index_task = asyncio.create_task(self._build_index())
+        return await self._index_task
+
+    async def _build_index(self) -> bool:
+        """实际建索引（单飞体内）；失败时清空任务句柄让下轮重试。"""
         try:
-            vectors = await self._embedder.embed([_tool_text(t) for t in self._pool])
-        except Exception:  # 防御：协议承诺不抛，第三方实现未必
-            logger.warning("tool routing: 工具索引嵌入失败，本轮降级", exc_info=True)
-            return False
-        if vectors is None or len(vectors) != len(self._pool):
-            logger.info("tool routing: 嵌入不可用（冷却/未配置），本轮降级为全量池")
-            return False
-        self._vectors = {t.name: list(v) for t, v in zip(self._pool, vectors)}
-        return True
+            if not self._pool:
+                self._vectors = {}
+                return True
+            try:
+                vectors = await self._embedder.embed([_tool_text(t) for t in self._pool])
+            except Exception:  # 防御：协议承诺不抛，第三方实现未必
+                logger.warning("tool routing: 工具索引嵌入失败，本轮降级", exc_info=True)
+                return False
+            if vectors is None or len(vectors) != len(self._pool):
+                logger.info("tool routing: 嵌入不可用（冷却/未配置），本轮降级为全量池")
+                return False
+            self._vectors = {t.name: list(v) for t, v in zip(self._pool, vectors)}
+            return True
+        finally:
+            self._index_task = None
 
     def _blocked(self, name: str) -> bool:
         if self._registry is None:

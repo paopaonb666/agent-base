@@ -16,7 +16,13 @@ class ThreadIndexRepo(Protocol):
     向任意用户返回全库线程列表。
     """
 
-    async def upsert_thread_index(self, entry: ThreadIndex) -> None: ...
+    async def upsert_thread_index(self, entry: ThreadIndex) -> None:  # noqa: D102 — 见下
+        """.. deprecated:: invoke 的属主写入走 ``claim_thread_index`` 原子
+        认领（get→upsert 的两步形态在预检与写入之间有属主翻转窗口）。
+        保留协议面仅为存量实现/测试兼容——新代码不得调用，退回本方法
+        等于丢掉原子性（审查 F4）。"""
+
+        ...
 
     async def get_thread_index(self, thread_id: str) -> ThreadIndex | None: ...
 
@@ -25,6 +31,13 @@ class ThreadIndexRepo(Protocol):
     ) -> list[ThreadIndex]: ...
 
     async def delete_thread_index(self, thread_id: str) -> None: ...
+
+    async def claim_thread_index(self, entry: ThreadIndex) -> ThreadIndex:
+        """原子认领：缺席则按 ``entry`` 插入；在席且属主一致则仅刷新
+        ``updated_at``（标题保持首条语义）；在席但属主不一致则**不改动**。
+        返回权威行——调用方比较 ``user_id`` 判定越权（invoke 端点的 P0
+        属主校验 + 并发首发抢占都收敛在这一个原语里）。"""
+        ...
 
 
 @runtime_checkable
