@@ -13,6 +13,7 @@ import io.github.paopaonb666.agentbase.core.graph.EventSink;
 import io.github.paopaonb666.agentbase.core.graph.GraphBuilder;
 import io.github.paopaonb666.agentbase.core.graph.GraphState;
 import io.github.paopaonb666.agentbase.core.graph.NodeContext;
+import io.github.paopaonb666.agentbase.core.graph.PauseForApprovalException;
 import io.github.paopaonb666.agentbase.core.graph.RunConfig;
 import io.github.paopaonb666.agentbase.core.prompt.PromptComposer;
 
@@ -221,6 +222,17 @@ public final class SupervisorGraphs {
      * AiMessage 文本（output_mode="last_message"）。子图事件的三个通道
      * （StepEvent / DeltaEvent / 自定义契约事件）经转发 sink 透传到当前
      * 节点的事件出口。
+     *
+     * <p>GUI 验收三轮 R3-D3：子图以 PAUSED 终态收口（子代理撞审批门）时，
+     * 此前 lastAi=null → 返回空串 → 上游 ToolExecutionResultMessage.from(
+     * …, "") 被 langchain4j ensureNotBlank 拒绝，父图 handoffs 整流崩溃
+     * （IllegalArgumentException，run 异常终止，子代理的待审批调用不可达）。
+     * 现改为向父图抛 {@link PauseForApprovalException}——父图走既有暂停
+     * 落盘路径（detail/calls 透传子代理标记），supervisor 线程与子线程
+     * {@code <sup>@<module>} 双双暂停等审批；批准后 resume 父线程从
+     * handoffs 重入，重跑 handoff 时子图门判定经 ApprovalLedger 的
+     * byTool 派生命名空间回退（{@code <父>@<模块>} → {@code <父>}）延续
+     * 父线程上落账的决定——一次批准即放行。
      */
     private static String runHandoff(ToolExecutionRequest request, List<ChatMessage> messages,
                                      Map<String, CompiledGraph> subgraphs, NodeContext nodeCtx) {
@@ -243,11 +255,43 @@ public final class SupervisorGraphs {
                 config.userId(),
                 config.recursionLimit());
         EventSink forwardSink = nodeCtx::emit;
+        // 子图 threadId 的旧快照必须先清（GUI 验收三轮 R3-D3 追加）：runLocked
+        // 的 loadState 会恢复上次暂停残留的悬挂 tool_calls 并与本次输入
+        // append 合并（assistant(tool_calls) 后跟 human = provider 400，
+        // insufficient tool messages）——跨重启批准重试必踩。handoff 语义
+        // 本就是全新运行（langgraph-supervisor 每次 handoff 全新调用子
+        // agent，无子图快照复用）；子代理的暂停已透传到父线程（见下），
+        // 子图侧暂停快照不再有独立价值。
+        subgraph.deleteThread(subConfig);
         GraphState finalState = subgraph.stream(
                 new GraphState(messagesForSubgraph(messages), Map.of()), subConfig, forwardSink);
+        // R3-D3：子代理暂停 → 透传待审批调用到父线程（继承 calls 明细；
+        // 派生 threadId 的门判定经 byTool 回退延续父线程决定）。
+        if (finalState.extra().get("pending_approval") instanceof Map<?, ?> pending) {
+            List<Map<String, Object>> calls = new ArrayList<>();
+            if (pending.get("calls") instanceof List<?> rawCalls) {
+                for (Object call : rawCalls) {
+                    if (call instanceof Map<?, ?> callMap) {
+                        Map<String, Object> copy = new LinkedHashMap<>();
+                        for (Map.Entry<?, ?> entry : callMap.entrySet()) {
+                            copy.put(String.valueOf(entry.getKey()), entry.getValue());
+                        }
+                        calls.add(copy);
+                    }
+                }
+            }
+            String detail = String.valueOf(pending.get("detail"));
+            throw new PauseForApprovalException(
+                    "handoffs",
+                    "handoff_target=" + target + ";" + detail,
+                    calls);
+        }
         AiMessage reply = lastAi(finalState);
         if (reply == null) {
-            return "";
+            // R3-D3：无产出（防御路径——暂停透传后不应到达）不再返回空串
+            // （langchain4j ToolMessage 校验会炸整条流），改为可自愈的文本。
+            return "tool execution failed: handoff to '" + target
+                    + "' produced no answer";
         }
         String text = ContextEngine.contentText(reply);
         return text == null ? "" : text;
