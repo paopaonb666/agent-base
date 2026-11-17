@@ -805,10 +805,14 @@ public class AgentsRoutes {
         }
         String fullThreadId = new ThreadId(module, threadId).toString();
         RunRegistry.LastRun last = RunRegistry.lastRun(fullThreadId);
-        if (last == null || !userId.equals(last.userId())) {
+        // lastRun 缺失不拒绝（R3-D2 跨重启修正，与 approve 同语义）：进程
+        // 重启清空 RunRegistry，但暂停快照持久化——快照 marker 是可恢复性
+        // 的持久权威（下方 entryOverride 读取即校验）。last 存在时保留既有
+        // 掩蔽语义（非属主 404；done 400 无「继续」语义）。
+        if (last != null && !userId.equals(last.userId())) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "thread 不存在或没有可恢复的运行");
         }
-        if ("done".equals(last.termination())) {
+        if (last != null && "done".equals(last.termination())) {
             throw new HttpError(400, ErrorCode.BAD_REQUEST,
                     "该运行已正常完成，无需恢复；请发起新一轮对话");
         }
@@ -816,6 +820,7 @@ public class AgentsRoutes {
         // 决定、与图实例无关）；auto 分流（GUI 验收三轮 R3-D1）的计划暂停
         // 快照在请求模块命名空间、但 resume_node 属于 planner 图——按标记
         // 的来源图名选执行图，否则 chat 图拒绝 execute 节点（ISE，批准即崩）。
+        // last==null（跨重启）时 marker 缺席即无可恢复运行 → 404 掩蔽。
         RunConfig config = new RunConfig(fullThreadId, userId,
                 runtime.settings().agentRecursionLimit);
         GraphState snapshot = graphOr404(module).getState(config);
@@ -828,6 +833,8 @@ public class AgentsRoutes {
                     && runtime.modules().containsKey(graphName)) {
                 graph = graphOr404(graphName);
             }
+        } else if (last == null) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "thread 不存在或没有可恢复的运行");
         }
         // 在途 run → 409（权威判定在图执行的 tryLock，探针提前报错——与
         // invoke 同哲学：SSE 开始后只能以 error 事件收口）。busy 探针在选
@@ -874,8 +881,19 @@ public class AgentsRoutes {
         }
         String fullThreadId = new ThreadId(module, threadId).toString();
         RunRegistry.LastRun last = RunRegistry.lastRun(fullThreadId);
-        if (last == null || !userId.equals(last.userId())
-                || !"paused".equals(last.termination())) {
+        // lastRun 缺失不拒绝（R3-D2 跨重启修正）：RunRegistry 是进程内存、
+        // 重启即清空，而暂停快照持久化——快照 marker 是「有待审批运行」的
+        // 持久权威，call_id 校验（下方）本来就是掩蔽层。last 存在但非 paused
+        // 仍有掩蔽语义（有更新 run 记录说明 marker 是残留）。
+        final boolean hasPausedRun;
+        if (last == null) {
+            hasPausedRun = true; // 信任快照（下方 call_id/marker 校验兜底掩蔽）
+        } else if (!userId.equals(last.userId())) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "thread 不存在或没有待审批的运行");
+        } else {
+            hasPausedRun = "paused".equals(last.termination());
+        }
+        if (!hasPausedRun) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "thread 不存在或没有待审批的运行");
         }
         CompiledGraph graph = graphOr404(module);
@@ -885,10 +903,14 @@ public class AgentsRoutes {
         // pending_approval 标记的 calls 明细里（GUI 验收三轮 R3-D2——
         // planner execute 子任务内的暂停，快照尾无悬挂 tool_calls，明细
         // 随标记落盘）；计划审批（A-#62）用保留键 "plan"（pending
-        // detail=plan）。两者都走 404 掩蔽（不给枚举通道）。
+        // detail=plan）。两者都走 404 掩蔽（不给枚举通道）。快照缺席或无
+        // marker（last==null 的信任路径落空）→ 统一 404 掩蔽。
         boolean known = false;
         String knownToolName = null;
         Object pendingRaw = snapshot == null ? null : snapshot.extra().get("pending_approval");
+        if (pendingRaw == null) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "thread 不存在或没有待审批的运行");
+        }
         boolean planPending = pendingRaw instanceof Map<?, ?> pending
                 && "plan".equals(String.valueOf(pending.get("detail")));
         if ("plan".equals(callId)) {
@@ -1001,29 +1023,57 @@ public class AgentsRoutes {
         }
         threadOwnerOr404(module, threadId, userId);
         String fullThreadId = new ThreadId(module, threadId).toString();
+        Map<?, ?> marker = pendingMarker(module, fullThreadId, userId);
         if (runtime.planStore() != null) {
             Map<String, Object> stored = runtime.planStore().getPlan(fullThreadId);
             if (stored != null) {
-                Map<String, Object> out = new LinkedHashMap<>();
-                out.put("thread_id", threadId);
-                out.put("module", stored.getOrDefault("module", module));
-                out.put("tasks", stored.getOrDefault("tasks", List.of()));
-                out.put("cursor", numberOr(stored.get("cursor"), 0));
-                out.put("replans", numberOr(stored.get("replans"), 0));
-                out.put("pending_approval", planPendingApproval(fullThreadId, userId));
+                Map<String, Object> out = planView(threadId, module, stored, marker);
                 return out;
             }
         }
         // 表缺席时回退读 planner 图状态；从未跑过 plan 返回空默认值。
         GraphState snapshot = runtime.graph("planner")
                 .getState(new RunConfig(fullThreadId, userId, runtime.settings().agentRecursionLimit));
+        Map<String, Object> derived = new LinkedHashMap<>();
+        derived.put("module", module);
+        derived.put("tasks", snapshot != null ? snapshot.getOrDefault("tasks", List.of()) : List.of());
+        derived.put("cursor", snapshot != null ? numberOr(snapshot.get("cursor"), 0) : 0);
+        derived.put("replans", snapshot != null ? numberOr(snapshot.get("replans"), 0) : 0);
+        return planView(threadId, module, derived, marker);
+    }
+
+    /**
+     * 计划视图组装（R3-D2 additive 字段单源）：既有五键逐字节不变；
+     * 新增 pending_kind（"plan"|"tool"，无暂停不发键）与 pending_calls
+     * （工具门待审批调用明细 [{id,name}]，来自暂停标记——execute 子任务
+     * 内的暂停快照尾无悬挂 tool_calls，前端恢复视图凭此渲染逐调用审批
+     * 按钮；无明细不发键）。
+     */
+    private Map<String, Object> planView(String threadId, String module,
+                                         Map<String, Object> stored, Map<?, ?> marker) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("thread_id", threadId);
-        out.put("module", module);
-        out.put("tasks", snapshot != null ? snapshot.getOrDefault("tasks", List.of()) : List.of());
-        out.put("cursor", snapshot != null ? numberOr(snapshot.get("cursor"), 0) : 0);
-        out.put("replans", snapshot != null ? numberOr(snapshot.get("replans"), 0) : 0);
-        out.put("pending_approval", planPendingApproval(fullThreadId, userId));
+        out.put("module", stored.getOrDefault("module", module));
+        out.put("tasks", stored.getOrDefault("tasks", List.of()));
+        out.put("cursor", numberOr(stored.get("cursor"), 0));
+        out.put("replans", numberOr(stored.get("replans"), 0));
+        out.put("pending_approval", marker != null
+                && "plan".equals(String.valueOf(marker.get("detail"))));
+        if (marker != null) {
+            String detail = String.valueOf(marker.get("detail"));
+            if ("plan".equals(detail)) {
+                out.put("pending_kind", "plan");
+            } else if (detail.startsWith("pending_calls=")
+                    // R3-D3 透传形态：runHandoff 给子代理暂停加 handoff_target
+                    // 前缀（handoff_target=chat;pending_calls=…）——工具门语义
+                    // 不变，逐调用明细照透。
+                    || detail.contains(";pending_calls=")) {
+                out.put("pending_kind", "tool");
+                if (marker.get("calls") instanceof List<?> calls && !calls.isEmpty()) {
+                    out.put("pending_calls", calls);
+                }
+            }
+        }
         return out;
     }
 
@@ -1035,7 +1085,7 @@ public class AgentsRoutes {
      * 历史消息不可见，此端点是前端恢复暂停线程时唯一的权威来源。
      */
     private boolean planPendingApproval(String fullThreadId, String userId) {
-        Map<?, ?> marker = pendingMarker(fullThreadId, userId);
+        Map<?, ?> marker = pendingMarker(null, fullThreadId, userId);
         return marker != null && "plan".equals(String.valueOf(marker.get("detail")));
     }
 
@@ -1043,15 +1093,37 @@ public class AgentsRoutes {
      * 暂停线程的 pending_approval 标记（R3-D2）：null=无暂停/非属主。此前
      * 只有 detail=plan 的布尔判定——planner execute 子任务内撞工具门的暂停
      * （detail=pending_calls=…，快照尾无悬挂 tool_calls）对前端不可发现，
-     * 审批三路死锁。线程命名空间与图实例无关（同一 checkpointer）。
+     * 审批三路死锁。快照按 threadId 平铺在共享 checkpointer，与图实例无关
+     * ——但 R3-D3 实测 supervisor 命名空间的暂停经 planner 图读取拿不到
+     * （读路径与 approve 端点的请求模块图不同构），故与 approve 同构：优先
+     * 请求模块图；fast-profile 视图的模块集与主 runtime 共享，读同一
+     * checkpointer，图实例不影响快照内容。
      */
-    private Map<?, ?> pendingMarker(String fullThreadId, String userId) {
+    private Map<?, ?> pendingMarker(String module, String fullThreadId, String userId) {
         RunRegistry.LastRun last = RunRegistry.lastRun(fullThreadId);
-        if (last == null || !"paused".equals(last.termination())) {
+        // lastRun 语义（R3-D2 修正）：仅用于压制「有更新 run 记录但非暂停」
+        // 的残留 marker（暂停后未 resume 直接发新消息，图从 entry 重入不清
+        // marker）。last==null 不拒绝——RunRegistry 是进程内存，后端重启即
+        // 清空，而快照 marker 持久化跨重启（SQL/Redis）；依赖 lastRun 会让
+        // 重启后的暂停线程探测永久失效（实测 23:45 last=null 误判）。前端
+        // 暂停收尾的立即探测也可能撞 recordLastRun 的登记竞态（done 事件
+        // 先于收尾登记到达），同被此修正覆盖。
+        if (last != null && !"paused".equals(last.termination())) {
             return null;
         }
-        GraphState snapshot = runtime.graph("planner")
-                .getState(new RunConfig(fullThreadId, userId, runtime.settings().agentRecursionLimit));
+        GraphState snapshot = null;
+        if (module != null && knownModule(module)) {
+            try {
+                snapshot = graphOr404(module).getState(
+                        new RunConfig(fullThreadId, userId, runtime.settings().agentRecursionLimit));
+            } catch (HttpError ignored) {
+                // 404（模块图缺失等）：回落 planner 图读取。
+            }
+        }
+        if (snapshot == null) {
+            snapshot = runtime.graph("planner")
+                    .getState(new RunConfig(fullThreadId, userId, runtime.settings().agentRecursionLimit));
+        }
         return snapshot != null
                 && snapshot.extra().get("pending_approval") instanceof Map<?, ?> pending
                 ? pending
