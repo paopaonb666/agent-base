@@ -143,7 +143,7 @@ class SnapshotCache(Protocol):
 
 
 class ContextSnapshotCache:
-    """线程级冻结注入段的 LRU 缓存（成本治理 T2.1；进程内实现）。
+    """线程级冻结注入段的 LRU 缓存（进程内实现）。
 
     键 (user_id, agent_id, thread_id, summary_node)。单进程口径（与
     /metrics 同款局限）；多 worker 共享见 ``RedisSnapshotCache``。

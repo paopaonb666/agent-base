@@ -12,7 +12,6 @@
 的东西，而是持续运行在更大系统中的组件（cron 定时任务、webhook、消息通道触发）。
 
 本项目现状：
-- 有进程内周期任务先例（server lifespan 中成本账本 5s flush 循环）；
 - 有 fire-and-forget 通道（`spawn_background`：强引用 + 异常落日志）；
 - 有"进程外 cron + 脚本"形态（`scripts/memory_nightly_capture.py`），但无观测、
   无失败退避、无手动触发入口；
@@ -31,7 +30,7 @@
      解析失败启动 fail-fast（启用即承诺）；
    - 每任务独立执行循环：到点 → `spawn_background` 执行 → 失败**指数退避**
      （基数可配，封顶 1h），连续失败计数进 `/health`；
-   - 调度器随 server lifespan 启停（仿 `_flush_cost_ledger` 先例）。
+   - 调度器随 server lifespan 启停。
 2. **任务类型注册表**（进程内 dict，模块可扩展）：首期内置两个类型——
    - `memory_nightly_capture`：把 `scripts/memory_nightly_capture.py` 的
      `capture_since` 逻辑收编为可调用（脚本改为薄壳，行为不变）；

@@ -67,6 +67,8 @@ docs/plans/
 *.sqlite3
 *.log
 gui-test-screenshots/
+gui-test-idle-run/
+artifacts/
 .extreme-fixtures/
 
 # ZCode workspace file-watch rules (auto-synced FROM .gitignore by the tool)

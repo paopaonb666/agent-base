@@ -3,6 +3,78 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取→合并→报告），
+实体级结构化抽取、检查点断点续跑、CSV/JSON/Markdown 产物导出——长任务
+数据挖掘不再走 chat 的单轮 ReAct 循环（实测 46 次搜索后产出仍是"对话
+文本"的架构级失败，见 ADR-014 背景）。
+
+### Added
+
+- `miner` 模块（`src/agent_base/modules/miner/`）：`AGENT_MODULES` 加入
+  `miner` 即启用。抽取扇出为节点内有界并发（`MINER_EXTRACT_CONCURRENCY`，
+  默认 4），外层图恒定 5 个节点步，recursion_limit 不随候选数膨胀；
+  候选数硬上限 `MINER_MAX_CANDIDATES`（默认 40）。
+- 仓库首个 `with_structured_output` 用户：SeedPlan / CandidateList /
+  RecordDraft 三个结构化契约（字段英文标识符 + 中文描述，表头在渲染层
+  映射）；抽取纪律"只依据正文、宁缺勿造"写入提示词。
+- 正文抓取两级来源：MCP fetch server（`MCP_SERVERS_JSON` 的
+  mcp-server-fetch，池内工具名 `web_fetch`）→ 失败降级为搜索摘要回查
+  （web_search 以"姓名 单位"回查），降级原因披露进记录 notes 与 errors。
+- `POST /v1/agents/{module}/threads/{thread_id}/continue`：断点续跑
+  端点——`astream(None)` 从最后 checkpoint 重放未完成节点，extract 幂等
+  跳过已 done 候选（零重复消耗）；与审批 resume（要求 pending interrupt）
+  分工明确：continue 要求已有落盘状态，未知线程 404。
+- scheduler job type `miner_batch`：目标清单离线批跑（线程 id = 目标
+  哈希，重跑=续跑；Redis 全局锁多实例去重；单目标失败不中断批次）。
+- 产物三件套写 `MINER_ARTIFACT_DIR`（默认 `./artifacts/miner`）：CSV
+  （utf-8-sig）/ JSON / Markdown；进度走 PlanEvent 契约（阶段行 + 每
+  候选一行）与 `plan_snapshots` 旁路持久化，前端零改动渲染进度。
+- merge 保守语义：NFKC 归一（姓名, 单位）去重；差异化字段一律
+  `[冲突]` 披露并整体降级为组内最低置信度，绝不静默取舍。
+
+### Added（长任务融入主入口，ADR-014 决策 9）
+
+- chat 主入口自动分流：UI 默认的 `mode=auto` 下，消息命中挖掘意图
+  （规则判定，`core/task_routing.py` + 可配置正则 `TASK_ROUTING_PATTERNS`）
+  即路由 miner 管线——**用户无需切换模块**，thread 命名空间 / 记忆 / 树
+  回写全部维持请求模块不变（决策 5）。优先级：挖掘意图 > 长消息启发
+  planner > 普通对话；miner 缺席或 `TASK_ROUTING_ENABLED=false` 静默
+  降级；`mode=chat` 显式绕过；regenerate 回溯原 human 文本判定路由。
+
+### Removed
+
+- **成本治理模块整体下线**（原 T4：LLM 用量计量 + 日/月预算熔断）：与
+  长任务执行结构性冲突——miner 这类长任务（ADR-014）运行中途撞上日预算
+  会被 invoke / continue 建流前的预算门 429 打断，故计量与熔断一并移除，
+  长任务护栏回归 `AGENT_RECURSION_LIMIT` / `MINER_MAX_CANDIDATES` /
+  `TOOL_TIMEOUT_SECONDS`。涉及：`extensions/costmeter.py`、`CostSettings`
+  与 `Settings.cost`、`build_llm` 的用量采集回调、server lifespan 的账本 /
+  预算门 / flush 循环装配、invoke 与 continue 路由的 429 块、`/health` 的
+  `cost` 组件、`/metrics` 的 `llm_tokens_total` / `llm_cost_cny_total`、
+  `scripts/quality_report.py` 的成本分析节（数据源三份收为两份）、
+  `examples/budget_gate_demo.py`；`RedisService` 的 `incr_by_float` /
+  `incr_by_float_with_ttl` / `expire` 三个原语唯一调用方是成本计数器，
+  随之成为死代码一并移除。
+- 残留的 `COST_*` 环境变量由 pydantic-settings 对未知键的默认忽略吸收，
+  不新增 fail-fast（既有 `.env` 不必清理即可继续用）。
+- MySQL 基座链新增 `0011_drop_cost_usage`：删除遗留的 `cost_usage` 孤儿表
+  （该表历史上由运行时幂等 DDL 自举、从未进过迁移链；sqlite 后端无
+  alembic，孤儿表随库文件留存，无害）；Redis 残键 `cost:day:*` /
+  `cost:month:*` 自带 TTL，自动过期。
+- 文档同步：ADR-012 修剪成本计数相关段落（Redis 共享层其余用途——nonce /
+  分布式锁 / 注入快照 / SSE 镜像 / 夜间批锁——全部保留），ADR-001/006/007/008
+  修剪定位句与数据面清单。
+
+### Fixed
+
+- `core/context.py` `build_model_input` 修剪边界：预算切点落在工具
+  调用序列内时，旧实现向前 pop 会在"只剩一条孤儿 ToolMessage"的角落
+  （`len(kept)>1` 守卫恰在此刻放行）产出上游 400 拒绝的输入；改为向后
+  扩界，把配对的 AIMessage(tool_calls) 整轮纳入（回归测试
+  `test_build_model_input_boundary_inside_last_tool_run_extends_back`）。
+
 ## [0.5.0] - 2026-11-17
 
 会话消息树（ADR-013）：在长对话的任意消息节点分出岔路，每个子节点消息

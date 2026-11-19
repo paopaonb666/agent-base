@@ -112,11 +112,6 @@ async def health(request: Request) -> dict[str, Any]:
             components["redis"] = "ok"
         except Exception:
             components["redis"] = "error"
-    # 成本治理（T4.2）：仅在 COST_ENABLED=true 时出现；warn/blocked 都
-    # 会把整体状态推到 degraded（预算见底与依赖损坏同级可见）。
-    governor = getattr(request.app.state, "cost_governor", None)
-    if governor is not None:
-        components["cost"] = await governor.astatus()
     # 事件触发器（ADR-007）：启用时出现；任务连续失败 → degraded。
     scheduler = getattr(request.app.state, "scheduler", None)
     if scheduler is not None:
@@ -132,7 +127,6 @@ async def health(request: Request) -> dict[str, Any]:
 @router.get("/metrics")
 async def metrics_endpoint(request: Request) -> PlainTextResponse:
     from agent_base.extensions.metrics import (
-        COST_METRICS,
         MEMORY_METRICS,
         TOOL_METRICS,
     )
@@ -143,6 +137,5 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         metrics.render()
         + TOOL_METRICS.render_tool_metrics()
         + MEMORY_METRICS.render_memory_metrics()
-        + COST_METRICS.render_cost_metrics()
     )
     return PlainTextResponse(body, media_type="text/plain; version=0.0.4; charset=utf-8")

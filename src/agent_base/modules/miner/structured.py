@@ -1,0 +1,83 @@
+"""miner 的结构化调用降级链（ADR-014）。
+
+首选原生 ``with_structured_output(method="function_calling")``；部分
+provider 的 thinking 模式不支持强制 ``tool_choice``（实测 DeepSeek v4
+返回 400 "Thinking mode does not support this tool_choice"），另一部分
+不支持 ``response_format``（json_schema 模式）——这类 **协议级** 400
+降级为"JSON Schema 提示 + 文本解析"（planner 的 JSON 约定同款），
+业务异常（鉴权/限流）照常上抛。降级是进程级的：一旦走降级路径，
+后续调用不再重复尝试原生（省一次注定失败的往返）。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Awaitable, Callable
+from typing import Any, cast
+
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.runnables import RunnableConfig
+from pydantic import BaseModel, ValidationError
+
+# prompt, config -> schema 实例（或降级路径校验后的实例）。
+StructuredInvoke = Callable[[str, RunnableConfig], Awaitable[Any]]
+
+# 协议级 400 的特征词：命中才降级；鉴权/限流等业务错误照常上抛。
+_PROTOCOL_ERROR_MARKERS = (
+    "tool_choice",
+    "response_format",
+    "invalid_request_error",
+    "does not support",
+)
+
+_JSON_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
+
+
+def _extract_json_object(raw: str) -> dict[str, Any]:
+    """从模型输出中提取第一个 JSON 对象（容忍 ``` 围栏与前后散文）。"""
+    match = _JSON_OBJECT.search(raw)
+    if match is None:
+        raise ValueError("no JSON object found in model output")
+    parsed = json.loads(match.group(0))
+    if not isinstance(parsed, dict):
+        raise ValueError("model output is not a JSON object")
+    return parsed
+
+
+def make_structured_invoke(
+    llm: BaseChatModel, schema: type[BaseModel]
+) -> StructuredInvoke:
+    """构造 prompt → schema 实例 的降级调用器。
+
+    返回 ``async invoke(prompt, config) -> schema``。原生路径失败且
+    命中协议级错误特征时，降级为 JSON 提示 + 解析；降级一次后进程内
+    永久走降级路径。
+    """
+    state: dict[str, Any] = {
+        "native": llm.with_structured_output(schema, method="function_calling"),
+        "degraded": False,
+    }
+
+    async def invoke(prompt: str, config: RunnableConfig) -> Any:
+        if not state["degraded"]:
+            try:
+                return cast(Any, await state["native"].ainvoke(prompt, config))
+            except Exception as exc:
+                text = str(exc)
+                if not any(marker in text for marker in _PROTOCOL_ERROR_MARKERS):
+                    raise
+                state["degraded"] = True  # 进程内记住：后续直走降级路径
+        schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
+        enhanced = (
+            f"{prompt}\n\n只输出一个符合以下 JSON Schema 的 JSON 对象，"
+            f"不要输出任何其他文字（不要 markdown 围栏）：\n{schema_json}"
+        )
+        raw = str((await llm.ainvoke(enhanced, config)).content)
+        data = _extract_json_object(raw)
+        try:
+            return schema.model_validate(data)
+        except ValidationError as exc:
+            raise ValueError(f"model JSON failed schema validation: {exc}") from exc
+
+    return invoke

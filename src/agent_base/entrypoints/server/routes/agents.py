@@ -29,6 +29,7 @@ from agent_base.core.context import ATTACHMENT_CONTEXT_PREFIX
 from agent_base.core.storage import ThreadIndex
 from agent_base.core.storage import tree as tree_mod
 from agent_base.core.storage.tree import TreeBusyError, tree_write_lock
+from agent_base.core.task_routing import is_long_task
 from agent_base.core.threads import ThreadId
 from agent_base.entrypoints.server.deps import (
     get_current_user,
@@ -45,7 +46,6 @@ from agent_base.entrypoints.server.sse import (
     _heartbeat,
     sse_channel,
 )
-from agent_base.extensions.costmeter import CostBudgetExceeded
 from agent_base.extensions.events import AgentEvent, PingEvent, decode_event, encode_sse
 from agent_base.extensions.filestore import UploadedFileInfo
 from agent_base.extensions.observability import new_request_id
@@ -228,6 +228,57 @@ def _graph_or_404(rt: Any, module: str) -> Any:
         raise HTTPException(status_code=404, detail=str(detail)) from exc
 
 
+@router.post("/{module}/threads/{thread_id}/continue")
+async def continue_thread(
+    module: str,
+    thread_id: _ThreadPathParam,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+) -> StreamingResponse:
+    """断点续跑（ADR-014）：不追加任何输入，从最后 checkpoint 继续。
+
+    面向 miner 这类长任务管线：流中断 / 进程重启后，``astream(None)``
+    从最后完成的 super-step 重放未完成节点；miner 的 extract 节点幂等
+    （跳过已 done 候选），续跑不重复消耗。与 resume（审批门）的分工：
+    resume 要求 pending interrupt，409 拒绝普通续跑；continue 恰好相反
+    ——线程必须有已落盘的状态，但没有"待决策"语义要求。已自然跑完
+    （无 pending 节点）的线程 continue 是空转，直接 done，无害。
+    """
+    rt = get_runtime(request)
+    if not known_module(rt, module):
+        raise HTTPException(status_code=404, detail=f"unknown module {module!r}")
+    await _thread_owner_or_404(rt, module, thread_id, user_id)
+    graph = _graph_or_404(rt, module)
+    full_thread_id = str(ThreadId(module=module, raw=thread_id))
+    config: RunnableConfig = {
+        "recursion_limit": rt.settings.agent_recursion_limit,
+        "configurable": {"thread_id": full_thread_id, "user_id": user_id},
+    }
+    snapshot = await graph.aget_state(config)
+    if snapshot is None or not (snapshot.values or {}):
+        # 未知线程在部分 checkpointer 上返回空快照而非 None。
+        raise HTTPException(status_code=404, detail="该线程没有可续跑的状态")
+    memory = memory_or_none(rt)
+    # 续跑轮没有新 human 消息（turn_node_id=None）：记忆形成照常后台跑，
+    # 树回写按消息 id 判重、自弃锚点缺失——语义与 resume 的回写一致。
+    on_complete = _build_capture_hook(
+        memory,
+        module,
+        thread_id,
+        graph,
+        config,
+        tree_store=rt.thread_index,
+        full_thread_id=full_thread_id,
+        turn_node_id=None,
+        redis=rt.redis,
+    )
+    return StreamingResponse(
+        _event_stream(graph, None, config, thread_id, on_complete, bus=rt.redis),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
+
+
 async def _resolve_tree_parent(
     store: Any,
     full_thread_id: str,
@@ -303,20 +354,36 @@ async def _thread_owner_or_404(rt: Any, module: str, thread_id: str, user_id: st
 async def invoke(module: str, body: InvokeRequest, request: Request) -> StreamingResponse:
     """一次对话轮：SSE 流输出契约事件（ping/step/delta/sources/done/error）。"""
     rt = get_runtime(request)
-    # 预算熔断（T4.2）：在建流之前检查——429 优先于半截 SSE。只挡新的
-    # LLM 消耗；非 LLM 端点不经过这里，不受熔断影响。acheck（ADR-012）：
-    # 共享计数器在场时读跨 worker 累计。
-    governor = getattr(request.app.state, "cost_governor", None)
-    if governor is not None:
-        try:
-            await governor.acheck()
-        except CostBudgetExceeded as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
-    # 难度分流（M9）：mode 只决定调哪张图——thread 前缀、记忆 agent_id、
-    # thread_index 属主、附件绑定、记忆形成钩子全部维持请求模块不变
-    # （决策 5：图选择与线程命名空间解耦）。
+    # 难度分流（M9）+ 长任务路由（ADR-014 决策 9）：mode 只决定调哪张
+    # 图——thread 前缀、记忆 agent_id、thread_index 属主、附件绑定、记忆
+    # 形成钩子全部维持请求模块不变（决策 5：图选择与线程命名空间解耦）。
+    # 优先级（auto）：挖掘意图 > 长消息启发 plan > 普通对话。挖掘判定是
+    # 规则（core/task_routing），miner 缺席或 TASK_ROUTING_ENABLED=false
+    # 时静默回落原启发链；mode="chat" 显式绕过一切分流。
+    routing_text = body.message
+    if body.regenerate and not routing_text.strip():
+        # 重发既有 human 节点（ADR-013）：消息为空，路由要看**原文**——
+        # 否则重发一个挖掘轮会掉回 chat 图、产出对话式回答而非管线重放。
+        store = rt.thread_index
+        if store is not None and body.parent_node_id:
+            try:
+                full = str(ThreadId(module=module, raw=body.thread_id or ""))
+                nodes = await store.list_nodes(full)
+                for node in nodes:
+                    if node.node_id == body.parent_node_id and node.role == "human":
+                        routing_text = node.content if isinstance(node.content, str) else ""
+                        break
+            except Exception:
+                routing_text = ""
+    use_mining = (
+        body.mode == "auto"
+        and "miner" in rt.modules
+        and is_long_task(routing_text, rt.settings)
+    )
     use_plan = body.mode == "plan" or (
-        body.mode == "auto" and (len(body.message) > 200 or bool(body.attachments))
+        body.mode == "auto"
+        and not use_mining
+        and (len(body.message) > 200 or bool(body.attachments))
     )
     if use_plan and "planner" not in rt.modules:
         if body.mode == "plan":
@@ -333,7 +400,7 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
             status_code=400,
             detail='LLM_FAST_* 未配置：profile="fast" 不可用（配置快速档或使用默认档）',
         )
-    graph = _graph_or_404(view, "planner" if use_plan else module)
+    graph = _graph_or_404(view, "miner" if use_mining else "planner" if use_plan else module)
     if not body.message.strip() and not body.regenerate:
         raise HTTPException(status_code=400, detail="消息不能为空")
     user_thread_id = body.thread_id or new_request_id()

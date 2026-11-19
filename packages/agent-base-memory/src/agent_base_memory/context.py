@@ -108,9 +108,9 @@ def compose_context(
 ) -> str | None:
     """组装完整注入块（历史契约保留）：画像+记忆块+摘要+相关记忆合一。
 
-    成本治理（T2.1）后服务端默认改走「冻结段 + 召回段」分离注入
-    （``compose_frozen_context`` + ``compose_recall_context``）；本函数
-    保留给需要单块注入的调用方与既有测试。
+    服务端默认改走「冻结段 + 召回段」分离注入（``compose_frozen_context``
+    + ``compose_recall_context``）；本函数保留给需要单块注入的调用方与
+    既有测试。
     """
     sections: list[tuple[str, str]] = []
 

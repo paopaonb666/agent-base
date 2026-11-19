@@ -188,7 +188,7 @@ def render_transcript(messages: list[Any], max_chars: int) -> str:
 class MemoryPipeline:
     """LLM 驱动的记忆形成管线；所有步骤失败安全（绝不打断主对话）。
 
-    模型分派（成本治理）：抽取/画像合并/摘要属于"简单、大量、重复"的
+    模型分派：抽取/画像合并/摘要属于"简单、大量、重复"的
     批量工作，走快档（``fast_llm``——``LLM_FAST_*`` 装配的限流回退包装）；
     整合裁决是唯一会不可逆改动记忆库的破坏性决策步，默认永远走主力
     模型（``pipeline_profile="split"``）。``fast_llm`` 未装配时一切回落

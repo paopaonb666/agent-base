@@ -62,9 +62,6 @@ KNOWN_ENVIRONMENTS: frozenset[str] = frozenset({"development", "production"})
 # 记忆形成管线的模型分派档位（MEMORY_PIPELINE_PROFILE 的合法取值）。
 KNOWN_PIPELINE_PROFILES: frozenset[str] = frozenset({"split", "all_main", "all_fast"})
 
-# 预算超限行为（COST_ACTION 的合法取值）。
-KNOWN_COST_ACTIONS: frozenset[str] = frozenset({"warn", "block"})
-
 # 工具安全级别（ToolSpec.safety 的合法取值；TOOL_APPROVAL_SAFETY_LEVELS 据此校验）。
 KNOWN_TOOL_SAFETY_LEVELS: frozenset[str] = frozenset({"read", "network", "exec"})
 
@@ -772,6 +769,85 @@ class PlannerSettings(BaseModel):
         return value
 
 
+class MinerSettings(BaseModel):
+    """miner 模块（ADR-014 数据挖掘管线）的预算与防护：env 前缀 ``MINER_``。
+
+    super-step 语义与 planner 同源：抽取扇出内联在节点里（有界并发
+    ``asyncio.gather``），外层图恒定 5 个节点步，recursion_limit 不随
+    候选数膨胀。抓正文工具来自 MCP（``MCP_SERVERS_JSON`` 的 fetch
+    server），``fetch_tool_name`` 是它在共享池里的完整名字（默认
+    ``web_fetch`` = server 名 ``web`` + 工具名 ``fetch``）；池里缺席时
+    extract 降级为"仅用搜索摘要抽取"并逐候选记录降级原因，不会失败。
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", validate_default=True)
+
+    # 发现阶段的候选实体上限（发现无界、抽取有界——这是单轮成本的硬闸）。
+    max_candidates: int = 40
+    # scope 阶段产出的种子查询数上限。
+    seed_query_count: int = 6
+    # extract 节点内并发抓取/抽取的协程数上限。
+    extract_concurrency: int = 4
+    # 抓回正文送 LLM 前的字符截断（mcp-server-fetch 支持 max_length，此值
+    # 同时约束单次 fetch 与模型输入）。
+    fetch_max_chars: int = 20000
+    # fetch 工具在共享池里的完整名字（MCP server 名 + 工具名）。
+    fetch_tool_name: str = "web_fetch"
+    # 产物目录（csv/json/md 三份）。相对路径相对进程 cwd。
+    artifact_dir: str = "./artifacts/miner"
+
+    @field_validator("max_candidates", "seed_query_count", "extract_concurrency")
+    @classmethod
+    def _validate_positive_ints(cls, value: int, info: ValidationInfo) -> int:
+        if value < 1:
+            raise ValueError(f"{info.field_name} must be >= 1, got {value}")
+        return value
+
+    @field_validator("fetch_max_chars")
+    @classmethod
+    def _validate_fetch_max_chars(cls, value: int) -> int:
+        if value < 1000:
+            raise ValueError(f"MINER_FETCH_MAX_CHARS must be >= 1000, got {value}")
+        return value
+
+
+class TaskRoutingSettings(BaseModel):
+    """长任务路由（ADR-014 决策 9）：env 前缀 ``TASK_ROUTING_``。
+
+    chat 主入口的"挖掘意图 → miner 图"自动分流（与 planner 的难度分流
+    同一条 auto 链，挖掘优先级更高）。判定是**规则**（可配置正则），不用
+    LLM verdict——判错代价低（miner 管线对普通问题也能跑，但普通对话
+    误入会浪费搜索成本，因此模式要保守）。``mode="chat"`` 显式绕过；
+    miner 模块缺席时静默降级（与 planner 同款）。
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", validate_default=True)
+
+    # auto 模式下启用挖掘意图检测。
+    enabled: bool = True
+    # 挖掘意图正则（re.search 命中即路由 miner）。默认覆盖：
+    # 挖掘类动词 + 名单类宾语 / 多字段枚举 / 表格化诉求。
+    patterns: str = (
+        r"(挖掘|采集|抓取|爬取|搜集|收集|盘点|梳理|汇总|整理|抽取)"
+        r"[^\n]{0,30}"
+        r"(名单|名录|清单|列表|专家|人才|学者|获奖者|获得者|企业|机构|奖项|人物|数据)"
+        r"|"
+        r"(姓名|单位|职务|导师|研究领域|入选年份)[^\n]{0,24}"
+        r"(单位|职务|导师|研究领域|入选年份|联系方式)"
+        r"|"
+        r"(整理|抽取|输出|生成)[^\n]{0,16}(表格|结构化|csv|CSV|数据集)"
+    )
+
+    @field_validator("patterns")
+    @classmethod
+    def _validate_patterns(cls, value: str) -> str:
+        try:
+            re.compile(value)
+        except re.error as exc:
+            raise ValueError(f"TASK_ROUTING_PATTERNS is not a valid regex: {exc}") from exc
+        return value
+
+
 class ObservabilitySettings(BaseModel):
     """可观测性配置节：env ``LOG_JSON`` / ``HEALTH_PROBE_MODEL``。"""
 
@@ -783,62 +859,6 @@ class ObservabilitySettings(BaseModel):
 
     # /health 是否真实探测 LLM 端点可达性（会打真实网络，默认关闭）。
     health_probe_model: bool = False
-
-
-class CostSettings(BaseModel):
-    """成本治理配置节：env 前缀 ``COST_``（T4.1/T4.2）。
-
-    ``daily_cny`` / ``monthly_cny`` 为 0 表示对应周期不限额；超限行为由
-    ``action`` 决定（warn 只告警，block 熔断新的 LLM 调用——检索、历史、
-    记忆管理等非 LLM 端点不受影响）。
-    """
-
-    model_config = SettingsConfigDict(extra="ignore", validate_default=True)
-
-    enabled: bool = False
-    daily_cny: float = 0.0
-    monthly_cny: float = 0.0
-    action: str = "block"
-    # 价目表 JSON：{"model": {"input_miss": 元/百万, "input_hit": …, "output": …}}。
-    # 手工维护——以各 provider 控制台实时价为准（2026 年价格波动频繁）。
-    prices_json: str = ""
-
-    @field_validator("action")
-    @classmethod
-    def _validate_action(cls, value: str) -> str:
-        if value not in KNOWN_COST_ACTIONS:
-            raise ValueError(
-                f"unknown COST_ACTION {value!r}; expected one of {sorted(KNOWN_COST_ACTIONS)}"
-            )
-        return value
-
-    @field_validator("prices_json")
-    @classmethod
-    def _validate_prices_json(cls, value: str) -> str:
-        if not value.strip():
-            return value
-        try:
-            data = json.loads(value)
-        except ValueError as exc:
-            raise ValueError(f"COST_PRICES_JSON is not valid JSON: {exc}") from exc
-        if not isinstance(data, dict) or not all(
-            isinstance(model, str) and isinstance(table, dict) for model, table in data.items()
-        ):
-            raise ValueError(
-                "COST_PRICES_JSON must be a JSON object of "
-                '{"model": {"input_miss": …, "input_hit": …, "output": …}}'
-            )
-        return value
-
-    @property
-    def prices(self) -> dict[str, dict[str, float]]:
-        """解析后的价目表（``prices_json`` 已由 validator 保证合法）。"""
-        if not self.prices_json.strip():
-            return {}
-        data = json.loads(self.prices_json)
-        return {
-            str(k): {str(kk): float(vv) for kk, vv in table.items()} for k, table in data.items()
-        }
 
 
 class McpSettings(BaseModel):
@@ -1010,8 +1030,9 @@ class Settings(BaseSettings):
     doc_parse: DocParseSettings = Field(default_factory=DocParseSettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
     planner: PlannerSettings = Field(default_factory=PlannerSettings)
+    miner: MinerSettings = Field(default_factory=MinerSettings)
+    task_routing: TaskRoutingSettings = Field(default_factory=TaskRoutingSettings)
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
-    cost: CostSettings = Field(default_factory=CostSettings)
     mcp: McpSettings = Field(default_factory=McpSettings)
     scheduler: SchedulerSettings = Field(default_factory=SchedulerSettings)
 
@@ -1064,7 +1085,6 @@ class Settings(BaseSettings):
             # llm_fast_ 必须排在 llm_ 之前，否则会被更短的前缀先吞掉。
             "llm_fast_": "llm_fast",
             "llm_": "llm",
-            "cost_": "cost",
             "mcp_": "mcp",
             "checkpointer_": "checkpointer",
             "redis_": "redis",
@@ -1085,6 +1105,8 @@ class Settings(BaseSettings):
             "scheduler_": "scheduler",
             "memory_": "memory",
             "planner_": "planner",
+            "miner_": "miner",
+            "task_routing_": "task_routing",
             "log_json": "observability",
             "health_probe_model": "observability",
         }
@@ -1151,8 +1173,6 @@ class Settings(BaseSettings):
             return getattr(self.redis, name[len("redis_") :])
         elif name.startswith("llm_fast_"):
             return getattr(self.llm_fast, name[len("llm_fast_") :])
-        elif name.startswith("cost_"):
-            return getattr(self.cost, name[len("cost_") :])
         elif name.startswith(("memory_", "llm_", "search_", "toolkit_", "planner_")):
             section_name, inner = name.split("_", 1)
             if section_name == "toolkit" and name in (

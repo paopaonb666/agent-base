@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import re
@@ -23,6 +24,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
+
+from langchain_core.messages import HumanMessage
+from langchain_core.runnables import RunnableConfig
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.core.bootstrap import AgentRuntime
@@ -254,8 +258,92 @@ async def _run_memory_nightly_capture(rt: AgentRuntime, params: dict[str, Any]) 
     )
 
 
+async def run_miner_batch(
+    rt: AgentRuntime,
+    *,
+    goals: list[str],
+    user_id: str = "default",
+) -> dict[str, Any]:
+    """批量跑 miner 管线（ADR-014 的离线消费形态）。
+
+    ``goals`` 即挖掘目标清单：逐条经 miner 图完整跑五阶段，产物写
+    ``MINER_ARTIFACT_DIR``。线程 id 由目标哈希派生——同一目标重跑落到
+    同一线程，extract 幂等跳过已完成候选，天然的"重跑=续跑"。单目标
+    失败不中断批次（失败安全语义与夜间批一致）。
+    """
+    if "miner" not in rt.modules:
+        logger.warning("scheduler: miner 模块未启用，miner_batch 无事可做")
+        return {"processed": 0, "skipped": 0, "failed": 0, "reason": "miner_disabled"}
+    # 多实例去重（ADR-012）：与夜间批同款全局锁——不等待，抢不到即让位。
+    lock_token: str | None = None
+    if rt.redis is not None:
+        lock_token = await rt.redis.acquire_lock(
+            "lock:miner_batch",
+            ttl_seconds=rt.settings.redis.lock_ttl_seconds,
+            acquire_timeout_seconds=0.0,
+        )
+        if lock_token is None:
+            logger.info("scheduler: miner 批跑全局锁被持有（其他实例在跑），本实例让位")
+            return {"processed": 0, "skipped": 0, "failed": 0, "reason": "locked"}
+    processed = skipped = failed = 0
+    artifacts: list[str] = []
+    try:
+        graph = rt.graph("miner")
+        for goal in goals:
+            goal = goal.strip()
+            if not goal:
+                continue
+            digest = hashlib.sha1(goal.encode("utf-8")).hexdigest()[:12]
+            thread_id = f"miner:batch-{digest}"
+            config: RunnableConfig = {
+                "recursion_limit": rt.settings.agent_recursion_limit,
+                "configurable": {"thread_id": thread_id, "user_id": user_id},
+            }
+            try:
+                snapshot = await graph.aget_state(config)
+                already_done = bool((snapshot.values or {}).get("finished")) if snapshot else False
+                if already_done:
+                    skipped += 1
+                    continue
+                final = await graph.ainvoke(
+                    {"messages": [HumanMessage(content=goal)]}, config
+                )
+                artifacts.append(str((final.get("messages") or [None])[-1].content))
+                processed += 1
+            except Exception as exc:  # 单目标失败不中断批次
+                failed += 1
+                logger.warning(
+                    "scheduler: miner 批跑失败 %r：%s: %s",
+                    goal[:60],
+                    type(exc).__name__,
+                    exc,
+                )
+    finally:
+        if lock_token is not None and rt.redis is not None:
+            try:
+                await rt.redis.release_lock("lock:miner_batch", lock_token)
+            except Exception:
+                logger.warning("scheduler: miner 批跑全局锁释放失败（TTL 兜底过期）", exc_info=True)
+    summary: dict[str, Any] = {
+        "processed": processed,
+        "skipped": skipped,
+        "failed": failed,
+    }
+    if artifacts:
+        summary["last_report"] = artifacts[-1][:500]
+    logger.info("scheduler: miner_batch 完成：%s", summary)
+    return summary
+
+
+async def _run_miner_batch(rt: AgentRuntime, params: dict[str, Any]) -> dict[str, Any]:
+    goals = [str(g) for g in params.get("goals", []) if str(g).strip()]
+    user_id = str(params.get("user_id", "default")) or "default"
+    return await run_miner_batch(rt, goals=goals, user_id=user_id)
+
+
 register_job_type("noop", _run_noop)
 register_job_type("memory_nightly_capture", _run_memory_nightly_capture)
+register_job_type("miner_batch", _run_miner_batch)
 
 
 # ─────────────────────────── 调度器 ───────────────────────────

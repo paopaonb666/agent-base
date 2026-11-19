@@ -16,7 +16,6 @@
 
 本项目的数据面**已经齐备**：
 - `tool_call_records` 表：每次工具调用（args/结局/耗时/request_id/thread/module）；
-- `cost_usage` 表：每次 LLM 调用（model/profile/tokens/成本/request_id）；
 - `memory_ops` 表：记忆形成管线逐步审计；
 - metrics（滑动窗口 + 累计计数，单进程口径）。
 
@@ -25,10 +24,9 @@
 ## 决策
 
 1. **规则式分析起步，LLM 分析后置**。新增 `scripts/quality_report.py`：
-   聚合三表 → 输出报告（JSON / 文本两种形态）：
+   聚合两表 → 输出报告（JSON / 文本两种形态）：
    - 工具侧：成功率、错误 Top-K（错误文本关键词归因：timeout/permission/
      not found/rate limit…照外部方法论的模式提取）、慢工具 Top-K（P95 耗时）；
-   - 成本侧：日趋势、模型分布、超预算预警状态；
    - 记忆侧：形成管线各步骤（extract/consolidate/profile/summary）的
      ok/error 分布；
    - 四条检测规则照搬外部方法论阈值（可经参数覆盖），命中输出
@@ -50,7 +48,7 @@
 - **自动改写 harness 配置**（ConfigOptimizer 式）：prompt/检索参数的自动变更
   缺少回归验证手段（无 eval 集），违背"人审把关"原则；外部方法论自身也把
   `prompt_optimization` 列入 `human_review_required`。
-- **新建通用 trace 表（span/tree 结构）**：三张既有表 + checkpointer 状态
+- **新建通用 trace 表（span/tree 结构）**：两张既有表 + checkpointer 状态
   已覆盖当前分析维度；通用 trace 是 P2 项（若 LLM 分析立项再评估），
   现阶段引入只增运维面。
 - **做进 `/metrics`**：metrics 是进程内滑动窗口口径（重启清零、1000 样本），

@@ -154,24 +154,6 @@ class RedisService:
             return 0
         return int(await self._client.delete(*matched))
 
-    async def incr_by_float(self, key: str, amount: float) -> float:
-        return float(await self._client.incrbyfloat(self._k(key), amount))
-
-    async def incr_by_float_with_ttl(self, key: str, amount: float, *, ttl_seconds: int) -> None:
-        """``INCRBYFLOAT + EXPIRE`` 合并投递（pipeline，单次网络写入）。
-
-        成本计数器的日/月键累加原语：两命令合并成一次投递——计数路径崩溃
-        窗口不会留下「累加了但无 TTL」的永生键（分两条调用的非原子窗口
-        由此消除；审查 P1-1 附注的修复）。
-        """
-        pipe = self._client.pipeline(transaction=False)
-        pipe.incrbyfloat(self._k(key), amount)
-        pipe.expire(self._k(key), ttl_seconds)
-        await pipe.execute()
-
-    async def expire(self, key: str, *, ttl_seconds: int) -> None:
-        await self._client.expire(self._k(key), ttl_seconds)
-
     # -- Pub/Sub ------------------------------------------------------------
 
     async def publish(self, channel: str, message: str) -> int:

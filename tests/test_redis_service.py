@@ -10,9 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import time
 import uuid
-from datetime import datetime
 
 import pytest
 from pydantic import ValidationError
@@ -132,12 +130,6 @@ async def test_fake_delete_prefix_purges_only_matching() -> None:
     assert await fake.delete_prefix("snap:t1/") == 2
     assert await fake.get("snap:t2/u1/chat") == "z"
     assert await fake.delete_prefix("snap:t1/") == 0
-
-
-async def test_fake_incr_by_float_accumulates() -> None:
-    fake = FakeRedisService()
-    assert await fake.incr_by_float("cost:day", 1.25) == pytest.approx(1.25)
-    assert await fake.incr_by_float("cost:day", 0.5) == pytest.approx(1.75)
 
 
 async def test_fake_pubsub_roundtrip() -> None:
@@ -307,91 +299,6 @@ def test_health_reports_redis_component() -> None:
         body = client.get("/health").json()
         assert body["components"]["redis"] == "error"
         assert body["status"] == "degraded"
-
-
-# -- 成本计数器（跨 worker 预算门） ------------------------------------------
-
-
-def _usage(cost_cny: float, ts: float) -> object:
-    from agent_base.extensions.costmeter import UsageRecord
-
-    return UsageRecord(
-        ts=ts,
-        request_id="r",
-        model="m",
-        profile="main",
-        prompt_tokens=0,
-        completion_tokens=0,
-        cache_read_tokens=0,
-        cost_cny=cost_cny,
-    )
-
-
-async def test_cost_counters_shared_budget_gate() -> None:
-    """共享口径与进程内口径的分野：跨 worker 总和触发熔断，单进程视角看不到。"""
-    from agent_base.extensions.costmeter import (
-        CostBudgetExceeded,
-        CostGovernor,
-        CostMeter,
-        RedisCostCounters,
-    )
-
-    fake = FakeRedisService()
-    counters = RedisCostCounters(fake)  # type: ignore[arg-type]
-    now = time.time()
-    today = datetime.fromtimestamp(now).date().isoformat()
-
-    # "另一 worker"已累计 2.5 元（经计数器写入共享状态）。
-    await counters.add([_usage(2.5, now)])
-    assert float(await fake.get(f"cost:day:{today}")) == pytest.approx(2.5)
-
-    meter = CostMeter()
-    meter.restore_day(today, 1.0)  # 本进程视角只见到自己的 1.0
-
-    shared_gov = CostGovernor(
-        daily_cny=2.0, monthly_cny=0.0, action="block", meter=meter, counters=counters
-    )
-    with pytest.raises(CostBudgetExceeded):
-        await shared_gov.acheck()  # 共享 2.5 ≥ 2 → 熔断
-    assert await shared_gov.astatus() == "blocked"
-
-    # 进程内口径（无 counters）：1.0 < 2 不熔断——acheck 委托同步路径。
-    local_gov = CostGovernor(daily_cny=2.0, monthly_cny=0.0, action="block", meter=meter)
-    local_gov.check()
-    await local_gov.acheck()
-    assert local_gov.status() == "ok"
-
-    # flush 批次跨午夜的归位：行按自身 ts 落到所属日期键。
-    two_days_ago = now - 2 * 86400
-    await counters.add([_usage(10.0, two_days_ago)])
-    other_day = datetime.fromtimestamp(two_days_ago).date().isoformat()
-    assert float(await fake.get(f"cost:day:{other_day}")) == pytest.approx(10.0)
-    assert float(await fake.get(f"cost:day:{today}")) == pytest.approx(2.5)
-
-
-async def test_cost_counters_totals_fallback_on_redis_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Redis 读失败 → totals() 返回 None，预算门回退进程内值（方向安全）。"""
-    from agent_base.extensions.costmeter import CostGovernor, CostMeter, RedisCostCounters
-
-    fake = FakeRedisService()
-
-    async def boom(key: str) -> str:
-        raise RuntimeError("redis down")
-
-    monkeypatch.setattr(fake, "get", boom)
-    counters = RedisCostCounters(fake)  # type: ignore[arg-type]
-    assert await counters.totals() is None
-
-    meter = CostMeter()
-    today = datetime.now().date().isoformat()
-    meter.restore_day(today, 1.0)
-    gov = CostGovernor(
-        daily_cny=2.0, monthly_cny=0.0, action="block", meter=meter, counters=counters
-    )
-    await gov.acheck()  # 回退进程内口径（1.0 < 2），不抛
-    assert await gov.astatus() == "ok"
 
 
 # -- 记忆域共享状态（memory 包 0.2） ------------------------------------------
@@ -633,8 +540,7 @@ async def test_integration_roundtrip_and_prefix_cleanup() -> None:
         await service.set_ex("k", "v", ttl_seconds=60)
         assert await service.get("k") == "v"
         assert await service.set_nx("k", "x", ttl_seconds=60) is False
-        assert await service.incr_by_float("cost:day", 1.5) == pytest.approx(1.5)
-        assert await service.delete_prefix("") == 2  # k 与 cost:day
+        assert await service.delete_prefix("") == 1
         assert await service.get("k") is None
     finally:
         await service.delete_prefix("")

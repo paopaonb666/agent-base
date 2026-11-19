@@ -188,6 +188,52 @@ def test_build_model_input_single_oversized_message_kept() -> None:
     assert build_model_input([big], max_tokens=10) == [big]
 
 
+def test_build_model_input_boundary_inside_last_tool_run_extends_back() -> None:
+    """回归（线程 17e25e3b 实测）：预算在最后一轮工具结果内爆掉、cut 落在
+    最后一条消息上时，旧实现 kept 只剩一条孤儿 ToolMessage——`len(kept)>1`
+    的 pop 守卫恰在此刻放行，上游以 "tool must follow tool_calls" 400 拒绝。
+    修复后向后扩界：配对的 AIMessage(tool_calls) 连同工具结果整轮纳入。"""
+    calls_p1 = [
+        {"name": "web_search", "args": {"q": "a"}, "id": "c10"},
+        {"name": "web_search", "args": {"q": "b"}, "id": "c11"},
+    ]
+    calls_p2 = [
+        {"name": "web_search", "args": {"q": "c"}, "id": "c20"},
+        {"name": "web_search", "args": {"q": "d"}, "id": "c21"},
+    ]
+    messages: list[Any] = [
+        SystemMessage(content="【长期记忆上下文·固定】画像" + "固" * 200),
+        SystemMessage(content="【长期记忆上下文】召回" + "忆" * 200),
+        HumanMessage(content="挖掘任务"),
+        AIMessage(content="", tool_calls=calls_p1),
+        ToolMessage(content="果" * 6000, tool_call_id="c10", name="web_search"),
+        ToolMessage(content="果" * 6000, tool_call_id="c11", name="web_search"),
+        AIMessage(content="", tool_calls=calls_p2),
+        ToolMessage(content="果" * 6000, tool_call_id="c20", name="web_search"),
+        ToolMessage(content="果" * 6000, tool_call_id="c21", name="web_search"),
+    ]
+    # 预算刻意选在"最后一轮两条工具结果之和"与"单条"之间：cut 恰落在
+    # 最后一条消息（旧实现在这里产出孤儿 tool）。
+    trimmed = build_model_input(messages, max_tokens=7000)
+    # 上游不变量：起点不是 ToolMessage；带 tool_calls 的 AI 消息的结果
+    # 必须全部在场；tool 消息必须能向前配到未答复的 tool_call。
+    assert getattr(trimmed[0], "type", "") != "tool"
+    open_calls: set[str] = set()
+    for m in trimmed:
+        if getattr(m, "type", "") == "ai":
+            assert not open_calls, "上一条 AI(tool_calls) 的结果被裁掉"
+            open_calls = {tc["id"] for tc in getattr(m, "tool_calls", None) or []}
+        elif getattr(m, "type", "") == "tool":
+            assert m.tool_call_id in open_calls, "孤儿 tool 消息"
+            open_calls.discard(m.tool_call_id)
+        else:
+            assert not open_calls, "上一条 AI(tool_calls) 的结果被裁掉"
+    assert not open_calls
+    # 最后一轮整轮保留（预算让位于配对完整性，最多多保留一个工具轮）。
+    types = [getattr(m, "type", "") for m in trimmed]
+    assert types[-3:] == ["ai", "tool", "tool"]
+
+
 # ─────────────────────── service 组装 + 图集成 ───────────────────────
 
 

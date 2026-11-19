@@ -242,23 +242,6 @@ class FakeRedisService:
             self._expiry.pop(full, None)
         return len(matched)
 
-    async def incr_by_float(self, key: str, amount: float) -> float:
-        full = self._k(key)
-        current = float(self._data[full]) if self._alive(full) else 0.0
-        current += amount
-        self._data[full] = repr(current)
-        return current
-
-    async def incr_by_float_with_ttl(self, key: str, amount: float, *, ttl_seconds: int) -> None:
-        """INCRBYFLOAT + EXPIRE 合并投递（fake 即两条等价执行——fake 无崩溃窗口）。"""
-        await self.incr_by_float(key, amount)
-        await self.expire(key, ttl_seconds=ttl_seconds)
-
-    async def expire(self, key: str, *, ttl_seconds: int) -> None:
-        full = self._k(key)
-        if full in self._data:
-            self._expiry[full] = time.monotonic() + max(ttl_seconds, 0)
-
     async def publish(self, channel: str, message: str) -> int:
         subscribers = self._channels.get(self._k(channel), [])
         for queue in list(subscribers):

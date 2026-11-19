@@ -7,7 +7,7 @@
 
 ## 背景
 
-agent-base 的定位是"编排之上的治理基座"：长期记忆、成本治理、事件可观测、
+agent-base 的定位是"编排之上的治理基座"：长期记忆、事件可观测、
 工具治理。它必须回答一个前置问题——**图编排本身自研还是委托给成熟运行时**。
 
 候选方案与当时（2026 年 9 月）的评估结论：
@@ -31,7 +31,7 @@ agent-base 的定位是"编排之上的治理基座"：长期记忆、成本治�
    `CHECKPOINTER_BACKEND` 选择（`memory` / `sqlite` / `mysql`）。
 3. 多 Agent 编排复用 `langgraph-supervisor`，基座提供 `supervisor` 入口名，
    不另造调度协议。
-4. 基座只在 LangGraph 之上补治理设施（记忆、成本、事件、工具池），
+4. 基座只在 LangGraph 之上补治理设施（记忆、事件、工具池），
    不包装、不隐藏 LangGraph 的 API——需要自定义拓扑的模块可直接使用原生 API。
 
 ### 版本地板：`langgraph>=1.2.6` 是安全下限，不是功能偏好
@@ -53,7 +53,7 @@ agent-base 的定位是"编排之上的治理基座"：长期记忆、成本治�
 
 - 持久化、流式、恢复、多 Agent 组合由上游维护，基座专注治理能力。
 - checkpointer 后端可替换（memory / sqlite / mysql），测试可用 `memory` 零依赖跑通。
-- 生态工具（LangChain `BaseTool`、回调、追踪）直接复用，工具池与计量可以挂标准钩子。
+- 生态工具（LangChain `BaseTool`、回调、追踪）直接复用，工具池可以挂标准钩子。
 
 **约束与代价**
 

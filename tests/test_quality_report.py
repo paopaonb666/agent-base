@@ -16,7 +16,6 @@ qr = importlib.util.module_from_spec(_spec)
 assert _spec.loader is not None
 _spec.loader.exec_module(qr)
 
-from agent_base.extensions.costmeter import SqliteCostLedger, UsageRecord  # noqa: E402
 from agent_base.extensions.toollog import (  # noqa: E402
     MemoryToolCallRecorder,
     SqliteToolCallRecorder,
@@ -55,33 +54,6 @@ def test_analyze_tool_calls_metrics() -> None:
     assert section["tools_with_errors"]["repl"] == 1
     slow = section["slow_tools"][0]
     assert slow["tool"] == "repl" and slow["p95_ms"] == pytest.approx(30_000.0)
-
-
-def test_analyze_costs_grouping() -> None:
-    day = 1_700_000_000.0
-    rows = [
-        {"ts": day, "model": "m1", "prompt_tokens": 100, "completion_tokens": 50, "cost_cny": 0.1},
-        {
-            "ts": day + 1,
-            "model": "m1",
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "cost_cny": 0.2,
-        },
-        {
-            "ts": day + 90_000,
-            "model": "m2",
-            "prompt_tokens": 10,
-            "completion_tokens": 5,
-            "cost_cny": 0.5,
-        },
-    ]
-    section = qr.analyze_costs(rows)
-    assert section["calls"] == 3
-    assert section["total_cny"] == pytest.approx(0.8)
-    assert section["total_tokens"] == 315
-    assert next(iter(section["by_model"])) == "m2"  # 成本降序
-    assert len(section["by_day"]) >= 1
 
 
 def test_analyze_memory_ops_steps() -> None:
@@ -146,7 +118,7 @@ def test_rules_pipeline_fail_spike() -> None:
 
 
 def test_build_report_summary() -> None:
-    report = qr.build_report([], [], [], since_ts=time.time() - 3600)
+    report = qr.build_report([], [], since_ts=time.time() - 3600)
     assert report["summary"] == {"issue_count": 0, "worst_severity": "none"}
     assert report["thresholds"]["success_rate"] == 0.8
     text = qr.render_text(report)
@@ -198,83 +170,27 @@ async def _sleep(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
-async def test_sqlite_cost_ledger_list_recent(tmp_path: Path) -> None:
-    ledger = await SqliteCostLedger.create(str(tmp_path / "cost.db"))
-    try:
-        now = time.time()
-        await ledger.insert(
-            [
-                UsageRecord(
-                    ts=now,
-                    request_id="r1",
-                    model="deepseek-chat",
-                    profile="main",
-                    prompt_tokens=100,
-                    completion_tokens=20,
-                    cache_read_tokens=0,
-                    cost_cny=0.05,
-                ),
-                UsageRecord(
-                    ts=now - 100_000,  # 窗口外
-                    request_id="r0",
-                    model="old",
-                    profile="main",
-                    prompt_tokens=1,
-                    completion_tokens=1,
-                    cache_read_tokens=0,
-                    cost_cny=9.0,
-                ),
-            ]
-        )
-        rows = await ledger.list_recent(since_ts=now - 10)
-        assert [r.request_id for r in rows] == ["r1"]
-        assert rows[0].model == "deepseek-chat"
-    finally:
-        await ledger.aclose()
-
-
 # ─────────────────────────── 端到端（sqlite 后端） ───────────────────────────
 
 
 async def test_collect_rows_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """经协议取数 → 报告：三数据源中工具与成本两节可端到端验证。"""
+    """经协议取数 → 报告：工具节可端到端验证。"""
     db = tmp_path / "state.db"
     monkeypatch.setenv("CHECKPOINTER_BACKEND", "sqlite")
     monkeypatch.setenv("CHECKPOINTER_SQLITE_PATH", str(db))
     recorder = SqliteToolCallRecorder(str(db))
-    ledger = await SqliteCostLedger.create(str(db))
     try:
         recorder.record(ToolCallRecord(call_id="a", tool="search", status="ok", duration_ms=50))
         recorder.record(
             ToolCallRecord(call_id="b", tool="search", status="error", error_text="rate limit")
         )
         await _drain(recorder)
-        now = time.time()
-        await ledger.insert(
-            [
-                UsageRecord(
-                    ts=now,
-                    request_id="r",
-                    model="deepseek-chat",
-                    profile="main",
-                    prompt_tokens=10,
-                    completion_tokens=5,
-                    cache_read_tokens=0,
-                    cost_cny=0.01,
-                )
-            ]
-        )
     finally:
         await recorder.aclose()
-        await ledger.aclose()
 
     rows = await qr.collect_rows(time.time() - 60, limit=100)
     assert {r["tool"] for r in rows["tools"]} == {"search"}
-    assert [r["model"] for r in rows["costs"]] == ["deepseek-chat"]
-    report = qr.build_report(
-        rows["tools"], rows["costs"], rows["memory"], since_ts=time.time() - 60
-    )
+    report = qr.build_report(rows["tools"], rows["memory"], since_ts=time.time() - 60)
     assert report["tools"]["total"] == 2
-    assert report["costs"]["calls"] == 1
     # 记忆节缺席（未装记忆包的形态）不炸、如实标注。
     assert report["memory_pipeline"]["total"] == 0

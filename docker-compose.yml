@@ -5,8 +5,8 @@
 #
 # The app waits for MySQL's health check, applies both Alembic chains (base
 # schema, then the memory package's own chain in alembic_version_memory), then
-# starts uvicorn. Redis carries shared governance state (cost counters, nonce
-# replay guard, distributed locks, SSE mirror; ADR-012) and is on by default —
+# starts uvicorn. Redis carries shared governance state (nonce replay guard,
+# distributed locks, SSE mirror; ADR-012) and is on by default —
 # set REDIS_ENABLED=false in .env to fall back to in-process state. Secrets
 # stay in .env (ignored by git) and are never baked into the image.
 
@@ -34,7 +34,7 @@ services:
 
   redis:
     image: redis:7.4
-    # AOF 持久化：成本计数器等治理状态跨重启保留（每秒 fsync，够用且轻）。
+    # AOF 持久化：nonce/锁等治理状态跨重启保留（每秒 fsync，够用且轻）。
     command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "${REDIS_PORT:-6379}:6379"

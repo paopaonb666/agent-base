@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -61,10 +60,6 @@ from agent_base.extensions.observability import (
 )
 
 logger = logging.getLogger(__name__)
-
-# 成本账本的周期落库间隔（秒）：进程被杀最多丢这个窗口的明细行，
-# 预算门读的是内存聚合值，不受影响。
-_COST_FLUSH_INTERVAL_SECONDS = 5.0
 
 __all__ = [
     "IMAGE_EXTENSIONS",
@@ -112,84 +107,13 @@ def create_app(
         if rt.redis is not None and isinstance(app.state.auth_backend, HmacHeaderAuth):
             app.state.auth_backend.bind_redis(rt.redis)
 
-        # 事件触发器（ADR-007）：声明解析在装配期完成（非法即启动失败），
-        # 循环与关闭仿照成本账本 flush 任务的形态。
+        # 事件触发器（ADR-007）：声明解析在装配期完成（非法即启动失败）。
         from agent_base.extensions.scheduler import build_scheduler
 
         scheduler_obj = build_scheduler(rt.settings, rt)
         if scheduler_obj is not None:
             scheduler_obj.start()
         app.state.scheduler = scheduler_obj
-
-        # 成本治理（T4.1/T4.2）：装配账本 + 预算门 + 周期落库。仅在
-        # COST_ENABLED=true 时激活；app.state.cost_governor 恒存在（None
-        # = 未启用），路由据此跳过预算检查。
-        cost = rt.settings.cost
-        ledger: Any = None
-        flush_task: Any = None
-        if cost.enabled:
-            from agent_base.extensions.costmeter import (
-                COST_METER,
-                CostGovernor,
-                MemoryCostLedger,
-                MysqlCostLedger,
-                RedisCostCounters,
-                SqliteCostLedger,
-                UsageRecord,
-            )
-
-            COST_METER.configure(cost.prices_json)
-            backend = rt.settings.checkpointer.backend
-            if backend == "sqlite":
-                ledger = await SqliteCostLedger.create(rt.settings.checkpointer.sqlite_path)
-            elif backend == "mysql":
-                ledger = MysqlCostLedger(rt.settings)
-            else:
-                # memory 后端零依赖不持久化：预算累计重启清零（方向安全
-                # ——只会少记不会误熔断）。
-                ledger = MemoryCostLedger()
-            # 跨 worker 计数器（ADR-012）：Redis 在场时预算门读共享累计；
-            # 计数器自带 TTL，跨重启保留，无需从账本恢复共享值。
-            counters = RedisCostCounters(rt.redis) if rt.redis is not None else None
-            # 重启恢复（进程内口径的兜底路径）：账本按日聚合回放进预算
-            # 累计（totals_by_day 返回 dict，直接遍历只会拿到 key——这里是
-            # 2026-09-20 修复的启动崩溃点：账本一旦有数据，进程重启即
-            # ValueError）。
-            for day, day_cost in (await ledger.totals_by_day()).items():
-                COST_METER.restore_day(day, day_cost)
-            app.state.cost_governor = CostGovernor(
-                daily_cny=cost.daily_cny,
-                monthly_cny=cost.monthly_cny,
-                action=cost.action,
-                meter=COST_METER,
-                counters=counters,
-            )
-
-            # 跨 worker 计数器（ADR-012）：积压在 RedisCostCounters 内部按
-            # **键**记账（失败的键下轮只重试未完成键——同一 delta 不会被加
-            # 两次；整批重试会虚增共享预算，审查 P1-1 的修复），flush 循环
-            # 只负责喂「本轮成功落库」的行。
-
-            async def _flush_cost_ledger() -> None:
-                while True:
-                    await asyncio.sleep(_COST_FLUSH_INTERVAL_SECONDS)
-                    # 快照 → 写库 → 成功才喂计数器：写失败的批次不再喂计数器
-                    # （否则存储恢复后同一批行会重复累加、虚增共享预算，误熔
-                    # 断方向）；计数器侧失败由其键级积压兜底（方向安全：只会
-                    # 少记，不会误熔断）。
-                    rows = COST_METER.take_pending()
-                    ok = True
-                    try:
-                        await ledger.insert(rows)
-                    except Exception:
-                        ok = False
-                        logger.warning("cost: SQL 账本写失败（本轮明细不入账，计数器不喂）", exc_info=True)
-                    if counters is not None and ok and rows:
-                        await counters.add(rows)
-
-            flush_task = asyncio.create_task(_flush_cost_ledger())
-        else:
-            app.state.cost_governor = None
         try:
             yield
         finally:
@@ -197,13 +121,6 @@ def create_app(
             # sqlite 连接、toollog 写线程），否则全部泄漏到进程退出。
             if scheduler_obj is not None:
                 await scheduler_obj.stop()
-            if flush_task is not None:
-                flush_task.cancel()
-            if ledger is not None:
-                await ledger.insert(COST_METER.take_pending())
-                aclose = getattr(ledger, "aclose", None)
-                if aclose is not None:
-                    await aclose()
             await rt.close()
 
     app = FastAPI(title="agent-base", version=__version__, lifespan=lifespan)

@@ -2,8 +2,8 @@
 
 本文覆盖 agent-base 的三种部署形态、环境变量最小集、健康与指标口径、
 数据库迁移、身份安全，以及容器用法。**多 worker 共享层**（Redis，ADR-012）
-自 0.4 起默认开启：成本预算计数、nonce 防重放、记忆捕获锁与注入快照跨
-进程共享；未启用 Redis 时全部回退进程内实现（单进程口径，见下文口径表）。
+自 0.4 起默认开启：nonce 防重放、记忆捕获锁与注入快照跨进程共享；
+未启用 Redis 时全部回退进程内实现（单进程口径，见下文口径表）。
 
 ## 1. 三种部署形态
 
@@ -66,11 +66,10 @@ AOF 持久化，健康检查，命名卷——承载治理状态共享，ADR-012
 | `MEMORY_AUTH_SECRET` | production 且记忆开启时 | 缺失即拒绝启动；用于 `X-User-Sig` HMAC |
 | `REDIS_ENABLED` / `REDIS_URL` | 否 | 治理状态共享层（ADR-012），默认开启；连不上即拒绝启动（启用即承诺）。本地裸跑没有 Redis 时设 `REDIS_ENABLED=false` 回退单进程口径 |
 | `CORS_ORIGINS` | 否 | 允许的前端来源，默认 `http://localhost:3000`；禁止 `*` |
-| `COST_ENABLED` / `COST_DAILY_CNY` / `COST_MONTHLY_CNY` | 否 | 成本计量与预算熔断，默认关闭 |
 | `LOG_JSON` | 否 | 生产建议 `true`，输出结构化 JSON 日志 |
 
 > 记忆后端跟随 `CHECKPOINTER_BACKEND`：选 `mysql` 时记忆、工具审计、
-> 上传文件、计划快照与成本账本都落同一个 MySQL；选 `sqlite` 时共用同一
+> 上传文件与计划快照都落同一个 MySQL；选 `sqlite` 时共用同一
 > sqlite 文件；选 `memory` 时全部不持久化。
 >
 > 同一个库里有两张版本表：`alembic_version`（基座：checkpointer、工具审计、
@@ -89,7 +88,6 @@ AOF 持久化，健康检查，命名卷——承载治理状态共享，ADR-012
 | `model` | `ok` / `error` / `unconfigured` / `misconfigured` | 默认只做配置检查；`LLM_HEALTH_PROBE_MODEL=true` 才真实探活（30s 缓存） |
 | `memory` | `ok` / `degraded` / `error` | 仅 `MEMORY_ENABLED=true` 时出现；缺席不算降级 |
 | `redis` | `ok` / `error` | 仅 `REDIS_ENABLED=true` 时出现（ADR-012）；ping 失败算 degraded |
-| `cost` | `ok` / `warn` / `blocked` | 仅 `COST_ENABLED=true` 时出现；warn/blocked 都算 degraded |
 
 容器 `HEALTHCHECK` 只验证 HTTP 可应答（存活探针）。**就绪探针**应解析
 响应体并判断 `status == "ok"`——数据库断连时服务仍应被摘流，而不是继续接请求。
@@ -100,7 +98,6 @@ Prometheus 文本格式，主要指标：
 
 - `http_requests_total{method,route,status}` / `http_request_duration_seconds`（route 用模板，避免基数爆炸）
 - `tool_calls_total{tool,outcome}`、`memory_operations_total{op,outcome}`
-- `llm_tokens_total{model,profile,kind}`、`llm_cost_cny_total`
 
 指标是**进程内聚合**：多 worker 时需在采集侧按 instance 聚合，不能假设单点数值。
 
@@ -108,8 +105,6 @@ Prometheus 文本格式，主要指标：
 
 | 能力 | 作用域 | 进程重启 | 多 worker / 多副本 |
 | --- | --- | --- | --- |
-| 成本计量与账本 | 每个进程一份 meter + 账本 | sqlite/mysql 从 `cost_usage` 恢复；`memory` 后端清零（只会少记，不会误熔断） | 各进程独立累计，预算门各自判定；需采集侧汇总 |
-| 预算熔断 | 进程内聚合值 | 账本恢复后重建 | 不跨 worker 共享，可能短暂超支 |
 | nonce 防重放 | 每个 `HmacHeaderAuth` 实例，LRU 4096 | 丢失 | 多 worker 需网关侧防重放或自定义 `AuthBackend` |
 | `/metrics` | 进程内计数器 | 归零 | 采集侧按实例聚合 |
 | 检索候选 | 每用户最多 2000 条候选 | — | 检索在进程内完成；更大规模需下推索引（H2） |
@@ -129,7 +124,6 @@ Prometheus 文本格式，主要指标：
 
 | 能力 | Redis 承载 | 语义 |
 | --- | --- | --- |
-| 预算门累计 | `cost:day:{日期}` / `cost:month:{年月}` 计数器（`INCRBYFLOAT` + TTL） | 门检查读**全部 worker 总和**；累计延迟 ≤ 一个 flush 周期（5s）；Redis 读失败回退进程内值（只会少记不误熔断） |
 | nonce 防重放 | `nonce:{user_id}:{nonce}`（`SET NX EX 2×窗口`） | 跨 worker 重放被拒；Redis 故障回退进程内 LRU |
 | 记忆捕获锁 | `lock:capture:{user_id}`（`SET NX PX` + token + Lua 安全释放） | 同用户捕获跨进程串行；等待超时跳过本轮（下一轮补上），不死等 |
 | 注入快照缓存 | `snap:{thread_id}/{user_id}/{agent_id}`（TTL 限界） | 冻结注入段跨 worker 逐字节一致 |
@@ -144,12 +138,10 @@ Prometheus 文本格式，主要指标：
 
 部署要点：
 
-1. **成本预算**已接 Redis 计数器（上表第 1 行）；`CostMeter` 调用点与
-   SQL 明细账本（`cost_usage`）不变——计数器只承载预算门的共享判定值。
-2. **nonce 防重放**已内置 Redis 方案；`AuthBackend` 契约自 0.4 起为
+1. **nonce 防重放**已内置 Redis 方案；`AuthBackend` 契约自 0.4 起为
    async（自定义后端需 `async def authenticate`）。
-3. **metrics 聚合**维持 Prometheus 按 `instance` 抓取的既定方案，不塞进应用。
-4. **SSE**：多 worker 下 invoke/resume 本就是请求内闭环（状态在共享
+2. **metrics 聚合**维持 Prometheus 按 `instance` 抓取的既定方案，不塞进应用。
+3. **SSE**：多 worker 下 invoke/resume 本就是请求内闭环（状态在共享
    checkpointer 里，落在哪个 worker 就在那个 worker 流），镜像与观察端点
    解决的是"跨实例旁路观察/前端重挂"，不是主链路扇出。
 
@@ -159,7 +151,7 @@ Prometheus 文本格式，主要指标：
 
 | 链 | 拥有者 | 版本表 | 覆盖的表 |
 | --- | --- | --- | --- |
-| 基座链 | `agent-base` | `alembic_version` | checkpointer、工具审计、上传文件、线程索引、计划快照、成本账本 |
+| 基座链 | `agent-base` | `alembic_version` | checkpointer、工具审计、上传文件、线程索引、计划快照 |
 | 记忆链 | `agent-base-memory` | `alembic_version_memory` | 六张记忆表（文档、块、向量、会话等） |
 
 两者用同一个库、同一组连接参数，但各自记录版本，可以分别升级与回滚。

@@ -7,9 +7,9 @@
 [简体中文](README.md) | **English**
 
 **A production governance foundation on top of LangGraph.** Orchestration is
-delegated to LangGraph (not reinvented here); the foundation fills the three
-facilities missing between "demo" and "production" — **long-term memory,
-cost governance, and event observability**. Business logic plugs in as
+delegated to LangGraph (not reinvented here); the foundation fills the two
+facilities missing between "demo" and "production" — **long-term memory and
+event observability**. Business logic plugs in as
 modules: five steps to onboard, zero changes to the foundation.
 
 ## Why this isn't yet another LangGraph wrapper
@@ -21,7 +21,6 @@ already implemented and tested in this repository — none of it is a roadmap:
 | Production concern | Common status quo (left to the framework) | Built into agent-base | Details |
 | --- | --- | --- | --- |
 | Long-term memory | Memory choice locks you in (Mem0/Zep/Letta architectures are mutually incompatible) | Hybrid retrieval + formation pipeline + versioned audit; the `MemoryPort` protocol inverts the dependency — modules are not bound to any implementation | [Memory system (M6)](#memory-system-m6) |
-| Cost governance | usage scattered everywhere, overspending discovered via the month-end bill | Metering on every LLM call (streaming included), daily/monthly budget circuit breaker (429), exposed via `/metrics` and `/health` | [Cost governance (T4)](#cost-governance-t4) |
 | Event observability | black-box runs, failures impossible to trace | SSE event contract (step / delta / plan / tool), `request_id` end to end | [Event contract (SSE)](#event-contract-sse) |
 | Module onboarding | business logic and framework bleed into each other | Explicit `AGENT_MODULES` manifest + fail-fast validation, five-step onboarding guide | See [Project structure](#project-structure) below |
 | Tool governance | bare functions wired straight to the model | Shared tool pool: timeout wrapping + full audit + duplicate-name fail-fast; MCP servers plug in as external tool sources | See [Configuration](#configuration-env) below |
@@ -100,7 +99,7 @@ Runtime dependencies (`pyproject.toml` [project.dependencies]):
 | `fastapi` / `uvicorn` | HTTP + SSE server entrypoint | `>=0.115` / `>=0.30` |
 | `pypdf` | Tool library parsing: PDF text extraction (prerequisite of M4) | `>=5.0`: pure Python and lightweight; PDF is the primary document-reading format, so it ships as a main dependency out of the box |
 | `httpx` / `tzdata` | Tool library basics: HTTP client for the Tavily search engine / timezone database on Windows | `>=0.27` (promoted from dev dependency) / `>=2024.1` (bundled on POSIX) |
-| `redis` | Shared governance-state layer (ADR-012): budget counters / nonce replay guard / distributed locks / injection snapshots / SSE event mirror | `>=5.0`: stable asyncio client with full type hints; `REDIS_ENABLED=false` degrades to in-process state with zero Redis usage |
+| `redis` | Shared governance-state layer (ADR-012): nonce replay guard / distributed locks / injection snapshots / SSE event mirror | `>=5.0`: stable asyncio client with full type hints; `REDIS_ENABLED=false` degrades to in-process state with zero Redis usage |
 | `python-multipart` | multipart/form parsing for the file-upload endpoint | `>=0.0.9`: officially required by FastAPI |
 
 Optional extras:
@@ -178,7 +177,7 @@ key entries:
 | `AGENT_MODULE_PACKAGES` | Import prefixes of the packages containing modules, comma-separated, searched in order (default `agent_base.modules`). Add independently distributed module packages and they become discoverable; for same-named modules the earlier package wins |
 | `CORS_ORIGINS` | Origins allowed to call the SSE endpoints cross-origin (default `http://localhost:3000`, i.e. agent-base-ui) |
 | `CHECKPOINTER_BACKEND` | `sqlite` (default; conversations survive restarts) \| `memory` (zero dependencies, not persisted) \| `mysql` (MySQL persistence, with `CHECKPOINTER_MYSQL_*`) |
-| `REDIS_ENABLED` / `REDIS_URL` | Shared governance-state layer (ADR-012, on by default): budget-gate counters / nonce replay guard / capture distributed locks / injection snapshots / SSE event mirroring shared across workers; **enabled means committed** (refuses to start when unreachable). Single-host deployments without Redis set `REDIS_ENABLED=false` to fall back to in-process state. `REDIS_KEY_PREFIX` (default `agent_base:`) isolates multiple apps on a shared instance |
+| `REDIS_ENABLED` / `REDIS_URL` | Shared governance-state layer (ADR-012, on by default): nonce replay guard / capture distributed locks / injection snapshots / SSE event mirroring shared across workers; **enabled means committed** (refuses to start when unreachable). Single-host deployments without Redis set `REDIS_ENABLED=false` to fall back to in-process state. `REDIS_KEY_PREFIX` (default `agent_base:`) isolates multiple apps on a shared instance |
 | `TOOL_TIMEOUT_SECONDS` | Per-execution tool timeout (default 30s) |
 | `TOOL_CALL_LOG_ENABLED` | Tool-call audit (M5): every call's args/result/duration persisted; the UI renders a call panel |
 | `DOC_PARSE_MAX_INPUT_BYTES` / `DOC_PARSE_MAX_OUTPUT_CHARS` | Upload document parsing limits (default 10MB / 50k chars) |
@@ -213,15 +212,14 @@ curl -N -X POST http://localhost:8000/v1/agents/chat/invoke \
 # Other endpoints: GET /health (per-component health; degraded does not crash); GET /metrics (Prometheus text, route-template label)
 ```
 
-### Quick tour: one minute each for the three governance pillars
+### Quick tour: one minute each for the two governance pillars
 
-Each of the first three rows in the table above has a reproducible minimal
+Each of the first two rows in the table above has a reproducible minimal
 demo (source in [`examples/`](examples/)):
 
 | What to see | How to run | Claim demonstrated |
 | --- | --- | --- |
 | Swap the memory backend wholesale | `python examples/custom_memory_port.py` (no API key needed) | [Long-term memory](#memory-system-m6) — modules only know the `MemoryPort` protocol; implementations are swapped at the composition root |
-| Budget circuit breaker | `python examples/budget_gate_demo.py` (no API key needed) | [Cost governance](#cost-governance-t4) — 80% warning → over-limit 429 → health `blocked` |
 | Print the event stream frame by frame | Start the server, then `python examples/sse_stream_demo.py` | [Event contract (SSE)](#event-contract-sse) — the contract is the frontend/backend decoupling surface |
 
 ## Event contract (SSE)
@@ -457,13 +455,13 @@ Known limitations:
 - The worst-case graph step count for planner-heavy use is ~34, above the
   default `AGENT_RECURSION_LIMIT=25` — raise it in .env as needed.
 
-## Cost governance (T4)
+## Query triage, model tiering and the nightly batch
 
-The token-cost foundation for a personal full-scale document-QA setup:
-query triage + model tiering + nightly batch + budget circuit breaker. In
-the target shape (Tier 0 takes ~60%, the fast tier ~30%, the primary model
-only handles adjudication and polish), the monthly bill stays in
-single-digit CNY (2026 domestic model pricing).
+The token-spend foundation for a personal full-scale document-QA setup:
+query triage + model tiering + nightly batch. In the target shape (Tier 0
+takes ~60%, the fast tier ~30%, the primary model only handles adjudication
+and polish), the expensive primary tier carries only a small number of
+high-value calls.
 
 **Query triage (three tiers)**:
 
@@ -503,29 +501,6 @@ via a sha256 state file (re-runs skip), and `--watch` polls for increments.
 Note that server-side ingestion is a background task after upload;
 retrieval visibility lags by a second or two.
 
-**Metering and budget**: with `COST_ENABLED=true`, `build_llm` attaches a
-usage-collection callback to every client (streaming `stream_usage`
-included) and prices calls against the `COST_PRICES_JSON` price table
-(CNY per million tokens, manually maintained); totals land in the
-`cost_usage` table (following the checkpointer backend; sqlite keeps a
-standalone sqlite ledger), and the daily/monthly accumulators are restored
-from the ledger after a restart. When `COST_DAILY_CNY` / `COST_MONTHLY_CNY`
-is exceeded: `COST_ACTION=block` makes invoke return 429 (only new LLM
-consumption is blocked; retrieval / history / memory management endpoints
-are unaffected), `warn` only alerts and passes; a one-time alert fires at
-the 80% threshold. Observability: `/metrics`'s
-`llm_tokens_total{model,profile,kind}` and `llm_cost_cny_total`;
-`/health`'s `cost` component (`ok|warn|blocked`; absent when disabled — not
-counted as degraded).
-
-**Known limitations**: metering and budgeting are single-process
-(multi-worker deployments aggregate at the collection side, same as
-/metrics); prices are maintained by hand; the memory backend's cost ledger
-is in-memory (reset on restart; fail-safe direction: it only under-counts
-and never falsely trips — the sqlite/mysql backends both persist and
-restore); the CLI doesn't benefit (the CLI never injects memory or
-multi-user anyway).
-
 ## Database migrations (mysql backend)
 
 Schema is versioned by **Alembic** in two independent chains (same database,
@@ -533,7 +508,7 @@ same connection parameters):
 
 | Chain | Version table | Covers |
 | --- | --- | --- |
-| Foundation | `alembic_version` | checkpointer (initial migration reuses langgraph's built-in migrations), tool audit, uploaded files, thread index, plan snapshots, cost ledger |
+| Foundation | `alembic_version` | checkpointer (initial migration reuses langgraph's built-in migrations), tool audit, uploaded files, thread index, plan snapshots |
 | Memory package | `alembic_version_memory` | the six memory tables (shipped with `agent-base-memory`) |
 
 ```bash

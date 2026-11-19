@@ -4,7 +4,7 @@
 ``ChatOpenAI`` 客户端。切换 provider 意味着在配置中修改 ``LLM_BASE_URL``
 和 ``LLM_MODEL``——永远不改代码。
 
-双档位（成本治理）：``build_llm(settings, profile="fast")`` 在 ``LLM_FAST_*``
+双档位：``build_llm(settings, profile="fast")`` 在 ``LLM_FAST_*``
 已配置时返回独立客户端（免费/低价模型吃批量任务），未配置时返回与 main
 相同的客户端——快档是优化不是依赖。``ResilientLLM`` 为免费档包装并发
 限流（免费档普遍按并发数限速）与主力模型回退。
@@ -86,16 +86,6 @@ def build_llm(settings: Settings, profile: str = "main") -> ChatOpenAI:
     kwargs: dict[str, Any] = {"model": model, "base_url": base_url}
     if api_key:
         kwargs["api_key"] = api_key
-    # 成本计量（T4.1）：enabled 时挂模型级 usage 采集 callback，并请求
-    # 流式路径回报 usage（OpenAI 兼容 provider 的 stream_options；
-    # 关闭时完全不发该参数，兼容不支持它的 provider）。
-    if settings.cost.enabled:
-        from agent_base.extensions.costmeter import COST_METER, CostMeterHandler
-
-        kwargs["stream_usage"] = True
-        kwargs["callbacks"] = [CostMeterHandler(model=model, profile=profile, meter=COST_METER)]
-    else:
-        kwargs["stream_usage"] = False
     # 快档走工具安全子类（见类 docstring：SiliconFlow 流式工具调用的
     # 协议违规）；主档保持原生客户端，行为零变化。
     client_cls: type[ChatOpenAI] = _ToolSafeStreamChatOpenAI if profile == "fast" else ChatOpenAI

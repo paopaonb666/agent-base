@@ -44,10 +44,9 @@
 
 ## 已知边界（不属于漏洞）
 
-- nonce 缓存与成本账本为**单进程口径**：多 worker 部署需网关侧防重放与
-  采集侧聚合（见 [docs/design-review.md](docs/design-review.md) H3）；
+- nonce 缓存为**单进程口径**：多 worker 部署需网关侧防重放
+  （见 [docs/design-review.md](docs/design-review.md) H3）；
 - 记忆检索单用户候选上限 2000 条，超出部分不参与召回（H2）；
-- `memory` 后端的成本账本重启清零，方向安全但会低估已花费额（H6）；
 - 基座不提供业务鉴权：公网多用户部署应注入真实 `AuthBackend`。
 
 这些是明确记录的设计取舍，请勿作为漏洞报告；如果它们在你的场景下造成

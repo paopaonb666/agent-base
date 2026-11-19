@@ -1,10 +1,9 @@
 """运行质量分析报告（ADR-008，循环工程 Loop 4 的"分析"半环）。
 
-聚合三份既有审计数据（零 schema 变更、零裸 SQL——全部经组件协议取数）：
+聚合两份既有审计数据（零 schema 变更、零裸 SQL——全部经组件协议取数）：
 
 - ``ToolCallRecorder.list_recent``（toollog）→ 成功率、错误关键词归因
   Top-K、慢工具 Top-K；
-- ``CostLedger.list_recent``（costmeter）→ 日趋势、模型分布、总成本；
 - 记忆包 store 的 ``list_ops``（未装记忆包时该节置空并说明）→
   形成管线各步骤 ok/error 分布。
 
@@ -30,7 +29,6 @@ import json
 import sys
 import time
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
 from typing import Any
 
 # 检测规则默认阈值（外部方法论 LangSmith Engine 同款起点）。
@@ -113,30 +111,6 @@ def analyze_tool_calls(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def analyze_costs(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """成本侧聚合：总量、日趋势、模型分布。"""
-    by_day: dict[str, float] = defaultdict(float)
-    by_model: dict[str, float] = defaultdict(float)
-    total = 0.0
-    tokens = 0
-    for r in rows:
-        cost = float(r.get("cost_cny") or 0)
-        total += cost
-        tokens += int(r.get("prompt_tokens") or 0) + int(r.get("completion_tokens") or 0)
-        ts = float(r.get("ts") or 0)
-        if ts > 0:
-            day = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
-            by_day[day] += cost
-        by_model[str(r.get("model") or "?")] += cost
-    return {
-        "calls": len(rows),
-        "total_cny": round(total, 4),
-        "total_tokens": tokens,
-        "by_day": dict(sorted(by_day.items())),
-        "by_model": dict(sorted(by_model.items(), key=lambda kv: kv[1], reverse=True)),
-    }
-
-
 def analyze_memory_ops(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """记忆管线聚合：各步骤 ok/error 分布与失败率。"""
     by_op: dict[str, dict[str, int]] = defaultdict(lambda: {"ok": 0, "error": 0})
@@ -207,7 +181,6 @@ def apply_rules(
 
 def build_report(
     tool_rows: list[dict[str, Any]],
-    cost_rows: list[dict[str, Any]],
     memory_rows: list[dict[str, Any]],
     *,
     since_ts: float,
@@ -222,7 +195,6 @@ def build_report(
         "since_ts": since_ts,
         "thresholds": {**DEFAULT_THRESHOLDS, **(thresholds or {})},
         "tools": tools,
-        "costs": analyze_costs(cost_rows),
         "memory_pipeline": memory,
         "issues": issues,
         "summary": {
@@ -236,11 +208,10 @@ def build_report(
 
 
 async def collect_rows(since_ts: float, *, limit: int = 5000) -> dict[str, list[dict[str, Any]]]:
-    """按 Settings 装配只读组件取三份数据；memory 包缺席时该节为空。
+    """按 Settings 装配只读组件取两份数据；memory 包缺席时该节为空。
 
-    toollog / costmeter 是基座组件（按 CHECKPOINTER_BACKEND 装配）；memory_ops
-    来自记忆包 store——脚本（非基座源码）可以直接 import 记忆包（ADR-003
-    只约束基座运行时不 import）。
+    toollog 是基座组件；memory_ops 来自记忆包 store——脚本（非基座
+    源码）可以直接 import 记忆包（ADR-003 只约束基座运行时不 import）。
     """
     from agent_base.core.config import Settings
     from agent_base.extensions.toollog import build_tool_call_recorder
@@ -251,27 +222,6 @@ async def collect_rows(since_ts: float, *, limit: int = 5000) -> dict[str, list[
     if recorder is not None:
         tool_rows = await recorder.list_recent(since_ts=since_ts, limit=limit)
         closer = getattr(recorder, "aclose", None)
-        if closer is not None:
-            await closer()
-
-    cost_rows: list[dict[str, Any]] = []
-    backend = settings.checkpointer.backend
-    if backend == "sqlite":
-        from agent_base.extensions.costmeter import SqliteCostLedger
-
-        ledger = await SqliteCostLedger.create(settings.checkpointer.sqlite_path)
-    elif backend == "mysql":
-        from agent_base.extensions.costmeter import MysqlCostLedger
-
-        ledger = MysqlCostLedger(settings)
-    else:
-        from agent_base.extensions.costmeter import MemoryCostLedger
-
-        ledger = MemoryCostLedger()
-    try:
-        cost_rows = [r.as_dict() for r in await ledger.list_recent(since_ts=since_ts, limit=limit)]
-    finally:
-        closer = getattr(ledger, "aclose", None)
         if closer is not None:
             await closer()
 
@@ -289,7 +239,7 @@ async def collect_rows(since_ts: float, *, limit: int = 5000) -> dict[str, list[
                 await store_closer()
     except ImportError:
         memory_rows = []  # 未安装记忆包：记忆节缺席（报告注明）。
-    return {"tools": tool_rows, "costs": cost_rows, "memory": memory_rows}
+    return {"tools": tool_rows, "memory": memory_rows}
 
 
 def render_text(report: dict[str, Any]) -> str:
@@ -311,12 +261,7 @@ def render_text(report: dict[str, Any]) -> str:
         lines.append(
             f"  慢工具 {slow['tool']}: p95 {slow['p95_ms'] / 1000:.1f}s（{slow['calls']} 次）"
         )
-    costs = report["costs"]
     lines += [
-        "",
-        "-- 成本 --",
-        f"LLM 调用 {costs['calls']} 次，{costs['total_cny']} 元，{costs['total_tokens']} tokens",
-        f"  模型分布：{costs['by_model']}",
         "",
         "-- 记忆管线 --",
     ]
@@ -350,7 +295,7 @@ def main() -> int:
     since_ts = time.time() - args.since_hours * 3600
     try:
         rows = asyncio.run(collect_rows(since_ts, limit=args.limit))
-        report = build_report(rows["tools"], rows["costs"], rows["memory"], since_ts=since_ts)
+        report = build_report(rows["tools"], rows["memory"], since_ts=since_ts)
     except Exception as exc:
         print(f"报告生成失败：{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

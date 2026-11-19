@@ -7,7 +7,7 @@
 **简体中文** | [English](README.en.md)
 
 **LangGraph 之上的生产治理基座。** 编排交给 LangGraph（不自研）；基座补齐
-"从 Demo 到生产"缺的三件设施——**长期记忆、成本治理、事件可观测**。
+"从 Demo 到生产"缺的两件设施——**长期记忆、事件可观测**。
 业务以模块接入，五步上手，不改基座代码。
 
 ## 为什么不是又一个 LangGraph 封装
@@ -18,7 +18,6 @@ LangGraph 解决"怎么把 Agent 编排起来"，本仓库解决"编排起来之
 | 生产关切 | 常见现状（框架自理） | agent-base 内建 | 详见 |
 | --- | --- | --- | --- |
 | 长期记忆 | 记忆选型即锁定（Mem0/Zep/Letta 三种架构互不兼容） | 混合检索 + 形成管线 + 版本审计；`MemoryPort` 协议依赖倒置，模块不绑实现 | [记忆系统（M6）](#记忆系统m6) |
-| 成本治理 | usage 散落各处，超支靠月底账单发现 | 全部 LLM 调用计量（含流式），日/月预算熔断（429），`/metrics`·`/health` 暴露 | [成本治理（T4）](#成本治理t4) |
 | 事件可观测 | 黑箱运行，出错无从追踪 | SSE 事件契约（step / delta / plan / tool），request_id 贯穿 | [事件契约（SSE）](#事件契约sse) |
 | 模块接入 | 业务与框架互相渗透 | `AGENT_MODULES` 显式清单 + fail-fast 校验，五步接入手册 | 见下文「项目结构」 |
 | 工具治理 | 裸函数直连模型 | 共享工具池：超时包装 + 全量审计 + 重名快速失败；MCP Server 即插为外部工具来源 | 见下文「配置说明」 |
@@ -90,7 +89,7 @@ pip-audit）本地与 CI 完全一致，依赖地板锁定（langgraph ≥1.2.6�
 | `fastapi` / `uvicorn` | HTTP + SSE 服务入口 | `>=0.115` / `>=0.30` |
 | `pypdf` | 工具库 parsing：PDF 文本提取（M4 前置） | `>=5.0`：纯 Python 且轻量，PDF 是文档读取的主格式，进主依赖开箱即用 |
 | `httpx` / `tzdata` | 工具库基础：Tavily 搜索引擎 HTTP 客户端 / Windows 上的时区数据库 | `>=0.27`（原 dev 依赖转正）/ `>=2024.1`（POSIX 自带） |
-| `redis` | 治理状态共享层（ADR-012）：成本预算计数 / nonce 防重放 / 分布式锁 / 注入快照 / SSE 镜像 | `>=5.0`：asyncio 客户端与类型标注稳定；`REDIS_ENABLED=false` 时零依赖回退进程内实现 |
+| `redis` | 治理状态共享层（ADR-012）：nonce 防重放 / 分布式锁 / 注入快照 / SSE 镜像 | `>=5.0`：asyncio 客户端与类型标注稳定；`REDIS_ENABLED=false` 时零依赖回退进程内实现 |
 | `python-multipart` | 文件上传端点的 multipart/form 解析 | `>=0.0.9`：FastAPI 官方要求 |
 
 可选 extras：
@@ -155,7 +154,7 @@ docker compose config --quiet  # 仅校验 compose 语法与变量插值
 | `AGENT_MODULE_PACKAGES` | 模块所在包的导入前缀，逗号分隔、按顺序查找（默认 `agent_base.modules`）。独立分发的模块包加进来即可被发现；同名模块靠前的包优先 |
 | `CORS_ORIGINS` | 允许跨域调用 SSE 端点的来源（默认 `http://localhost:3000`，即 agent-base-ui） |
 | `CHECKPOINTER_BACKEND` | `sqlite`（默认，重启可恢复对话）\| `memory`（零依赖，不持久化）\| `mysql`（MySQL 持久化，配 `CHECKPOINTER_MYSQL_*`） |
-| `REDIS_ENABLED` / `REDIS_URL` | 治理状态共享层（ADR-012，默认开）：预算门计数 / nonce 防重放 / 捕获分布式锁 / 注入快照 / SSE 事件镜像跨 worker 共享；**启用即承诺**（连不上拒绝启动）。单机无 Redis 设 `REDIS_ENABLED=false` 回退进程内实现。键前缀 `REDIS_KEY_PREFIX`（默认 `agent_base:`）隔离多应用 |
+| `REDIS_ENABLED` / `REDIS_URL` | 治理状态共享层（ADR-012，默认开）：nonce 防重放 / 捕获分布式锁 / 注入快照 / SSE 事件镜像跨 worker 共享；**启用即承诺**（连不上拒绝启动）。单机无 Redis 设 `REDIS_ENABLED=false` 回退进程内实现。键前缀 `REDIS_KEY_PREFIX`（默认 `agent_base:`）隔离多应用 |
 | `TOOL_TIMEOUT_SECONDS` | 工具单次执行超时（默认 30s） |
 | `TOOL_RETRY_*` / `TOOL_BLACKLIST_*` / `TOOL_GLOBAL_FAILURE_*` / `TOOL_ARG_REPAIR_*` | 工具韧性层（ADR-009）：瞬时错误指数退避重试（默认开，超时默认不重试）；连续失败 3 次进短时冷却（60s 起指数翻倍）；全局失败预算熔断；同工具参数连续校验失败 3 次给终止性反馈并按字段列出错误 |
 | `TOOL_ROUTING_ENABLED` / `TOOL_ROUTING_TOP_K` | 向量工具路由（ADR-010，默认关）：按查询语义召回 top-k 个 advanced 工具（basic 永远绑定，MCP 工具均为 advanced）；复用 `MEMORY_EMBEDDING_*` 提供方，未配置时优雅降级回全量池 |
@@ -192,14 +191,13 @@ curl -N -X POST http://localhost:8000/v1/agents/chat/invoke \
 # 其他端点：GET /health（分项健康，degraded 不崩溃）；GET /metrics（Prometheus 文本，路由模板 label）
 ```
 
-### 快速体验：治理三件套各一分钟
+### 快速体验：治理两件套各一分钟
 
-上表前三行的主张各有一个可复现的最小演示（源码在 [`examples/`](examples/)）：
+上表前两行的主张各有一个可复现的最小演示（源码在 [`examples/`](examples/)）：
 
 | 想看什么 | 怎么跑 | 对应主张 |
 | --- | --- | --- |
 | 记忆后端整体替换 | `python examples/custom_memory_port.py`（无需 API key） | [长期记忆](#记忆系统m6)——模块只认 `MemoryPort` 协议，实现在组合根替换 |
-| 预算熔断 | `python examples/budget_gate_demo.py`（无需 API key） | [成本治理](#成本治理t4)——80% 预警 → 超限 429 → health `blocked` |
 | 事件流逐帧打印 | 起服务后 `python examples/sse_stream_demo.py` | [事件契约（SSE）](#事件契约sse)——契约即前后端解耦面 |
 
 ## 事件契约（SSE）
@@ -382,11 +380,11 @@ SSE 事件新增 `plan`（全量任务清单，前端整表替换）：
 - planner 重度使用的最坏图步数约 34，超出默认
   `AGENT_RECURSION_LIMIT=25`——按需在 .env 调高。
 
-## 成本治理（T4）
+## 查询分诊、模型分档与夜间批
 
-自用全盘文档问答场景的 token 成本地基：查询分诊 + 模型分档 + 夜间批 +
-预算熔断。目标形态下（Tier 0 吃六成、快档吃三成、主力只管裁决与门面），
-月账单可压到个位数元（2026 年国产模型价格口径）。
+自用全盘文档问答场景的 token 开销地基：查询分诊 + 模型分档 + 夜间批。
+目标形态下（Tier 0 吃六成、快档吃三成、主力只管裁决与门面），昂贵的
+主力档只承担少量高价值调用。
 
 **查询分诊（三档）**：
 
@@ -419,29 +417,13 @@ python scripts/kb_ingest.py --dir path/to/docs --module chat --user-id alice --w
 （重复运行 skip），`--watch` 轮询增量。注意服务端摄取是上传后的后台
 任务，检索可见性滞后一两秒。
 
-**计量与预算**：`COST_ENABLED=true` 后，`build_llm` 给全部客户端挂
-usage 采集 callback（含流式 `stream_usage`），按 `COST_PRICES_JSON`
-价目表计价（元/百万 tokens，手工维护）；累计落 `cost_usage` 表（跟随
-checkpointer 后端；sqlite 为独立 sqlite 账本），进程重启后从账本恢复
-当日/当月累计。`COST_DAILY_CNY` / `COST_MONTHLY_CNY` 任一超限：
-`COST_ACTION=block` 时 invoke 返回 429（只挡新的 LLM 消耗，检索/历史/
-记忆管理端点不受影响），`warn` 只告警放行；达阈值 80% 时告警一次。
-可观测：`/metrics` 的 `llm_tokens_total{model,profile,kind}` 与
-`llm_cost_cny_total`；`/health` 的 `cost` 组件（`ok|warn|blocked`，
-未启用时缺席不算降级）。
-
-**已知局限**：计量与预算为单进程口径（多 worker 需采集侧聚合，同
-/metrics）；价目手工维护；memory 后端的成本账本为内存账本（重启清零，
-方向安全：只会少记不会误熔断——sqlite/mysql 后端均落库恢复）；CLI
-不受益（CLI 本就不注入记忆与多用户）。
-
 ## 数据库迁移（mysql 后端）
 
 表结构由 **Alembic** 版本化管理，分成两条独立的链（同一个库、同一组连接参数）：
 
 | 链 | 版本表 | 覆盖 |
 | --- | --- | --- |
-| 基座 | `alembic_version` | checkpointer（初迁移复用 langgraph 内置迁移）、工具审计、上传文件、线程索引、计划快照、成本账本 |
+| 基座 | `alembic_version` | checkpointer（初迁移复用 langgraph 内置迁移）、工具审计、上传文件、线程索引、计划快照 |
 | 记忆包 | `alembic_version_memory` | 六张记忆表（由 `agent-base-memory` 自带） |
 
 ```bash

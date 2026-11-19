@@ -84,9 +84,11 @@ def build_model_input(messages: list[Any], *, max_tokens: int) -> list[Any]:
       的缓存，不动历史），历史里的全部剔除——否则会随 checkpoint 轮轮
       累积，把上下文撑爆；
     - 从尾部按 token 预算保留近期消息（冻结头部不计入预算——它受组装
-      期预算约束）；修剪边界不得落在工具调用序列中间，保证
-      AIMessage(tool_calls) 与其 ToolMessage 成对出现；
-    - 至少保留最后一条消息（单条超预算的极端情况原样保留）。
+      期预算约束）；修剪边界不得落在工具调用序列中间：起点是 ToolMessage
+      时向后扩界，把配对的 AIMessage(tool_calls) 整轮纳入（预算让位于
+      配对完整性，最多多保留一个工具轮）；
+    - 至少保留最后一条消息（单条超预算的极端情况原样保留；若它是
+      ToolMessage 则按上一条规则向后扩界到配对的 AIMessage）。
     """
     if not messages:
         return []
@@ -139,17 +141,18 @@ def build_model_input(messages: list[Any], *, max_tokens: int) -> list[Any]:
             cut = run + 1
             break
 
-    kept = kept_indices[cut:]
+    # 3) 修剪边界安全：起点不得是 ToolMessage——它的 AIMessage(tool_calls)
+    #    已被裁掉，输入会以孤儿 tool 消息开头，上游（DeepSeek/OpenAI）以
+    #    "tool must follow tool_calls" 400 拒绝。向**后**扩界而不是向前
+    #    pop：把配对的 AIMessage(tool_calls) 连同其工具结果整轮纳入，预算
+    #    让位于配对完整性（最多多保留一个工具轮）。旧的向前 pop 在 cut 落进
+    #    最后一轮工具结果时会把 kept 砍到只剩一条孤儿 tool——`len(kept)>1`
+    #    的守卫恰在此刻放行（17e25e3b 线程实测复现）。tool 的配对
+    #    AIMessage 在 kept_indices 中必然紧邻其前，回退一步即落在安全边界。
+    while cut > 0 and getattr(messages[kept_indices[cut]], "type", "") == "tool":
+        cut -= 1
 
-    # 3) 修剪边界安全：起点不得是 ToolMessage（会拆散工具配对）。
-    while (
-        len(kept) > 1
-        and cut > 0  # 只在真的发生修剪时才牺牲边界消息
-        and getattr(messages[kept[0]], "type", "") == "tool"
-    ):
-        kept.pop(0)
-
-    body = [messages[i] for i in kept]
+    body = [messages[i] for i in kept_indices[cut:]]
     # 冻结段置顶：与本轮贴尾注入互不干扰，二者合计构成完整注入面。
     return ([frozen_message] if frozen_message is not None else []) + body
 
