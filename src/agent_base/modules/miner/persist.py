@@ -5,6 +5,12 @@ plan 检查端点读表而非图状态——跨轮/跨进程的进度查看不�
 旁路语义：写失败只记日志，绝不影响图执行；``plan_store`` 缺席时退化为
 只写图状态（照 planner.persist 约定）。``replans`` 字段 miner 不用，
 恒 0；``cursor`` 存已完成抽取的候选数。
+
+修订（候选级续跑）：extract 节点逐候选落表时，候选任务行带两个非契约
+字段——``candidate_id``（streaming.display_tasks 写入的关联键）与
+``record``（完成时嵌入的完整记录 dict）。二者只活在旁路表里：SSE 侧
+``emit_plan`` 按契约剥离，前端不可见；extract 节点入口按它们收割，
+``/continue`` 重放跳过已完成候选（进程崩溃/断流后不再整批重付）。
 """
 
 from __future__ import annotations

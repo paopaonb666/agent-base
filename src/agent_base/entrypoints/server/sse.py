@@ -54,6 +54,34 @@ def sse_channel(thread_id: str) -> str:
     return f"sse:{thread_id}"
 
 
+# 同线程运行互斥（修订）：一个线程同时只允许一个图执行流——并发
+# invoke/continue/resume 会交错写同一 checkpointer 线程（事件混流、
+# checkpoint 互相覆盖）。进程内口径（生产 uvicorn 单循环）；多 worker
+# 部署要分布式版时在此换 Redis SET NX + compare-and-delete（扩展点）。
+# 键带循环 id：asyncio.Lock 绑定创建它的循环，跨循环复用会抛
+# "bound to a different event loop"（tree._process_lock_for 同款纪律）。
+_RUN_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def _run_lock_for(full_thread_id: str) -> asyncio.Lock:
+    loop_key = id(asyncio.get_running_loop())
+    return _RUN_LOCKS.setdefault((loop_key, full_thread_id), asyncio.Lock())
+
+
+async def acquire_run_lock(full_thread_id: str) -> asyncio.Lock | None:
+    """非阻塞认领线程的运行权；已被持有（流在跑）返回 None → 调用方 409。
+
+    返回的锁由 ``_event_stream`` 在 finally 释放——断连/异常路径都覆盖。
+    ``locked()`` 预检与 ``acquire()`` 之间无竞争窗口：无竞争时 acquire
+    的快路径不产生让渡点，单线程事件循环里认领是原子的。
+    """
+    lock = _run_lock_for(full_thread_id)
+    if lock.locked():
+        return None
+    await lock.acquire()
+    return lock
+
+
 async def _emit(
     queue: asyncio.Queue[AgentEvent | None],
     event: AgentEvent,
@@ -200,9 +228,7 @@ def _build_capture_hook(
                                 tree_store, full_thread_id, leaf_node_id
                             )
                             prior_nodes = list(context.get("ancestors") or [])
-                            covered = len(
-                                [m for m in messages if not is_injected_system(m)]
-                            )
+                            covered = len([m for m in messages if not is_injected_system(m)])
                 except TreeBusyError:
                     logger.warning("tree: 会话树写锁等待超时，本轮回写自弃（下轮物化自愈）")
                     leaf_node_id = turn_node_id
@@ -333,12 +359,17 @@ async def _event_stream(
     user_thread_id: str,
     on_complete: Coroutine[Any, Any, None] | None = None,
     bus: RedisService | None = None,
+    run_lock: asyncio.Lock | None = None,
 ) -> AsyncIterator[str]:
     """一次对话轮（或审批恢复轮）的 SSE 帧（契约事件，已编码）。
 
     ``bus``（ADR-012）：Redis 在场时事件同时镜像发布到
     ``sse:{thread_id}`` 频道——本地队列仍是本连接的唯一事实源，镜像
     仅供跨实例观察端点订阅。
+
+    ``run_lock``（运行互斥）：调用方经 ``acquire_run_lock`` 认领的线程
+    运行权，在 finally 释放（取消/异常路径都覆盖）——释放前先等两个
+    内部任务终结，避免下一个流与尚在收尾的本流交叠。
     """
     queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue(maxsize=SSE_QUEUE_MAXSIZE)
     producer = asyncio.create_task(
@@ -360,3 +391,5 @@ async def _event_stream(
         for task in (producer, heartbeat):
             task.cancel()
         await asyncio.gather(producer, heartbeat, return_exceptions=True)
+        if run_lock is not None:
+            run_lock.release()

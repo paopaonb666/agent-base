@@ -31,6 +31,7 @@ from langchain_core.runnables import RunnableConfig
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.core.bootstrap import AgentRuntime
     from agent_base.core.config import Settings
+    from agent_base.extensions.redissvc import RedisService
 
 logger = logging.getLogger(__name__)
 
@@ -285,9 +286,37 @@ async def run_miner_batch(
         if lock_token is None:
             logger.info("scheduler: miner 批跑全局锁被持有（其他实例在跑），本实例让位")
             return {"processed": 0, "skipped": 0, "failed": 0, "reason": "locked"}
+
+    # 持锁期间每 TTL/3 心跳续租（compare-and-expire）——多目标批的时长
+    # 必然超过 300s 默认 TTL，无续租会让锁中途过期、另一实例重复跑全量
+    # 批（夜间批同款修复：审查 P2-1 的教训在同一文件只修了一半）。
+    async def _renew_lock_heartbeat(redis: RedisService, token: str) -> None:
+        interval = max(1.0, rt.settings.redis.lock_ttl_seconds / 3.0)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                renewed = await redis.renew_lock(
+                    "lock:miner_batch",
+                    token,
+                    ttl_seconds=rt.settings.redis.lock_ttl_seconds,
+                )
+            except Exception:
+                logger.warning("scheduler: miner 批跑锁续租请求失败（下个心跳重试）", exc_info=True)
+                continue
+            if not renewed:
+                logger.warning(
+                    "scheduler: miner 批跑锁续租失败（锁已易主）——另一实例可能已接手，"
+                    "本实例继续完成当前批（下轮触发按新锁仲裁）"
+                )
+
     processed = skipped = failed = 0
     artifacts: list[str] = []
+    renew_task: asyncio.Task[None] | None = None
     try:
+        if rt.redis is not None and lock_token is not None:
+            # 心跳只在持锁路径启动：redis 与 token 均已窄化为非 None，
+            # 闭包经参数拿到非 Optional 类型（不再需要 type: ignore）。
+            renew_task = asyncio.create_task(_renew_lock_heartbeat(rt.redis, lock_token))
         graph = rt.graph("miner")
         for goal in goals:
             goal = goal.strip()
@@ -305,9 +334,7 @@ async def run_miner_batch(
                 if already_done:
                     skipped += 1
                     continue
-                final = await graph.ainvoke(
-                    {"messages": [HumanMessage(content=goal)]}, config
-                )
+                final = await graph.ainvoke({"messages": [HumanMessage(content=goal)]}, config)
                 artifacts.append(str((final.get("messages") or [None])[-1].content))
                 processed += 1
             except Exception as exc:  # 单目标失败不中断批次
@@ -319,6 +346,10 @@ async def run_miner_batch(
                     exc,
                 )
     finally:
+        if renew_task is not None:
+            renew_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renew_task
         if lock_token is not None and rt.redis is not None:
             try:
                 await rt.redis.release_lock("lock:miner_batch", lock_token)

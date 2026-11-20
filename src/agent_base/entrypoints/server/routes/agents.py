@@ -44,6 +44,7 @@ from agent_base.entrypoints.server.sse import (
     _build_capture_hook,
     _event_stream,
     _heartbeat,
+    acquire_run_lock,
     sse_channel,
 )
 from agent_base.extensions.events import AgentEvent, PingEvent, decode_event, encode_sse
@@ -145,8 +146,8 @@ async def resume_thread(
     # 调用会「缺省放行」执行（与审批门的存在目的相反）。多余决策同样
     # 拒绝（防误批未知调用）。执行器侧另有缺省拒绝兜底（graphs.py）。
     pending_call_ids: set[str] = set()
-    for task in (snapshot.tasks if snapshot else []):
-        for interrupt in (getattr(task, "interrupts", None) or []):
+    for task in snapshot.tasks if snapshot else []:
+        for interrupt in getattr(task, "interrupts", None) or []:
             value = getattr(interrupt, "value", None)
             if isinstance(value, dict):
                 for item in value.get("pending") or []:
@@ -189,9 +190,20 @@ async def resume_thread(
         turn_node_id=turn_node_id,
         redis=rt.redis,
     )
+    # 同线程运行互斥（修订）：恢复流与前一个在途流互斥。决策校验不落
+    # 写、放在认领之前——认领点与流启动之间无 await，败方拿到干净的 409。
+    run_lock = await acquire_run_lock(full_thread_id)
+    if run_lock is None:
+        raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
     return StreamingResponse(
         _event_stream(
-            graph, Command(resume=resume_value), config, thread_id, on_complete, bus=rt.redis
+            graph,
+            Command(resume=resume_value),
+            config,
+            thread_id,
+            on_complete,
+            bus=rt.redis,
+            run_lock=run_lock,
         ),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
@@ -272,8 +284,13 @@ async def continue_thread(
         turn_node_id=None,
         redis=rt.redis,
     )
+    # 同线程运行互斥（修订）：续跑流与在途流互斥（快照校验不落写，
+    # 放在认领之前；认领点与流启动之间无 await）。
+    run_lock = await acquire_run_lock(full_thread_id)
+    if run_lock is None:
+        raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
     return StreamingResponse(
-        _event_stream(graph, None, config, thread_id, on_complete, bus=rt.redis),
+        _event_stream(graph, None, config, thread_id, on_complete, bus=rt.redis, run_lock=run_lock),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
     )
@@ -376,9 +393,7 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
             except Exception:
                 routing_text = ""
     use_mining = (
-        body.mode == "auto"
-        and "miner" in rt.modules
-        and is_long_task(routing_text, rt.settings)
+        body.mode == "auto" and "miner" in rt.modules and is_long_task(routing_text, rt.settings)
     )
     use_plan = body.mode == "plan" or (
         body.mode == "auto"
@@ -492,117 +507,117 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
     # 新 id，树与 state 就对不上了（human 会被重复落树）。
     if not human_message.id:
         human_message.id = tree_mod.new_node_id()
-    # 会话索引原子认领（S1）——先于树写入（审查 P1-1：认领在树落库之后
-    # 的并发窗口里，跨用户首发的败方 404 时其 human 节点与指针已写进胜
-    # 方线程，message_nodes 无 user_id 列事后无法鉴别）：缺席则按本用户
-    # 插入（属主/模块/标题=首条用户消息前 60 字符），在席且属主一致则仅
-    # 刷新 updated_at，属主不符则不改动并以 404 拒绝。属主权威行先落定，
-    # 树写入只发生在认领成功的路径上。预检（invoke 开头）与认领之间属主
-    # 被并发改变（删除后被他人首发）由权威行在这里兜底——属主永不翻转。
-    # （树分支的 existing/replace 式 upsert 由认领取代：树落节点前后没有
-    # 其他索引写入方，认领一次性完成插入或刷新。）
-    if rt.thread_index is not None:
-        now = time.time()
-        claimed = await rt.thread_index.claim_thread_index(
-            ThreadIndex(
-                thread_id=full_thread_id,
-                user_id=user_id,
-                module=module,
-                title=body.message[:60],
-                created_at=now,
-                updated_at=now,
+    # 同线程运行互斥（修订）：认领/树写/图执行必须整体互斥——并发 invoke
+    # 会交错写同一 checkpointer 线程（事件混流、checkpoint 互相覆盖）。
+    # 认领点在一切可抛校验之后（此前的 400/503 不会泄露锁）；锁由
+    # _event_stream 在流终结时释放，中途异常在下方 except 释放后重抛。
+    run_lock = await acquire_run_lock(full_thread_id)
+    if run_lock is None:
+        raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
+    try:
+        # 会话索引原子认领（S1）——先于树写入（审查 P1-1：认领在树落库之后
+        # 的并发窗口里，跨用户首发的败方 404 时其 human 节点与指针已写进胜
+        # 方线程，message_nodes 无 user_id 列事后无法鉴别）：缺席则按本用户
+        # 插入（属主/模块/标题=首条用户消息前 60 字符），在席且属主一致则仅
+        # 刷新 updated_at，属主不符则不改动并以 404 拒绝。属主权威行先落定，
+        # 树写入只发生在认领成功的路径上。预检（invoke 开头）与认领之间属主
+        # 被并发改变（删除后被他人首发）由权威行在这里兜底——属主永不翻转。
+        # （树分支的 existing/replace 式 upsert 由认领取代：树落节点前后没有
+        # 其他索引写入方，认领一次性完成插入或刷新。）
+        if rt.thread_index is not None:
+            now = time.time()
+            claimed = await rt.thread_index.claim_thread_index(
+                ThreadIndex(
+                    thread_id=full_thread_id,
+                    user_id=user_id,
+                    module=module,
+                    title=body.message[:60],
+                    created_at=now,
+                    updated_at=now,
+                )
             )
-        )
-        if claimed.user_id != user_id:
-            raise HTTPException(status_code=404, detail=f"线程不存在：{user_thread_id}")
-    if store is not None:
-        # 树写临界区（ADR-013）：落 human 节点 + 推指针。Redis 在场用
-        # 分布式锁，缺席退化进程内锁（本地开发 / 测试语义）。
-        try:
-            async with tree_write_lock(rt.redis, full_thread_id):
-                nodes = await tree_mod.ensure_thread_tree(store, graph, config, full_thread_id)
-                if body.regenerate:
-                    # 重新生成：不追加 human，在既有 human 节点下重跑——
-                    # 输入消息从节点重建（id 与节点 msg_id 一致，checkpointer
-                    # 里的消息身份稳定）。
-                    parent_node = await _resolve_tree_parent(
-                        store, full_thread_id, nodes, body.parent_node_id, require_role="human"
-                    )
-                    if parent_node is None:
-                        raise HTTPException(
-                            status_code=400, detail="会话还没有消息，无法重新生成"
+            if claimed.user_id != user_id:
+                raise HTTPException(status_code=404, detail=f"线程不存在：{user_thread_id}")
+        if store is not None:
+            # 树写临界区（ADR-013）：落 human 节点 + 推指针。Redis 在场用
+            # 分布式锁，缺席退化进程内锁（本地开发 / 测试语义）。
+            try:
+                async with tree_write_lock(rt.redis, full_thread_id):
+                    nodes = await tree_mod.ensure_thread_tree(store, graph, config, full_thread_id)
+                    if body.regenerate:
+                        # 重新生成：不追加 human，在既有 human 节点下重跑——
+                        # 输入消息从节点重建（id 与节点 msg_id 一致，checkpointer
+                        # 里的消息身份稳定）。
+                        parent_node = await _resolve_tree_parent(
+                            store, full_thread_id, nodes, body.parent_node_id, require_role="human"
                         )
-                    human_message = tree_mod.node_to_message(parent_node)
-                else:
-                    parent_node = await _resolve_tree_parent(
-                        store, full_thread_id, nodes, body.parent_node_id
+                        if parent_node is None:
+                            raise HTTPException(
+                                status_code=400, detail="会话还没有消息，无法重新生成"
+                            )
+                        human_message = tree_mod.node_to_message(parent_node)
+                    else:
+                        parent_node = await _resolve_tree_parent(
+                            store, full_thread_id, nodes, body.parent_node_id
+                        )
+                        seq = await store.next_node_seq(full_thread_id)
+                        human_node = tree_mod.message_to_node(
+                            human_message,
+                            thread_id=full_thread_id,
+                            parent_id=parent_node.node_id if parent_node is not None else None,
+                            seq=seq,
+                        )
+                        assert human_node is not None  # human 消息恒可入树
+                        if human_message.id:
+                            human_node = replace(human_node, msg_id=str(human_message.id))
+                        await store.append_node(human_node)
+                        nodes.append(human_node)  # 锁内的路径构建需要它（避免重读）
+                        turn_node_id = human_node.node_id
+                        parent_node = human_node
+                    await store.set_current_node(
+                        full_thread_id,
+                        turn_node_id or (parent_node.node_id if parent_node is not None else None),
                     )
-                    seq = await store.next_node_seq(full_thread_id)
-                    human_node = tree_mod.message_to_node(
-                        human_message, thread_id=full_thread_id, parent_id=parent_node.node_id
-                        if parent_node is not None else None,
-                        seq=seq,
+                    # 物化父链（root→parent）——挪进树锁（审查 P2-5）：物化是
+                    # REMOVE_ALL+全量替换的 state 写，锁外执行时并发 invoke 的
+                    # 物化会插在本轮物化与 astream 之间，把本轮 LLM 输入换成
+                    # 对方的祖先链（同分支 human 重复、跨分支上下文错支——
+                    # 本轮即时污染，不是下轮可自愈的缓存脏写）。
+                    if parent_node is not None:
+                        await tree_mod.materialize_branch(
+                            graph, config, tree_mod.build_path(nodes, parent_node.node_id)[:-1]
+                        )
+            except TreeBusyError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            # 摘要候选（先近后远）：冻结段的会话摘要按"当前分支最近的祖先
+            # 摘要"取——分支各自的摘要独立演进。
+            if parent_node is not None:
+                summary_nodes = list(
+                    reversed(
+                        [
+                            node.node_id
+                            for node in tree_mod.build_path(nodes, parent_node.node_id)[:-1]
+                        ]
                     )
-                    assert human_node is not None  # human 消息恒可入树
-                    if human_message.id:
-                        human_node = replace(human_node, msg_id=str(human_message.id))
-                    await store.append_node(human_node)
-                    nodes.append(human_node)  # 锁内的路径构建需要它（避免重读）
-                    turn_node_id = human_node.node_id
-                    parent_node = human_node
-                await store.set_current_node(
-                    full_thread_id,
-                    turn_node_id
-                    or (parent_node.node_id if parent_node is not None else None),
                 )
-                # 物化父链（root→parent）——挪进树锁（审查 P2-5）：物化是
-                # REMOVE_ALL+全量替换的 state 写，锁外执行时并发 invoke 的
-                # 物化会插在本轮物化与 astream 之间，把本轮 LLM 输入换成
-                # 对方的祖先链（同分支 human 重复、跨分支上下文错支——
-                # 本轮即时污染，不是下轮可自愈的缓存脏写）。
-                if parent_node is not None:
-                    await tree_mod.materialize_branch(
-                        graph, config, tree_mod.build_path(nodes, parent_node.node_id)[:-1]
-                    )
-        except TreeBusyError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        # 摘要候选（先近后远）：冻结段的会话摘要按"当前分支最近的祖先
-        # 摘要"取——分支各自的摘要独立演进。
-        if parent_node is not None:
-            summary_nodes = list(
-                reversed(
-                    [
-                        node.node_id
-                        for node in tree_mod.build_path(nodes, parent_node.node_id)[:-1]
-                    ]
-                )
+        messages_input.append(human_message)
+        # 会话索引原子认领已前移到树写入之前（见上方：属主权威行先落定，
+        # 树写入只发生在认领成功的路径上——审查 P1-1 的顺序修复）。
+        if memory is not None:
+            context_block = await memory.compose_context(
+                user_id=user_id,
+                agent_id=module,
+                thread_id=full_thread_id,
+                query=body.message,
+                summary_nodes=summary_nodes,
             )
-        # 摘要候选（先近后远）：冻结段的会话摘要按"当前分支最近的祖先
-        # 摘要"取——分支各自的摘要独立演进。
-        if parent_node is not None:
-            summary_nodes = list(
-                reversed(
-                    [
-                        node.node_id
-                        for node in tree_mod.build_path(nodes, parent_node.node_id)[:-1]
-                    ]
-                )
-            )
-    messages_input.append(human_message)
-    # 会话索引原子认领已前移到树写入之前（见上方：属主权威行先落定，
-    # 树写入只发生在认领成功的路径上——审查 P1-1 的顺序修复）。
-    if memory is not None:
-        context_block = await memory.compose_context(
-            user_id=user_id,
-            agent_id=module,
-            thread_id=full_thread_id,
-            query=body.message,
-            summary_nodes=summary_nodes,
-        )
-        recall_block = await memory.recall_context(user_id=user_id, query=body.message)
-        for block in (context_block, recall_block):
-            if block:
-                messages_input.insert(-1, SystemMessage(content=block))
+            recall_block = await memory.recall_context(user_id=user_id, query=body.message)
+            for block in (context_block, recall_block):
+                if block:
+                    messages_input.insert(-1, SystemMessage(content=block))
+    except BaseException:
+        run_lock.release()
+        raise
     # 会话索引写入已前移为原子认领（见上方：claim 在树写临界区之前一次
     # 性完成插入或刷新——树分支的 get→upsert 两步形态在此不再保留，退回
     # 即丢掉属主永不翻转的原子性保证，审查 F4）。
@@ -627,6 +642,7 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
             user_thread_id,
             on_complete,
             bus=rt.redis,
+            run_lock=run_lock,
         ),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
@@ -861,18 +877,17 @@ async def get_thread_plan(
 ) -> dict[str, Any]:
     """只读计划状态（M9；M10 起读快照表）。
 
-    plan 快照存在 ``plan_snapshots`` 表（planner 图每个状态变更点
-    upsert）——**chat 轮穿插不再重置计划**（chat 图的 checkpoint 只含
-    messages 通道，但表独立于图状态存活）。线程命名空间属于请求模块
+    plan 快照存在 ``plan_snapshots`` 表（planner/miner 图在每个状态变更
+    点 upsert）——**chat 轮穿插不再重置计划**（chat 图的 checkpoint 只
+    含 messages 通道，但表独立于图状态存活）。线程命名空间属于请求模块
     （决策 5：invoke 的 thread 永远是 ``{module}:{thread_id}``）。表缺席
-    （存储后端不可用）时回退读 planner 图状态；线程从未跑过 plan 时
-    返回空默认值。
+    且 planner 在位时回退读 planner 图状态；两者皆无 503。快照读取不
+    要求 planner 在位——miner-only 部署的挖掘进度同样从表读（修订：
+    此前的 503 门把 miner 线程的进度查询全部拦死）。
     """
     rt = get_runtime(request)
     if not known_module(rt, module):
         raise HTTPException(status_code=404, detail=f"unknown module {module!r}")
-    if "planner" not in rt.modules:
-        raise HTTPException(status_code=503, detail="planner 模块未启用，无计划状态可读")
     await _thread_owner_or_404(rt, module, thread_id, user_id)
     full_thread_id = str(ThreadId(module=module, raw=thread_id))
     if rt.plan_store is not None:
@@ -885,17 +900,19 @@ async def get_thread_plan(
                 "cursor": int(stored.get("cursor") or 0),
                 "replans": int(stored.get("replans") or 0),
             }
-    planner_graph = rt.graph("planner")
-    config: RunnableConfig = {"configurable": {"thread_id": full_thread_id}}
-    snapshot = await planner_graph.aget_state(config)
-    values = (snapshot.values or {}) if snapshot else {}
-    return {
-        "thread_id": thread_id,
-        "module": module,
-        "tasks": values.get("tasks") or [],
-        "cursor": values.get("cursor") or 0,
-        "replans": values.get("replans") or 0,
-    }
+    if "planner" in rt.modules:
+        planner_graph = rt.graph("planner")
+        config: RunnableConfig = {"configurable": {"thread_id": full_thread_id}}
+        snapshot = await planner_graph.aget_state(config)
+        values = (snapshot.values or {}) if snapshot else {}
+        return {
+            "thread_id": thread_id,
+            "module": module,
+            "tasks": values.get("tasks") or [],
+            "cursor": values.get("cursor") or 0,
+            "replans": values.get("replans") or 0,
+        }
+    raise HTTPException(status_code=503, detail="无计划快照且 planner 模块未启用，无计划状态可读")
 
 
 @router.delete("/{module}/threads/{thread_id}")

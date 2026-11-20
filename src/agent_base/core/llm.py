@@ -42,7 +42,13 @@ class _ToolSafeStreamChatOpenAI(ChatOpenAI):
         self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any
     ) -> Any:
         if kwargs.get("tools"):
-            result = self._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            # 工具轮退回非流式（见类 docstring：SiliconFlow 流式工具调用的
+            # 协议违规）。_generate 是同步 HTTP 调用（秒级起步）——必须挪进
+            # 工作线程，否则整个事件循环被冻结，单 worker 下所有并发请求
+            # 停摆到调用结束。
+            result = await asyncio.to_thread(
+                self._generate, messages, stop=stop, run_manager=run_manager, **kwargs
+            )
             for generation in result.generations:
                 message = generation.message
                 yield ChatGenerationChunk(

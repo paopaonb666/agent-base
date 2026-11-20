@@ -304,3 +304,15 @@ def test_web_search_availability_matrix(monkeypatch: pytest.MonkeyPatch) -> None
     )  # key 兜底
     monkeypatch.setattr("agent_base.tools.search.engines.ddgs_available", lambda: True)
     assert _web_search_available(_settings())  # ddgs 兜底
+
+
+def test_filter_and_rank_cjk_query_without_spaces() -> None:
+    """无空格 CJK 查询切 bigram 评分——中文种子查询的排序不再退化。"""
+    results = [
+        _result("春晓 孟浩然 诗意赏析", url="https://x.com/1", snippet="无关内容"),
+        _result("袁隆平：杂交水稻之父的一生", url="https://x.com/2", snippet="农业科学家"),
+        _result("随机新闻标题", url="https://x.com/3", snippet="完全不相关"),
+    ]
+    ranked = filter_and_rank(results, "袁隆平杂交水稻", max_results=5)
+    # bigram（袁隆/隆平/杂交/交水/水稻…）命中第二条的标题与摘要，排最前。
+    assert ranked[0].title == "袁隆平：杂交水稻之父的一生"

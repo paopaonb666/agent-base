@@ -30,6 +30,7 @@ from agent_base.core.contracts import ModuleContext
 from agent_base.core.graphs import _stream_and_accumulate
 from agent_base.core.tool_routing import recent_tool_names
 from agent_base.core.tools import handle_tool_error
+from agent_base.modules.planner.nodes_plan import _last_human_text
 from agent_base.modules.planner.prompts import EXECUTE_SYSTEM
 from agent_base.modules.planner.state import PlanState, Task, _cursor, _messages, _tasks
 from agent_base.modules.planner.streaming import emit_plan
@@ -82,7 +83,9 @@ def make_execute_node(ctx: ModuleContext) -> NodeFn:
     pool = list(ctx.tools)
     model = ctx.llm.bind_tools(pool) if pool else ctx.llm
     reporter = ctx.tool_resilience.reporter if ctx.tool_resilience is not None else None
-    run_tool_calls = _make_tool_runner(pool, reporter.handle if reporter else None) if pool else None
+    run_tool_calls = (
+        _make_tool_runner(pool, reporter.handle if reporter else None) if pool else None
+    )
     router = ctx.tool_router
     p = ctx.settings.planner
     max_tokens = ctx.settings.memory.context_max_tokens
@@ -98,7 +101,10 @@ def make_execute_node(ctx: ModuleContext) -> NodeFn:
             or "（无）"
         )
         messages = _messages(state)
-        goal = messages[-1].content if messages else "（未知）"
+        # 挖掘目标恒取最后一条 human 消息：取 messages[-1] 时第一个子任务
+        # 执行完后尾部是 ToolMessage/AI 消息，后续所有子任务的 system
+        # prompt "goal" 就变成了上一轮的工具输出（目标错位）。
+        goal = _last_human_text(messages) or "（未知）"
         system = SystemMessage(
             content=EXECUTE_SYSTEM.format(goal=goal, done=done, current=task["goal"])
         )

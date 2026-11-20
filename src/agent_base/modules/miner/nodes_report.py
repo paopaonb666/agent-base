@@ -86,6 +86,23 @@ def make_report_node(ctx: ModuleContext) -> NodeFn:
         candidates = _candidates(state)
         errors = _errors(state)
         thread_id = str((config.get("configurable") or {}).get("thread_id") or "")
+        if not records:
+            # 空产出不再出货（修订）：不写产物文件、不标 finished——
+            # 失败的挖掘保持"未完成"语义（continue 可重试、batch 不
+            # 误跳过），用户拿到明确的失败摘要而不是"挖掘完成：0 条"
+            # 的空三件套。
+            tasks = display_tasks(candidates, discovered=True, merged=True, reported=True)
+            detail = "未获得有效记录" + (f"（{len(errors)} 条过程告警）" if errors else "")
+            emit_plan(tasks, "done", detail=detail)
+            await persist_mining(ctx, config, tasks=tasks, cursor=0)
+            lines = [
+                f"挖掘失败：没有产出任何结构化记录"
+                f"（{len(candidates)} 个候选，{len(errors)} 条过程告警）。",
+            ]
+            if errors:
+                lines.append(f"首要原因：{errors[0][:200]}")
+            lines.append("可调整挖掘目标（或检查网络/工具配置）后重试。")
+            return {"messages": [AIMessage(content="\n".join(lines))]}
         stem = _thread_raw(thread_id)
         out_dir = artifact_dir / stem
         out_dir.mkdir(parents=True, exist_ok=True)

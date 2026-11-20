@@ -210,7 +210,10 @@ async def test_resume_from_mid_pipeline_state(tmp_path: Path) -> None:
         return "正文：李四 2019 年入选"
 
     model = ScriptedChatModel(
-        [_structured("RecordDraft", {"name": "李四", "year": "2019", "confidence": "高"})]
+        [# 富记录（unit+year）：不触发薄记录补搜
+        _structured(
+            "RecordDraft", {"name": "李四", "unit": "北京大学", "year": "2019", "confidence": "高"}
+        )]
     )
     graph = await _sqlite_graph(tmp_path, model)
     config = {"configurable": {"thread_id": "miner:r2"}}

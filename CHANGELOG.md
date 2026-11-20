@@ -67,8 +67,55 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
   分布式锁 / 注入快照 / SSE 镜像 / 夜间批锁——全部保留），ADR-001/006/007/008
   修剪定位句与数据面清单。
 
+### Changed
+
+- **miner 候选级断点续跑（ADR-014 修订）**：extract 节点逐候选完成即
+  `emit_plan` + 落 `plan_snapshots` 旁路表（record 嵌入候选任务行，带
+  `candidate_id` 血缘键；SSE 契约不变，`emit_plan` 按契约剥离非契约
+  字段）。节点中止（断流/取消/工具抛 BaseException）时收割已完成的
+  future 结果落表后再上抛；`/continue` 重放时按旁路快照收割跳过已
+  完成候选——此前 extract 的状态只在节点返回时提交，节点中途断流会
+  整批重付（≤40 次 fetch+LLM）。
+- **miner 薄记录补源**（`MINER_THIN_EXTRACT_RETRY`，默认开）：首源只
+  抽出骨架行（非空实质字段 ≤1）时定向补搜一次并字段级择优合并——
+  真实产物中"姓名+年度"骨架行的主因是首源为栏目页而管线没有补源回路。
+- **miner 垃圾正文防护**：池的空结果指引/韧性黑名单短路文案是正常
+  字符串返回，按特征识别为无正文（转入摘要降级或判失败），不再产出
+  基于提示文本的假记录。
+- **miner 空产出不再出货**：records 为空时不写产物文件、不标
+  `finished`（batch 的 already_done 跳过不误吞失败目标），返回明确的
+  失败摘要（含首要原因）而不是"挖掘完成：0 条"的空三件套。
+- **miner scope 重置数据面通道**：同线程第二次挖掘（重发/重新生成/
+  新目标）从干净状态起跑，records 不再与上一轮合流进同一份产物。
+- **同线程运行互斥**：invoke / continue / resume 认领进程内运行锁，
+  同线程并发流得 409（锁由 `_event_stream` 在流终结时释放，断连/
+  异常路径都覆盖；多 worker 部署需分布式版，预留 Redis 扩展点）。
+- **`/plan` 端点摘除 planner 门**：`plan_snapshots` 快照读取不再要求
+  planner 模块在位——miner-only 部署的挖掘进度查询此前恒 503；无
+  快照且 planner 缺席才 503。
+- **挖掘路由默认正则收紧**：否定守卫（不要/无需…一票否决）+ 宾语
+  收敛为实体名单类名词（裸"清单/列表/人物"移除）+ 字段枚举分支要求
+  三字段共现。旧默认对日常对话实测 4/9 误伤（"整理文档要点列清单"、
+  "不要挖掘名单"等），误入 miner 白付整批搜索成本；回归矩阵见
+  `test_task_routing_invoke`。
+- **fast 档工具轮移出事件循环**：`_ToolSafeStreamChatOpenAI._astream`
+  的非流式回退（同步 `_generate`，秒级起步）改为 `asyncio.to_thread`——
+  此前会冻结整个事件循环，单 worker 下所有并发请求停摆到调用结束。
+- **搜索相关性评分支持无空格中文查询**：query 无空白分隔且含 CJK 时
+  切字符 bigram 匹配——中文种子查询（挖掘管线无分词纪律约束）此前
+  排序恒退化成原序。
+- planner execute 的子任务目标恒取最后一条 human 消息（此前取
+  `messages[-1]`，第一个子任务执行完后 goal 变成上一轮的工具输出）。
+
 ### Fixed
 
+- 审批门未知动作 fail-closed：decision.action 不属于 approve/reject/
+  modify 时按拒绝处理返回 ToolMessage——此前的 if/elif 链对未知值
+  不命中任何分支，直接按原参数执行（fail-open，与审批门的存在目的
+  相反；脏 resume 值/直驱 Command/未来契约漂移均受此保护）。
+- `miner_batch` 批跑锁续租：持锁期间按 TTL/3 心跳续租
+  （compare-and-expire，与夜间批同款）——多目标批时长必然超过 300s
+  默认 TTL，无续租会让锁过期、另一实例重复跑全量批。
 - `core/context.py` `build_model_input` 修剪边界：预算切点落在工具
   调用序列内时，旧实现向前 pop 会在"只剩一条孤儿 ToolMessage"的角落
   （`len(kept)>1` 守卫恰在此刻放行）产出上游 400 拒绝的输入；改为向后

@@ -43,6 +43,16 @@ def make_scope_node(ctx: ModuleContext) -> NodeFn:
         tasks = display_tasks([], discovered=False, merged=False, reported=False)
         emit_plan(tasks, "created", detail=f"规划出 {len(queries)} 条种子查询")
         await persist_mining(ctx, config, tasks=tasks, cursor=0)
-        return {"goal": goal, "seed_queries": queries}
+        # 每次进入 scope 都重置数据面通道（TypedDict last-value-wins）：
+        # 同线程的第二次挖掘（重发/重新生成/新目标）从干净状态起跑，
+        # records 不再与上一轮的记录合流——合流曾让两次挖掘的数据混进
+        # 同一份产物。
+        return {
+            "goal": goal,
+            "seed_queries": queries,
+            "candidates": [],
+            "records": [],
+            "errors": [],
+        }
 
     return scope_node

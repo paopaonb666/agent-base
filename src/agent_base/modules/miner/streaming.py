@@ -45,28 +45,25 @@ def display_tasks(
                 "id": next_id,
                 "goal": f"抽取：{name}{unit}{note}",
                 "status": c.get("status", "pending"),
+                # 候选行与候选实体的关联键：extract 节点把 record 嵌进
+                # 旁路任务行时按它定位（候选级续跑的收割键）。emit_plan
+                # 只透传 id/goal/status，SSE 契约不含此字段。
+                "candidate_id": c.get("id"),
             }
         )
         next_id += 1
-    tasks.append(
-        {"id": next_id, "goal": "合并去重", "status": _status(merged)}
-    )
-    tasks.append(
-        {"id": next_id + 1, "goal": "生成报告产物", "status": _status(reported)}
-    )
+    tasks.append({"id": next_id, "goal": "合并去重", "status": _status(merged)})
+    tasks.append({"id": next_id + 1, "goal": "生成报告产物", "status": _status(reported)})
     return tasks
 
 
-def emit_plan(
-    tasks: list[dict[str, Any]], status: str, *, detail: str | None = None
-) -> None:
+def emit_plan(tasks: list[dict[str, Any]], status: str, *, detail: str | None = None) -> None:
     """发送全量任务清单（前端整表替换）。status 见 PlanEvent 契约。"""
     payload: dict[str, Any] = {
         "type": "plan",
         "status": status,
         "plan": [
-            {"id": int(t["id"]), "goal": str(t["goal"]), "status": str(t["status"])}
-            for t in tasks
+            {"id": int(t["id"]), "goal": str(t["goal"]), "status": str(t["status"])} for t in tasks
         ],
     }
     if detail:

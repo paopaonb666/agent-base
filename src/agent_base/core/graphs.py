@@ -174,6 +174,22 @@ def make_approval_tool_executor(
                     tool_call_id=call_id,
                     name=tool_name,
                 )
+            if (
+                gated
+                and decision is not None
+                and decision.get("action") not in ("approve", "reject", "modify")
+            ):
+                # 未知动作（脏 resume 值/直驱 Command/未来契约漂移）：按拒绝
+                # 处理——审批门的兜底方向必须是 fail-closed，绝不让未知值
+                # 穿透 if/elif 链落到原参数执行（审查 P0：此前的链式判断
+                # 对未知动作不命中任何分支，直接放行执行）。
+                return ToolMessage(
+                    content=f"[审批] 工具 {tool_name} 的决策动作 "
+                            f"{decision.get('action')!r} 不可识别，按拒绝处理："
+                            "请重新发起该调用以进入审批。",
+                    tool_call_id=call_id,
+                    name=tool_name,
+                )
             args = dict(tc.get("args") or {})
             if (
                 gated

@@ -289,6 +289,43 @@ class FakeRedisService:
         return False
 
 
+class FakePlanStore:
+    """plan_snapshots 旁路表替身（miner 候选级续跑测试用）。
+
+    与 CoreStore 的 save_plan/get_plan 同形；记录每次 save 便于断言
+    "逐候选落表"的节奏。
+    """
+
+    def __init__(self) -> None:
+        self._plans: dict[str, dict[str, Any]] = {}
+        self.save_count = 0
+
+    async def save_plan(
+        self,
+        *,
+        thread_id: str,
+        module: str,
+        tasks: list[dict[str, Any]],
+        cursor: int,
+        replans: int,
+    ) -> None:
+        self.save_count += 1
+        self._plans[thread_id] = {
+            "thread_id": thread_id,
+            "module": module,
+            "tasks": [dict(t) for t in tasks],
+            "cursor": cursor,
+            "replans": replans,
+        }
+
+    async def get_plan(self, thread_id: str) -> dict[str, Any] | None:
+        plan = self._plans.get(thread_id)
+        return dict(plan) if plan is not None else None
+
+    async def delete_plan(self, thread_id: str) -> None:
+        self._plans.pop(thread_id, None)
+
+
 class CancellableChatModel(BaseChatModel):
     """挂起直到被取消；记录取消是否到达了模型。
 

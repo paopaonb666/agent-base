@@ -57,9 +57,25 @@ def is_low_quality(result: SearchResult) -> bool:
     )
 
 
+def _query_terms(query: str) -> list[str]:
+    """查询词项：空格分词；无空格的 CJK 整句切字符 bigram。
+
+    中文查询（"袁隆平杂交水稻"）没有空格边界，按空白分词得到的是整句
+    一个词项——整句几乎不可能原样出现在 title/snippet 里，相关性评分
+    退化成恒 0、排序失效（挖掘管线的种子查询恰好没有分词纪律约束，
+    是主要受害者）。bigram 保留词内相邻字符约束，误配远低于单字。
+    """
+    text = query.lower().strip()
+    if not text:
+        return []
+    if " " not in text and any("\u4e00" <= ch <= "\u9fff" for ch in text):
+        return [text[i : i + 2] for i in range(len(text) - 1)]
+    return [t for t in text.split() if len(t) > 1]
+
+
 def score_relevance(result: SearchResult, query: str) -> float:
     """query 词项在 title/snippet 中的匹配度；标题匹配权重更高。"""
-    terms = [t for t in query.lower().split() if len(t) > 1]
+    terms = _query_terms(query)
     if not terms:
         return 0.0
     title = result.title.lower()

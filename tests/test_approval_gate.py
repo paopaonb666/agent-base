@@ -320,3 +320,22 @@ async def test_modify_without_args_fails_closed() -> None:
     assert len(tool_msgs) == 1
     assert "缺少新参数" in str(tool_msgs[0].content)
     assert "executed" not in str(tool_msgs[0].content)
+
+
+async def test_gate_unknown_action_fails_closed() -> None:
+    """未知动作（脏 resume 值/契约漂移）按拒绝处理——绝不穿透执行。"""
+    model = ScriptedChatModel([_tool_call_msg(), AIMessage(content="好的，不执行")])
+    settings = _settings(tool_approval_enabled=True, tool_approval_tools="risky_tool")
+    graph = build_single_agent_graph(_ctx(model, settings, [risky_tool]), name="t")
+    cfg: dict[str, Any] = {"configurable": {"thread_id": "tunk"}}
+    await _collect(
+        graph.astream({"messages": [HumanMessage(content="go")]}, cfg, stream_mode=["updates"])
+    )
+    await _collect(
+        graph.astream(Command(resume={"call_1": {"action": "nuke"}}), cfg, stream_mode=["updates"])
+    )
+    snapshot = await graph.aget_state(cfg)
+    tool_msgs = [m for m in snapshot.values["messages"] if getattr(m, "type", "") == "tool"]
+    assert len(tool_msgs) == 1
+    assert "不可识别" in str(tool_msgs[0].content)
+    assert "executed" not in str(tool_msgs[0].content)  # 工具未执行

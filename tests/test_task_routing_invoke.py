@@ -35,13 +35,28 @@ def _settings(**overrides: object) -> Settings:
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        # 正例：挖掘意图（原样本）
         ("挖掘我国的所有万人领军专家，姓名 单位 入选年份 研究领域 职务 导师等", True),
         ("整理第三批万人计划名单", True),
         ("把历届获奖者整理成表格", True),
         ("采集全国高新技术企业名录", True),
+        # 正例：修订后的形态（实体名单 + 表格化 / 三字段共现）
+        ("帮我抓取全国院士名单，输出成csv", True),
+        ("挖出这些学者的姓名、单位、职务、导师", True),
+        # 反例：2026-11 真实误伤样本（旧默认正则全部误判为挖掘）
+        ("帮我整理一下这个文档的要点，列个清单", False),
+        ("不要挖掘名单，就随便聊聊", False),
+        ("把这篇小说的人物关系梳理成列表", False),
+        ("深入挖掘一下这个角色台词背后的心理，列个数据表", False),
+        ("我的姓名和单位是什么来着？帮我看看", False),
+        ("无需挖掘，先随便聊聊名单的事", False),
+        ("把这段代码里的错误整理出来", False),
+        ("帮我生成一张请假条的模板", False),
+        # 反例：原样本
         ("挖掘这篇文章的深层含义", False),
         ("你好，今天天气怎么样", False),
         ("帮我写一首关于春天的诗", False),
+        ("总结一下今天的会议内容", False),
         ("", False),
     ],
 )
@@ -69,9 +84,7 @@ def test_custom_patterns_replace_defaults() -> None:
 
 
 def _structured(name: str, args: dict[str, Any]) -> AIMessage:
-    return AIMessage(
-        content="", tool_calls=[{"name": name, "args": args, "id": f"call_{name}"}]
-    )
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"call_{name}"}])
 
 
 @tool

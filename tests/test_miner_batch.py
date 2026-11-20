@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -19,9 +20,7 @@ from fakes import ScriptedChatModel
 
 
 def _structured(name: str, args: dict[str, Any]) -> AIMessage:
-    return AIMessage(
-        content="", tool_calls=[{"name": name, "args": args, "id": f"call_{name}"}]
-    )
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"call_{name}"}])
 
 
 @tool
@@ -139,3 +138,57 @@ def test_scheduler_params_shape_roundtrip(tmp_path: Path) -> None:
     """SCHEDULER_JOBS_JSON 的 params 形状可被 _run_miner_batch 消化。"""
     params = {"goals": ["目标1", "目标2"], "user_id": "default"}
     assert json.loads(json.dumps(params)) == params
+
+
+async def test_batch_renews_lock_heartbeat(tmp_path: Path, monkeypatch: Any) -> None:
+    """批跑持锁期间按 TTL/3 心跳续租——TTL 兜底与批时长的矛盾由续租解决
+    （与夜间批同款修复；锁过期会让另一实例重复跑全量批）。"""
+    from fakes import FakeRedisService
+
+    model = ScriptedChatModel(
+        [
+            _structured("SeedPlan", {"queries": ["名单"], "focus": ""}),
+            _structured(
+                "CandidateList",
+                {"candidates": [{"name": "张三", "unit": "清华", "source_url": "https://a.edu/x"}]},
+            ),
+            _structured("RecordDraft", {"name": "张三", "year": "2018"}),
+        ]
+    )
+    runtime = _runtime(model, tmp_path)
+    runtime.redis = FakeRedisService()
+    runtime.settings = Settings(
+        _env_file=None,
+        llm_api_key="sk-test",
+        memory_enabled=False,
+        miner_artifact_dir=str(tmp_path / "artifacts"),
+        redis_lock_ttl_seconds=3,  # 心跳间隔 = max(1, 3/3) = 1s
+    )
+    renews = {"n": 0}
+    real_renew = runtime.redis.renew_lock
+
+    async def counting_renew(key: str, token: str, *, ttl_seconds: int) -> bool:
+        renews["n"] += 1
+        return await real_renew(key, token, ttl_seconds=ttl_seconds)
+
+    monkeypatch.setattr(runtime.redis, "renew_lock", counting_renew)
+    # 目标A 的图调用拖过 1 个心跳周期（1.2s > 1s 间隔）。
+    real_graph = runtime.graph("miner")
+
+    class SlowGraph:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_graph, name)
+
+        async def aget_state(self, config: dict) -> Any:
+            return await real_graph.aget_state(config)
+
+        async def ainvoke(self, inp: dict, config: dict) -> dict:
+            await asyncio.sleep(1.2)
+            return await real_graph.ainvoke(inp, config)
+
+    monkeypatch.setattr(runtime, "graph", lambda name: SlowGraph())
+    summary = await run_miner_batch(runtime, goals=["挖掘A"])
+    assert summary["processed"] == 1
+    assert renews["n"] >= 1  # 批跑期间至少续租一次
+    # 结束后锁已释放
+    assert await runtime.redis.get("lock:miner_batch") is None

@@ -135,3 +135,40 @@ def test_plan_endpoint_reads_table_after_chat_interleaving() -> None:
     assert body["module"] == "chat" and body["thread_id"] == "t5"
     assert body["tasks"] and body["tasks"][0]["goal"] == "A"
     assert body["tasks"][0]["status"] == "done"
+
+
+# ─────────────────────── miner 快照：planner 门摘除（修订） ───────────────────────
+
+
+def test_plan_endpoint_reads_miner_snapshot_without_planner() -> None:
+    """miner-only 部署：挖掘快照独立于 planner 存在——进度查询不再 503。"""
+    import asyncio
+
+    from agent_base.core.storage import CoreMemoryStore
+    from agent_base.modules.miner.module import module as miner_module
+
+    rt = _runtime(with_planner=False)
+    rt.modules["miner"] = miner_module
+    rt.plan_store = CoreMemoryStore()
+    asyncio.run(
+        rt.plan_store.save_plan(
+            thread_id="miner:t1",
+            module="miner",
+            tasks=[{"id": 1, "goal": "发现候选实体", "status": "done"}],
+            cursor=3,
+            replans=0,
+        )
+    )
+    with TestClient(create_app(runtime=rt)) as client:
+        response = client.get("/v1/agents/miner/threads/t1/plan")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["module"] == "miner" and body["thread_id"] == "t1"
+    assert body["cursor"] == 3
+
+
+def test_plan_endpoint_503_without_planner_and_snapshot() -> None:
+    """无快照且 planner 缺席 → 维持 503（没有任何可读数据）。"""
+    with _client(with_planner=False) as client:
+        response = client.get("/v1/agents/chat/threads/t1/plan")
+    assert response.status_code == 503
