@@ -5,8 +5,9 @@
 路径会为每个 id 创建一条时间序列，让 Prometheus 基数爆炸。
 
 刻意不引入依赖：渲染 Prometheus 文本展示格式只要几十行，而把
-prometheus-client 挡在基座之外能让依赖树保持轻薄。token / 业务指标
-属于模块。
+prometheus-client 挡在基座之外能让依赖树保持轻薄。业务指标属于模块；
+token 用量指标是基座的**纯观测**计数（#89：只记不限，治理路线已随
+成本治理模块下线而整体否决——这里没有也不会有任何门）。
 
 结构（M1 治理）：``_LabeledHistogram`` 公共基类承载"计数器 + 滑动窗口
 直方图 + bucket 渲染"，三套近乎复制的实现归一为三个薄子类，新指标只
@@ -183,3 +184,59 @@ class MemoryMetrics(_LabeledHistogram):
 
 
 MEMORY_METRICS = MemoryMetrics()
+
+
+# LLM 用量观测的封闭枚举：profile 对齐 build_llm 的双档契约（main/fast），
+# direction 对齐 usage_metadata 的 input/output 两路——label 不接纳任意
+# 字符串，与 TOOL_OUTCOMES 同源防基数爆炸。
+LLM_PROFILES: tuple[str, ...] = ("main", "fast")
+LLM_TOKEN_DIRECTIONS: tuple[str, ...] = ("input", "output")
+
+
+class LlmMetrics:
+    """进程内的 LLM token 用量纯观测计数器（#89：只记不限）。
+
+    重建自成本治理模块下线（44c5883）后的观测面：预算门/熔断/配额路线
+    已整体否决，这里恢复的只是"花多少看得见"——优化轮次（token 效率
+    目录 2026-11-20）的收益验收靠它量化。三个口径：
+
+    - ``llm_tokens_total{profile,direction}``：provider 回报的
+      ``usage_metadata`` 累计（input/output 分列）；
+    - ``llm_calls_total{profile}``：调用次数累计（无回报用量的调用只计
+      次数不记 token——观测尽力而为，绝不倒推估算）；
+    - 刻意**没有**直方图与阈值判断：本类不可能表达任何限额语义。
+
+    数据源收口在 core/llm.py 的 ``LlmUsageMeter``（BaseCallbackHandler，
+    挂 build_llm 构造的客户端——astream/ainvoke/bind_tools/
+    with_structured_output 全部经同一 run manager 触发）。
+    """
+
+    def __init__(self) -> None:
+        self._tokens: dict[tuple[str, str], int] = {}
+        self._calls: dict[str, int] = {}
+
+    def observe(self, profile: str, input_tokens: int, output_tokens: int) -> None:
+        """记录一次已完成的 LLM 调用（profile 必须属于 LLM_PROFILES）。"""
+        if profile not in LLM_PROFILES:
+            raise ValueError(f"unknown llm profile {profile!r}; expected {LLM_PROFILES}")
+        if input_tokens:
+            key = (profile, "input")
+            self._tokens[key] = self._tokens.get(key, 0) + input_tokens
+        if output_tokens:
+            key = (profile, "output")
+            self._tokens[key] = self._tokens.get(key, 0) + output_tokens
+        self._calls[profile] = self._calls.get(profile, 0) + 1
+
+    def render(self) -> str:
+        """渲染 token 用量指标的 Prometheus 文本展示格式（与 Metrics.render 拼接）。"""
+        lines: list[str] = []
+        for (profile, direction), count in sorted(self._tokens.items()):
+            lines.append(
+                f'lllm_tokens_total{{direction="{direction}",profile="{profile}"}} {count}'
+            )
+        for profile, count in sorted(self._calls.items()):
+            lines.append(f'lllm_calls_total{{profile="{profile}"}} {count}')
+        return ("\n".join(lines) + "\n") if lines else ""
+
+
+LLM_METRICS = LlmMetrics()

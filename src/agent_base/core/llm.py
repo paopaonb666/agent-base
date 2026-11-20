@@ -16,12 +16,14 @@ import asyncio
 import logging
 from typing import Any
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessageChunk
-from langchain_core.outputs import ChatGenerationChunk
+from langchain_core.outputs import ChatGenerationChunk, LLMResult
 from langchain_openai import ChatOpenAI
 from openai import OpenAIError
 
 from agent_base.core.config import Settings, SettingsError
+from agent_base.extensions.metrics import LLM_METRICS, LLM_PROFILES, LlmMetrics
 
 logger = logging.getLogger(__name__)
 
@@ -57,11 +59,56 @@ class _ToolSafeStreamChatOpenAI(ChatOpenAI):
                         tool_calls=getattr(message, "tool_calls", []) or [],
                         additional_kwargs=message.additional_kwargs,
                         response_metadata=message.response_metadata,
+                        # 用量透传（#89）：非流式回退路径此前丢掉
+                        # usage_metadata，快档工具轮在观测面消失。
+                        usage_metadata=getattr(message, "usage_metadata", None),
                     )
                 )
             return
         async for chunk in super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs):
             yield chunk
+
+
+class LlmUsageMeter(BaseCallbackHandler):
+    """LLM token 用量的纯观测回调（#89：只记不限）。
+
+    挂在 ``build_llm`` 构造的客户端上（``callbacks=[…]``）：astream /
+    ainvoke / bind_tools / with_structured_output 全部经同一 run manager
+    触发 ``on_llm_end``，miner 结构化调用与记忆后台管线因此同受观测——
+    不需要在各调用路径手工埋点。``run_inline = True`` 让增量跑在事件
+    循环上（与 Metrics 同源的单循环安全假设：dict 增量足够便宜）。
+
+    观测绝不打断调用路径：usage 缺失（provider 未回报）或结构意外都
+    降级为"按无用量计次"——调用次数恒计，token 有多少记多少，绝不倒推
+    估算。profile label 反映**调用方的档位意图**——fast 档未配置时回落
+    主力配置的调用仍标 ``fast``（与 build_llm 的回退语义一致）。
+    """
+
+    run_inline = True
+
+    def __init__(self, profile: str, metrics: LlmMetrics = LLM_METRICS) -> None:
+        if profile not in LLM_PROFILES:
+            raise ValueError(f"unknown llm profile {profile!r}; expected {LLM_PROFILES}")
+        self._profile = profile
+        self._metrics = metrics
+
+    def on_llm_end(self, response: LLMResult, **kwargs: Any) -> None:
+        # 提取失败只降级 token 记录（按无用量计次），调用次数恒计——
+        # 结构意外也不该让观测面漏掉"这次调用发生过"。
+        usage: dict[str, Any] = {}
+        try:
+            # generation 是联合类型（Generation/ChatGeneration/chunk）——
+            # message 与 usage_metadata 都经 getattr 取（字符串属性名不做
+            # 静态检查；缺失时落入 except 分支按无用量计次）。
+            generation = response.generations[0][0]
+            usage = getattr(getattr(generation, "message", None), "usage_metadata", None) or {}
+        except Exception:
+            logger.debug("llm: token 用量提取失败（按无用量计次）", exc_info=True)
+        self._metrics.observe(
+            self._profile,
+            int(usage.get("input_tokens") or 0),
+            int(usage.get("output_tokens") or 0),
+        )
 
 
 def build_llm(settings: Settings, profile: str = "main") -> ChatOpenAI:
@@ -93,10 +140,11 @@ def build_llm(settings: Settings, profile: str = "main") -> ChatOpenAI:
     if api_key:
         kwargs["api_key"] = api_key
     # 快档走工具安全子类（见类 docstring：SiliconFlow 流式工具调用的
-    # 协议违规）；主档保持原生客户端，行为零变化。
+    # 协议违规）；主档保持原生客户端，行为零变化。用量观测回调（#89）
+    # 在此一处挂载——所有 profile 的全部调用形态都经同一客户端。
     client_cls: type[ChatOpenAI] = _ToolSafeStreamChatOpenAI if profile == "fast" else ChatOpenAI
     try:
-        return client_cls(**kwargs)
+        return client_cls(**kwargs, callbacks=[LlmUsageMeter(profile)])
     except OpenAIError as exc:
         raise SettingsError(
             "LLM_API_KEY is not configured and no ambient OPENAI_API_KEY is set; "

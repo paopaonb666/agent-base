@@ -127,6 +127,7 @@ async def health(request: Request) -> dict[str, Any]:
 @router.get("/metrics")
 async def metrics_endpoint(request: Request) -> PlainTextResponse:
     from agent_base.extensions.metrics import (
+        LLM_METRICS,
         MEMORY_METRICS,
         TOOL_METRICS,
     )
@@ -137,5 +138,6 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         metrics.render()
         + TOOL_METRICS.render_tool_metrics()
         + MEMORY_METRICS.render_memory_metrics()
+        + LLM_METRICS.render()
     )
     return PlainTextResponse(body, media_type="text/plain; version=0.0.4; charset=utf-8")

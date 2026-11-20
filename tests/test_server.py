@@ -243,6 +243,18 @@ def test_metrics_unmatched_route_uses_constant_label() -> None:
     assert "/no-such-path" not in text
 
 
+def test_metrics_renders_llm_usage_section() -> None:
+    """token 用量段（#89：只记不限）拼接进 /metrics——优化轮次的收益
+    验收数据源。LLM_METRICS 是进程级单例，这里直接注入一次观测。"""
+    from agent_base.extensions.metrics import LLM_METRICS
+
+    LLM_METRICS.observe("main", 10, 2)
+    with _client() as client:
+        text = client.get("/metrics").text
+    assert 'llm_tokens_total{direction="input",profile="main"} 10' in text
+    assert 'llm_calls_total{profile="main"} 1' in text
+
+
 def test_untrusted_request_id_is_replaced() -> None:
     """客户端提供的 X-Request-ID 过白名单才回显：否则换行符可以
     伪造日志行、非法字符会炸掉响应头。"""

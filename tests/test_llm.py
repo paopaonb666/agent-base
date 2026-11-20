@@ -81,6 +81,77 @@ def test_main_profile_ignores_fast_settings() -> None:
     assert build_llm(settings, profile="main").model_name == "deepseek-chat"
 
 
+# -- token 用量观测（#89：只记不限） -----------------------------------------
+
+
+def test_build_llm_attaches_usage_meter_for_both_profiles() -> None:
+    """观测回调在 build_llm 一处挂载——miner 结构化调用与记忆后台管线
+    因此同受观测（不需要各调用路径手工埋点）。"""
+    from agent_base.core.llm import LlmUsageMeter
+
+    settings = Settings(_env_file=None, llm_api_key="sk-test")
+    for profile in ("main", "fast"):
+        meters = [
+            callback
+            for callback in build_llm(settings, profile=profile).callbacks or []
+            if isinstance(callback, LlmUsageMeter)
+        ]
+        assert len(meters) == 1
+
+
+def test_usage_meter_extracts_usage_metadata() -> None:
+    """on_llm_end 从 generation message 提取 usage_metadata 累计。"""
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, LLMResult
+
+    from agent_base.core.llm import LlmUsageMeter
+    from agent_base.extensions.metrics import LlmMetrics
+
+    metrics = LlmMetrics()
+    meter = LlmUsageMeter("main", metrics=metrics)
+    result = LLMResult(
+        generations=[
+            [
+                ChatGeneration(
+                    message=AIMessage(
+                        content="",
+                        usage_metadata={
+                            "input_tokens": 120,
+                            "output_tokens": 30,
+                            "total_tokens": 150,
+                        },
+                    )
+                )
+            ]
+        ]
+    )
+    meter.on_llm_end(result)
+    meter.on_llm_end(result)
+    rendered = metrics.render()
+    assert 'llm_tokens_total{direction="input",profile="main"} 240' in rendered
+    assert 'llm_tokens_total{direction="output",profile="main"} 60' in rendered
+    assert 'llm_calls_total{profile="main"} 2' in rendered
+
+
+def test_usage_meter_silent_on_missing_or_broken_usage() -> None:
+    """usage 缺失 / 结构意外都静默跳过——观测绝不打断调用路径。"""
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, LLMResult
+
+    from agent_base.core.llm import LlmUsageMeter
+    from agent_base.extensions.metrics import LlmMetrics
+
+    metrics = LlmMetrics()
+    meter = LlmUsageMeter("fast", metrics=metrics)
+    # provider 未回报用量（usage_metadata 为 None）。
+    meter.on_llm_end(LLMResult(generations=[[ChatGeneration(message=AIMessage(content="ok"))]]))
+    # 结构意外（generations 为空列表）。
+    meter.on_llm_end(LLMResult(generations=[]))
+    rendered = metrics.render()
+    assert "llm_tokens_total" not in rendered
+    assert 'llm_calls_total{profile="fast"} 2' in rendered
+
+
 # -- ResilientLLM（免费档限流 + 回退） --------------------------------------
 
 

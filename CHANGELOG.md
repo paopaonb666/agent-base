@@ -43,6 +43,20 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
   planner > 普通对话；miner 缺席或 `TASK_ROUTING_ENABLED=false` 静默
   降级；`mode=chat` 显式绕过；regenerate 回溯原 human 文本判定路由。
 
+### Added（token 效率观测，目录 #89）
+
+- **LLM token 用量纯观测计数器**（只记不限，无任何门）：`LlmMetrics`
+  单例进 `/metrics`（`llm_tokens_total{profile,direction}` 与
+  `llm_calls_total{profile}`，封闭枚举防基数爆炸）；数据源收口在
+  `build_llm` 一处挂载的 `LlmUsageMeter`（`BaseCallbackHandler`）——
+  astream / ainvoke / bind_tools / with_structured_output 全形态覆盖，
+  miner 结构化调用与记忆后台管线同受观测；fast 档非流式工具轮回退
+  路径补齐 `usage_metadata` 透传（此前快档工具轮在观测面消失）。
+  provider 未回报用量时只计次数、绝不倒推估算；提取失败降级为按
+  无用量计次，观测绝不打断调用路径。成本治理（预算门/熔断）下线后
+  的观测面重建，服务于 token 效率优化目录（docs/plans/
+  2026-11-20-token-efficiency-catalog.md）各条目的收益量化验收。
+
 ### Removed
 
 - **成本治理模块整体下线**（原 T4：LLM 用量计量 + 日/月预算熔断）：与
