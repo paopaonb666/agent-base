@@ -488,6 +488,67 @@ def test_invoke_without_pipeline_skips_capture() -> None:
     assert asyncio.run(rt.memory.store.list_ops()) == []
 
 
+def test_invoke_injects_attachment_after_memory_blocks() -> None:
+    """回归（目录 #14）：附件块落位在记忆块之后、human 之前。
+
+    旧顺序 [attachment, frozen, recall, human] 会让 build_model_input 的
+    贴尾回溯在 frozen 处停止——附件块被当历史注入副本剔除（模型根本看
+    不到附件，≤50k 字符/文件的解析与注入成本全白花）。server 修复后的
+    注入顺序必须是 [frozen, recall, attachment, human]：回溯自 human 收
+    集 [attachment, recall] 连续段后停在 frozen，附件块保留、frozen 照
+    常提升到输入头部。
+    """
+    from agent_base.entrypoints.server.routes.agents import ATTACHMENT_CONTEXT_PREFIX
+    from agent_base.extensions.filestore import MemoryUploadedFileStore, UploadedFileInfo
+    from agent_base_memory.store import MemoryBlock
+
+    rt = _runtime_with_memory([AIMessage(content="好的，我看了附件。")])
+    # 预置全局记忆块 → frozen 段非空（附件顺序才有 frozen 参照物）。
+    asyncio.run(
+        rt.memory.store.upsert_block(
+            MemoryBlock(user_id="order-user", agent_id="chat", label="偏好", content="简洁回答")
+        )
+    )
+    rt.file_store = MemoryUploadedFileStore()
+    asyncio.run(
+        rt.file_store.save(
+            UploadedFileInfo(
+                file_id="doc1",
+                filename="note.txt",
+                format="txt",
+                extracted_text="附件正文全文",
+                text_len=6,
+                user_id="order-user",
+            )
+        )
+    )
+    with TestClient(create_app(runtime=rt)) as client:
+        response = client.post(
+            "/v1/agents/chat/invoke",
+            json={"message": "附件说了什么？", "attachments": ["doc1"]},
+            headers={"X-User-Id": "order-user"},
+        )
+        assert response.status_code == 200
+    # llm.received 含 chat 轮与后台管线调用——定位带附件 human 的那次。
+    chat_call = next(
+        call for call in rt.llm.received if any("附件说了什么" in str(m.content) for m in call)
+    )
+    contents = [str(m.content) for m in chat_call]
+    attachment_idx = next(
+        (i for i, c in enumerate(contents) if c.startswith(ATTACHMENT_CONTEXT_PREFIX)), None
+    )
+    frozen_idx = next(
+        (i for i, c in enumerate(contents) if c.startswith("【长期记忆上下文·固定】")), None
+    )
+    # 附件块在输入里（旧顺序下它会被 frozen 停止点剔除——这条断言同时
+    # 锁住"模型能看到附件"），且紧贴最后的 human 之前。
+    assert attachment_idx is not None, "附件块没进模型输入（#14 复发）"
+    assert attachment_idx == len(contents) - 2
+    # 有 frozen 参照物时：frozen 在附件之前（旧顺序 attachment < frozen 直接失败）。
+    if frozen_idx is not None:
+        assert frozen_idx < attachment_idx
+
+
 def test_tool_message_rendering_in_transcript() -> None:
     tool_msg = ToolMessage(content="工具结果", tool_call_id="x", name="web_search")
     transcript = render_transcript([tool_msg], max_chars=8000)

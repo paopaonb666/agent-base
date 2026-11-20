@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from langchain_core.messages import AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 
 from agent_base.core.config import Settings
@@ -88,3 +88,26 @@ async def test_no_tool_pool_plain_text_completes() -> None:
     result = await node(_state(_tasks()), {"configurable": {}})
     assert result["tasks"][0]["status"] == "done"
     assert result["tasks"][0]["summary"] == "直接完成"
+
+
+async def test_subtask_goal_uses_last_human_not_last_message() -> None:
+    """回归（目录 #29）：子任务目标恒取最后一条 human 消息。
+
+    取 ``messages[-1].content`` 时，第一个子任务执行完后 messages 尾部是
+    ToolMessage/AI 消息——后续所有子任务的 system "总目标" 变成上一轮的
+    工具输出（目标错位的正确性缺陷 + 任意大的错误总目标随 system 每轮
+    重发）。修复与 nodes_plan 的 ``_last_human_text`` 同源。
+    """
+    model = ScriptedChatModel([AIMessageChunk(content="子任务2结论")])
+    node = make_execute_node(_ctx(model))
+    messages = [
+        HumanMessage(content="找出 X 的负责人"),
+        AIMessage(content="子任务1的结论文本"),
+        ToolMessage(content="TOOLTAIL", tool_call_id="c1", name="echo"),
+    ]
+    await node({"messages": messages, "tasks": _tasks(2), "cursor": 1}, {"configurable": {}})
+    system_content = str(model.received[0][0].content)
+    goal_line = next(line for line in system_content.splitlines() if line.startswith("总目标："))
+    # goal 必须来自 human 消息，而不是尾部工具输出（旧代码产出"总目标：TOOLTAIL"）。
+    assert goal_line == "总目标：找出 X 的负责人"
+    assert "TOOLTAIL" not in goal_line

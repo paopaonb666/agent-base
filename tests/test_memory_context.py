@@ -156,7 +156,7 @@ def test_build_model_input_keeps_both_injections_on_attachment_turn() -> None:
         HumanMessage(content="旧问题"),
         AIMessage(content="旧回答"),
         SystemMessage(content=MEMORY_CONTEXT_PREFIX + "本轮记忆块"),
-        SystemMessage(content=ATTACHMENT_CONTEXT_PREFIX + "，供参考：\n\n附件全文"),
+        SystemMessage(content=ATTACHMENT_CONTEXT_PREFIX + "，供回答时参考：\n\n附件全文"),
         HumanMessage(content="附件说了什么？"),
     ]
     model_input = build_model_input(messages, max_tokens=100_000)
@@ -165,6 +165,43 @@ def test_build_model_input_keeps_both_injections_on_attachment_turn() -> None:
     kinds = {str(m.content)[:12] for m in injected}
     assert any(k.startswith(MEMORY_CONTEXT_PREFIX) for k in kinds), "记忆块被丢弃"
     assert any(k.startswith(ATTACHMENT_CONTEXT_PREFIX) for k in kinds), "附件块被丢弃"
+
+
+def test_build_model_input_keeps_attachment_behind_frozen_in_production_order() -> None:
+    """回归（目录 #14）：生产注入顺序下附件块必须进模型输入。
+
+    server 修复后的真实注入顺序是 [frozen, recall, attachment, human]
+    （附件块在记忆块之后、human 之前插入）。贴尾回溯自 human 收集
+    [attachment, recall] 连续段后停在 frozen——历史轮的冻结副本仍被
+    剔除，但本轮的附件块绝不能像旧顺序 [attachment, frozen, …] 那样被
+    frozen 停止点遮挡丢弃（模型根本看不到附件，解析白花）。旧回归用例
+    [recall, attachment, human] 连续贴尾不撞 frozen，覆盖不到本缺陷。
+    """
+    messages = [
+        SystemMessage(content=MEMORY_CONTEXT_FROZEN_PREFIX + "上一轮冻结快照"),
+        HumanMessage(content="旧问题"),
+        AIMessage(content="旧回答"),
+        SystemMessage(content=MEMORY_CONTEXT_FROZEN_PREFIX + "本轮冻结快照"),
+        SystemMessage(content=MEMORY_CONTEXT_PREFIX + "本轮召回块"),
+        SystemMessage(content=ATTACHMENT_CONTEXT_PREFIX + "，供回答时参考：\n\n附件全文"),
+        HumanMessage(content="附件说了什么？"),
+    ]
+    model_input = build_model_input(messages, max_tokens=100_000)
+    # frozen 提升到输入头部，且只保留本轮快照（历史副本剔除）。
+    assert model_input[0].content.startswith(MEMORY_CONTEXT_FROZEN_PREFIX)
+    assert "本轮冻结快照" in model_input[0].content
+    assert not any("上一轮冻结快照" in str(m.content) for m in model_input)
+    # 附件块与召回块都进输入（修复前附件块被 frozen 停止点整体剔除）。
+    tail_injections = [
+        m
+        for m in model_input
+        if is_injected_system(m) and not str(m.content).startswith(MEMORY_CONTEXT_FROZEN_PREFIX)
+    ]
+    kinds = [str(m.content)[:12] for m in tail_injections]
+    assert sum(k.startswith(ATTACHMENT_CONTEXT_PREFIX) for k in kinds) == 1, "附件块被丢弃"
+    assert sum(k.startswith(MEMORY_CONTEXT_PREFIX) for k in kinds) == 1, "召回块被丢弃"
+    # human 保持在输入尾部。
+    assert model_input[-1].content == "附件说了什么？"
 
 
 def test_build_model_input_never_splits_tool_pairs() -> None:

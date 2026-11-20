@@ -442,6 +442,14 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
     turn_node_id: str | None = None
     summary_nodes: list[str] = []
     human_message: HumanMessage | None = None
+    # 附件块先持后插（目录 #14 修复）：不再提前 append 到消息序列头部——
+    # 旧顺序 [attachment, frozen, recall, human] 会让 build_model_input 的
+    # 贴尾回溯在 frozen 处停止，附件块被当历史注入副本整体剔除（模型根
+    # 本看不到附件）。附件改为在记忆块之后、human 之前插入，生产顺序变
+    # 为 [frozen, recall, attachment, human]——回溯自 human 收集
+    # [attachment, recall] 连续段后停在 frozen，两块都保留，frozen 照常
+    # 提升到输入头部。
+    attachment_message: SystemMessage | None = None
     if body.attachments:
         file_store = rt.file_store
         if file_store is None:
@@ -477,10 +485,8 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
                 note = info.warning or "无法提取文本"
                 blocks.append(f"[附件文件：{info.filename}]（{note}）")
         if blocks:
-            messages_input.append(
-                SystemMessage(
-                    content=f"{ATTACHMENT_CONTEXT_PREFIX}，供回答时参考：\n\n" + "\n\n".join(blocks)
-                )
+            attachment_message = SystemMessage(
+                content=f"{ATTACHMENT_CONTEXT_PREFIX}，供回答时参考：\n\n" + "\n\n".join(blocks)
             )
         # 图片：多模态 content blocks（vision 模型直接看图）。
         human_content: Any = body.message
@@ -615,6 +621,12 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
             for block in (context_block, recall_block):
                 if block:
                     messages_input.insert(-1, SystemMessage(content=block))
+        # 附件块最后插入（目录 #14）：落位在记忆块之后、human 之前——
+        # 旧位置（序列头部）会被贴尾回溯的 frozen 停止点遮挡，附件全文
+        # 被当历史副本剔除（解析与注入成本全白花）。无记忆时附件紧贴
+        # human，回溯照常收集。
+        if attachment_message is not None:
+            messages_input.insert(-1, attachment_message)
     except BaseException:
         run_lock.release()
         raise

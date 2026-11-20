@@ -123,6 +123,16 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
 
 ### Fixed
 
+- **附件块被 frozen 遮挡丢弃（目录 #14，token + 正确性双修）**：附件
+  SystemMessage 不再提前 append 到消息序列头部，改为在记忆块之后、
+  human 之前插入——生产注入顺序从 [attachment, frozen, recall, human]
+  变为 [frozen, recall, attachment, human]。旧顺序下 build_model_input
+  的贴尾回溯在 frozen 处停止，附件块被当历史注入副本整体剔除（模型
+  根本看不到附件，≤50k 字符/文件的解析与注入成本全白花）；新顺序下
+  回溯收集 [attachment, recall] 连续段后停在 frozen，附件块保留、
+  frozen 照常提升到输入头部。回归锁：引擎级（修复后的生产顺序 +
+  历史冻结副本剔除）与 server 级（附件块紧贴 human 且在 frozen 之后，
+  旧顺序直接失败）双覆盖。
 - 审批门未知动作 fail-closed：decision.action 不属于 approve/reject/
   modify 时按拒绝处理返回 ToolMessage——此前的 if/elif 链对未知值
   不命中任何分支，直接按原参数执行（fail-open，与审批门的存在目的
