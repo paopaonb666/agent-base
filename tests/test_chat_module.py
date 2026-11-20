@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from agent_base.core.config import Settings
@@ -23,6 +24,14 @@ def test_chat_module_contract() -> None:
     module = ChatModule()
     assert module.name == "chat"
     assert module.description
+    # 目录 #13：样板 echo 工具不进生产默认池（ENV 显式开启）。
+    assert module.get_tools() == []
+
+
+def test_echo_tool_opt_in_via_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """目录 #13：CHAT_ECHO_TOOL=true 时样板工具回到贡献池（演示/回归用）。"""
+    monkeypatch.setenv("CHAT_ECHO_TOOL", "true")
+    module = ChatModule()
     assert [t.name for t in module.get_tools()] == ["echo"]
 
 
@@ -50,8 +59,9 @@ async def test_chat_graph_compiled_with_name_for_supervisor() -> None:
     assert graph.name == "chat"
 
 
-async def test_chat_graph_tool_roundtrip() -> None:
+async def test_chat_graph_tool_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
     """一次工具调用轮的流程：模型调用 echo -> ToolMessage -> 回复。"""
+    monkeypatch.setenv("CHAT_ECHO_TOOL", "true")
     scripted = [
         AIMessage(
             content="",

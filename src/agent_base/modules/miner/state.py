@@ -55,7 +55,6 @@ class SeedPlan(BaseModel):
         description="互补的中文搜索查询列表（不同批次/地域/子类各来一条）",
         min_length=1,
     )
-    focus: str = Field(default="", description="一句话提炼的抽取要点（供后续阶段参考）")
 
 
 class CandidateDraft(BaseModel):

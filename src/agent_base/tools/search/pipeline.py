@@ -104,14 +104,26 @@ def filter_and_rank(
     ]
 
 
+# 目录 #30：per-snippet 截断 + 总预算——snippet 长度完全由引擎决定
+# （tavily content / ddgs body 无上限），模型可要 20 条，无预算时单次
+# 工具结果理论上无界（工具重会话的最大单项）。
+_SNIPPET_MAX_CHARS = 240
+_WEB_CONTEXT_MAX_CHARS = 4000
+
+
 def format_web_context(results: list[SearchResult]) -> str:
-    """把结果渲染为带编号的引用上下文（编号供模型在回复中标注来源）。"""
+    """把结果渲染为带编号的引用上下文（编号供模型在回复中标注来源）。
+
+    截断与预算（目录 #30）：单条摘要截 240 字符、整体 4000 字符兜底。
+    engine 标签去除（目录 #34）：对模型无用，每条省 ~30 字符的逐轮
+    重发；URL 保留（discover 需要链接）。
+    """
     if not results:
         return ""
     lines = ["以下是从互联网搜索到的相关信息：\n"]
     for r in results:
         lines.append(f"[{r.position}] {r.title}")
         lines.append(f"    URL: {r.url}")
-        lines.append(f"    摘要: {r.snippet} (来源: {r.engine})")
+        lines.append(f"    摘要: {r.snippet[:_SNIPPET_MAX_CHARS]}")
         lines.append("")
-    return "\n".join(lines)
+    return "\n".join(lines)[:_WEB_CONTEXT_MAX_CHARS]

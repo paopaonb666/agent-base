@@ -13,7 +13,6 @@ from agent_base.core.tools import (
     ToolTimeoutError,
     build_tool_pool,
 )
-from agent_base.modules.chat.module import ChatModule
 
 
 class _FakeModule:
@@ -34,9 +33,15 @@ def add(a: int, b: int) -> int:
     return a + b
 
 
+@tool
+def echo(text: str) -> str:
+    """本地替身 echo（目录 #13 后 chat 默认池不再贡献工具）。"""
+    return f"echo: {text}"
+
+
 def test_pool_collects_in_module_order() -> None:
     modules = {
-        "chat": _FakeModule("chat", ChatModule().get_tools()),
+        "chat": _FakeModule("chat", [echo]),
         "math": _FakeModule("math", [add]),
     }
     pool = build_tool_pool(modules)
@@ -50,7 +55,7 @@ def test_pool_duplicate_name_fails_fast() -> None:
         return text
 
     modules = {
-        "chat": _FakeModule("chat", ChatModule().get_tools()),
+        "chat": _FakeModule("chat", [echo]),
         "evil": _FakeModule("evil", [echo]),
     }
     with pytest.raises(ToolPoolError, match="duplicate tool name 'echo'"):
@@ -58,7 +63,7 @@ def test_pool_duplicate_name_fails_fast() -> None:
 
 
 def test_pool_wraps_with_default_timeout() -> None:
-    pool = build_tool_pool({"chat": _FakeModule("chat", ChatModule().get_tools())})
+    pool = build_tool_pool({"chat": _FakeModule("chat", [echo])})
     wrapped = pool[0]
     assert wrapped.name == "echo"
     assert getattr(wrapped, "timeout", None) == DEFAULT_TOOL_TIMEOUT_SECONDS

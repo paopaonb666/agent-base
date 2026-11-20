@@ -22,5 +22,10 @@ WRITER_PROMPT = (
 
 
 def build_writer_graph(ctx: ModuleContext) -> Graph:
-    """构建并编译 writer 图。"""
-    return build_single_agent_graph(ctx, name=MODULE_NAME, system_prompt=WRITER_PROMPT)
+    """构建并编译 writer 图。
+
+    ``tools=[]``（目录 #51）：写作请求不接工具循环——默认绑定共享池
+    会让写作模块每轮背全部工具的 docstring 与 schema（MCP 接入后更
+    重）。基座契约：传空列表显式禁用工具循环。
+    """
+    return build_single_agent_graph(ctx, name=MODULE_NAME, system_prompt=WRITER_PROMPT, tools=[])

@@ -89,8 +89,7 @@ def test_record_draft_rejects_bad_confidence() -> None:
 def test_seed_plan_requires_queries() -> None:
     with pytest.raises(ValidationError):
         SeedPlan(queries=[])
-    plan = SeedPlan(queries=["q1"])
-    assert plan.focus == ""
+    SeedPlan(queries=["q1"])  # 目录 #6：focus 字段已删（全链路无读者，构建不再带 focus）
 
 
 def test_candidate_list_defaults_empty() -> None:

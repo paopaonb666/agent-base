@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import os
+
 from langchain_core.tools import BaseTool, tool
 
 
@@ -21,5 +23,13 @@ def echo(text: str) -> str:
 
 
 def get_tools() -> list[BaseTool]:
-    """返回本模块贡献给共享池的工具。"""
-    return [echo]
+    """返回本模块贡献给共享池的工具。
+
+    样板 echo 工具（目录 #13）不进生产默认池：它随所有模块所有轮绑定，
+    76+208 字符的 docstring+schema 与任务无关时也逐轮白付。按
+    ``CHAT_ECHO_TOOL=true`` 显式开启（演示/回归需要端到端
+    “贡献 → 池 → ToolNode”往返时）。
+    """
+    if os.environ.get("CHAT_ECHO_TOOL", "").strip().lower() in ("1", "true", "yes"):
+        return [echo]
+    return []

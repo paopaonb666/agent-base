@@ -87,21 +87,13 @@ def build_web_search_tool(
 
     @tool
     async def web_search(query: str, max_results: int = 8) -> str:
-        """搜索互联网获取最新信息。当需要了解实时新闻、当前事件、
-        最新数据或不确定的事实时调用此工具。
-
-        Query 生成规范：
-        1. 专有名词保护 —— 人名、地名、术语必须保持完整，禁止拆成单字。
-           错误示例："拉的理论"（"拉康"被拆分）
-           正确示例："拉康 精神分析 理论"
-        2. 多关键词组合 —— 用空格分隔多个关键词，提高搜索精度。
-           错误示例："拉康"（太宽泛）
-           正确示例："拉康 精神分析 镜像阶段"
-        3. 保留原文语言 —— 中文问题用中文 query，英文术语保留英文。
+        """搜索互联网获取最新信息（实时新闻/当前事件/不确定的事实）。
+        query 规范细则见 few-shot 示例（#11/#39：docstring 绑定期间每请求
+        每轮重发，示例细则单通道保留在 few-shot 种子库）。
 
         Args:
-            query: 搜索关键词或问题，尽量精简准确。
-            max_results: 返回结果条数上限（1-20，默认 8）。
+            query: 搜索关键词（专有名词保持完整、空格组合关键词、原文语言）。
+            max_results: 结果条数上限（1-20，默认 8）。
         """
         if not (MAX_RESULTS_BOUNDS[0] <= max_results <= MAX_RESULTS_BOUNDS[1]):
             raise ValueError(f"max_results 必须在 {MAX_RESULTS_BOUNDS} 内，收到了 {max_results}")

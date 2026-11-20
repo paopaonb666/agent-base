@@ -476,10 +476,10 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
                 image_parts.append(info)
                 continue
             if info.extracted_text.strip():
-                pages = f"{info.pages} 页，" if info.pages else ""
+                # 头部只留文件名与格式（目录 #15）：页数/字符数对模型价值
+                # 极低，逐文件 ~15 字符的注入成本白付。
                 blocks.append(
-                    f"[附件文件：{info.filename}（{info.format}，{pages}"
-                    f"{info.text_len} 字符）]\n{info.extracted_text}"
+                    f"[附件文件：{info.filename}（{info.format}）]\n{info.extracted_text}"
                 )
             else:
                 note = info.warning or "无法提取文本"

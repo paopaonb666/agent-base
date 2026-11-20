@@ -60,20 +60,12 @@ class Candidate:
 
 # ───────────────────────────── Prompt 常量 ─────────────────────────────
 
-EXTRACTION_PROMPT = """你是记忆抽取器。从下面的对话转写中提取"值得跨会话记住"的信息。
-
-只提取这些类别：
-- 用户的身份、背景、长期目标（semantic）
-- 用户的偏好、习惯、约束（semantic）
-- 对话中发生的重要事件与结论（episodic）
-- 用户明确要求记住的规则或工作方式（procedural）
-
-不要提取：闲聊、寒暄、一次性的临时请求、对话本身的字面内容。
-没有值得记的就返回空数组。宁缺毋滥，最多 5 条。
-
-输出纯 JSON 数组（不要 markdown 围栏、不要解释），每条：
-{{"content": "第三人称、自包含的一句话",
-  "kind": "semantic|episodic|procedural", "salience": 0.0到1.0, "tags": ["标签"]}}
+EXTRACTION_PROMPT = """你是记忆抽取器。从转写提取"值得跨会话记住"的信息：
+用户身份/背景/目标与偏好/习惯/约束（semantic）、重要事件与结论（episodic）、
+用户要求记住的规则（procedural）。不要闲聊寒暄与字面内容；宁缺毋滥，
+最多 5 条，没有就返回空数组。输出纯 JSON 数组（不要围栏/解释），每条：
+{{"content": "第三人称自包含一句话", "kind": "semantic|episodic|procedural",
+  "salience": 0.0到1.0, "tags": ["标签"]}}
 
 对话转写：
 {transcript}"""
@@ -201,7 +193,7 @@ def render_transcript(messages: list[Any], max_chars: int) -> str:
             # 纯 tool_calls 的 AI 消息（无文本）没有转写价值。
             lines.append(f"助手：{text}")
         elif mtype == "tool":
-            lines.append(f"工具[{getattr(message, 'name', '')}]：{text[:300]}")
+            lines.append(f"工具[{getattr(message, 'name', '')}]：{text[:120]}")
     transcript = "\n".join(lines)
     if len(transcript) <= max_chars:
         return transcript
@@ -493,7 +485,7 @@ class MemoryPipeline:
         }
         raw = await self._complete(
             PROFILE_MERGE_PROMPT.format(
-                profile=json.dumps(profile, ensure_ascii=False, indent=1),
+                profile=json.dumps(profile, ensure_ascii=False, separators=(",", ":")),
                 facts="\n".join(f"- {fact}" for fact in facts),
             ),
             profile=self._bulk_profile,
