@@ -45,9 +45,7 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return parsed
 
 
-def make_structured_invoke(
-    llm: BaseChatModel, schema: type[BaseModel]
-) -> StructuredInvoke:
+def make_structured_invoke(llm: BaseChatModel, schema: type[BaseModel]) -> StructuredInvoke:
     """构造 prompt → schema 实例 的降级调用器。
 
     返回 ``async invoke(prompt, config) -> schema``。原生路径失败且

@@ -83,6 +83,30 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
   现在 frozen 字节跨摘要推进恒定，头部缓存不再被后台摘要节奏打断。
   注入顺序 [frozen, summary, recall, attachment, human]。
 
+### Changed（token 效率：miner 读料经济，目录 #62/#63/#57/#64/#65）
+
+- **同 URL 抓取共享（#62）**：extract 节点调用内建 URL→asyncio task
+  共享表（URL 归一：去 fragment/尾斜杠，query 保留）——名单页场景
+  N 个候选共用同一公示页时，同一页面只抓一次（此前逐候选重抓 N 次、
+  作为 N 份独立 prompt 内容发送 N 次）；task 异常对所有等待者重放，
+  各自走自己的降级搜索；节点 finally 清理在途共享 task 不泄漏。
+- **extract 锚定窗口（#63）**：正文超过 8k 触发阈值时按姓名/单位命中
+  点取 ±3k 窗口（多处命中取并集、省略标记衔接、总量受 8k 约束）——
+  抽取只需姓名周边局部字段，20k 全文直送是 miner 单项最大输入浪费；
+  锚定 miss 回退现状头部截断（保底：宁全文不丢实体），短文原样直过。
+- **discover 聚合前预缩（#57，兼 #35）**：URL 归一去重、snippet 截
+  200 字符、标题 `_NON_PERSON_HINTS` 粗滤、剥每路重复头部与
+  `(来源: engine)` 尾缀——全部前置到 LLM 之前（旧实现 6 查询 × 10 条
+  原始渲染截 60k 直送，非人物线索与重复 URL 占据大量输入）；解析
+  容错：整路解析不出条目时原样保留（格式演进不丢内容）。
+- **RecordDraft.source_url 出 schema（#64）**：模型抄写 URL 是纯输出
+  token 开销——extract 侧本就以抓取链接无条件覆盖；schema 删字段，
+  提示词无对应指令可删（代码已强制同一约束）。
+- **RecordDraft 空值瘦身（#65）**：Optional 字段默认 None +
+  `model_dump(exclude_none=True)`，提示词明示"缺失字段省略对应字段
+  （不要输出空串）"——输出端不再逐字段写 `"unit": ""`；下游
+  merge/report/persist 全部 `record.get(key) or ""` 容错（已逐一核对）。
+
 ### Removed
 
 - **成本治理模块整体下线**（原 T4：LLM 用量计量 + 日/月预算熔断）：与

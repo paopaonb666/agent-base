@@ -64,12 +64,21 @@ def test_records_accessor_copies() -> None:
 # ─────────────────────── 结构化 schema ───────────────────────
 
 
-def test_record_draft_defaults_are_empty_strings() -> None:
+def test_record_draft_omits_missing_fields_in_dump() -> None:
+    """回归（目录 #65）：缺失字段 Optional 默认 None，dump 排除空键——
+    模型输出端不再为空字段逐个写 `"unit": ""`。"""
     record = RecordDraft(name="张三")
-    assert record.unit == ""
-    assert record.advisor == ""
+    assert record.unit is None
+    assert record.advisor is None
     assert record.confidence == "低"
-    assert record.source_url == ""
+    # #64：source_url 不进 schema——extract 侧以抓取链接无条件覆盖，
+    # 模型抄写 URL 是纯输出 token 开销。
+    assert "source_url" not in RecordDraft.model_fields
+    dumped = record.model_dump(exclude_none=True)
+    assert dumped == {"name": "张三", "confidence": "低"}
+    # 非空字段照常进 dump。
+    filled = RecordDraft(name="张三", unit="清华大学").model_dump(exclude_none=True)
+    assert filled["unit"] == "清华大学"
 
 
 def test_record_draft_rejects_bad_confidence() -> None:

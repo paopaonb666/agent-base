@@ -75,20 +75,23 @@ class CandidateList(BaseModel):
 class RecordDraft(BaseModel):
     """extract 阶段输出的单实体结构化记录。
 
-    缺失字段一律空串——宁缺勿造；``confidence`` 由来源权威性与字段
-    完整度共同决定；正文没有的信息**不得**由模型常识补齐。
+    缺失字段**省略键**（Optional + ``model_dump(exclude_none=True)``，
+    目录 #65：模型不再为空字段逐个写 `"unit": ""` 的输出 token；消费端
+    全部 ``record.get(key) or ""`` 容错）——宁缺勿造；``confidence`` 由
+    来源权威性与字段完整度共同决定；正文没有的信息**不得**由模型常识
+    补齐。``source_url`` 不进 schema（目录 #64）：模型抄写 URL 是纯输出
+    开销，extract 侧无条件以抓取链接覆盖。
     """
 
     name: str = Field(description="姓名")
-    unit: str = Field(default="", description="单位（全称）")
-    year: str = Field(default="", description="入选年份或批次（原文表述）")
-    category: str = Field(default="", description="入选类别（如科技创新领军人才）")
-    research_field: str = Field(default="", description="研究领域")
-    position: str = Field(default="", description="职务/职称")
-    advisor: str = Field(default="", description="导师（仅当正文明确'师从/导师为'时填写）")
-    source_url: str = Field(default="", description="信息来源链接")
+    unit: str | None = Field(default=None, description="单位（全称）")
+    year: str | None = Field(default=None, description="入选年份或批次（原文表述）")
+    category: str | None = Field(default=None, description="入选类别（如科技创新领军人才）")
+    research_field: str | None = Field(default=None, description="研究领域")
+    position: str | None = Field(default=None, description="职务/职称")
+    advisor: str | None = Field(default=None, description="导师（仅当正文明确'师从/导师为'时填写）")
     confidence: Literal["高", "中", "低"] = Field(default="低", description="信息置信度")
-    notes: str = Field(default="", description="歧义、冲突或需要人工复核的说明")
+    notes: str | None = Field(default=None, description="歧义、冲突或需要人工复核的说明")
 
 
 # ─────────────────────── 访问助手 ───────────────────────

@@ -54,8 +54,7 @@ def render_markdown(records: list[dict[str, Any]]) -> str:
     ]
     for record in records:
         cells = [
-            str(record.get(key) or "").replace("|", "\\|").replace("\n", " ")
-            for key, _ in _HEADERS
+            str(record.get(key) or "").replace("|", "\\|").replace("\n", " ") for key, _ in _HEADERS
         ]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
@@ -110,9 +109,7 @@ def make_report_node(ctx: ModuleContext) -> NodeFn:
         json_path = out_dir / f"{stem}.json"
         md_path = out_dir / f"{stem}.md"
         csv_path.write_text("\ufeff" + render_csv(records), encoding="utf-8")
-        json_path.write_text(
-            json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        json_path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
         md_path.write_text(render_markdown(records), encoding="utf-8")
 
         failed = sum(1 for c in candidates if c.get("status") == "failed")
