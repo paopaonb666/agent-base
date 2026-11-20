@@ -600,6 +600,10 @@ class MemorySettings(BaseModel):
     # 会话滚动摘要（M6c/M6d）：线程内消息数超过阈值后触发摘要更新。
     summary_enabled: bool = True
     summary_trigger_messages: int = 12
+    # 增量门槛（目录 #77）：距上次摘要的未覆盖消息数达到该值才重新更新
+    # ——避免新料不足时的重复计算（这是重复计算的门槛，不是对话轮次
+    # 上限；对话长度本身不受任何限制）。
+    summary_min_new_messages: int = 4
     # 用户画像（M6c）：随对话合并演化的结构化画像。
     profile_enabled: bool = True
     # 画像注入的硬截断上限（字符）：prompt 里的字数只是软约束，保存时
@@ -698,7 +702,7 @@ class MemorySettings(BaseModel):
             raise ValueError(f"{info.field_name} must be > 0, got {value}")
         return value
 
-    @field_validator("capture_every_turns", "summary_trigger_messages")
+    @field_validator("capture_every_turns", "summary_trigger_messages", "summary_min_new_messages")
     @classmethod
     def _validate_trigger_intervals(cls, value: int, info: ValidationInfo) -> int:
         if value < 1:

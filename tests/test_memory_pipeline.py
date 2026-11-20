@@ -686,3 +686,156 @@ async def test_nightly_capture_since_processes_active_threads() -> None:
     # 更晚的起点 → 线程被跳过。
     processed, skipped = await nightly.capture_since(rt, user_ids=["u1"], since_ts=now + 10)
     assert processed == 0 and skipped == 1
+
+
+# ─────────────────────── 后台增量化（目录 #74/#76/#77） ───────────────────────
+
+
+async def test_consolidate_batch_single_call_for_multiple_candidates() -> None:
+    """回归（目录 #74）：N 条候选合并为单次整合调用——prompt 骨架并一份，
+    输出按候选序号数组解析。"""
+    service = _service(
+        [
+            # 抽取：2 条候选
+            _json_msg(
+                [
+                    {"content": "事实一", "kind": "semantic", "salience": 0.7},
+                    {"content": "事实二", "kind": "semantic", "salience": 0.6},
+                ]
+            ),
+            # 批量整合：单次调用，按序号裁决
+            _json_msg(
+                [
+                    {"index": 0, "op": "ADD", "content": "事实一"},
+                    {"index": 1, "op": "NONE"},
+                ]
+            ),
+        ],
+        # 关掉画像合并隔离断言（画像合并是独立的一次调用，与本条无关）。
+        memory_profile_enabled=False,
+    )
+    detail = await service.capture_turn(
+        user_id="u",
+        agent_id="chat",
+        thread_id="chat:t",
+        messages=[HumanMessage(content="事实一和事实二")],
+    )
+    assert detail is not None and detail["candidates"] == 2
+    assert service.pipeline is not None
+    # 旧实现逐候选：extract + 2 次 consolidate = 3 次；批量化后 = 2 次。
+    assert len(service.pipeline._llm.received) == 2
+    assert set(detail["ops"].values()) == {"ADD", "NONE"}
+    records = await service.store.list_memories("u", agent_id="chat")
+    assert any(r.content == "事实一" for r in records)
+    assert not any(r.content == "事实二" for r in records), "NONE 候选不应落库"
+
+
+async def test_consolidate_batch_falls_back_on_unparseable_output() -> None:
+    """回归（目录 #74 保底）：批量输出解析失败 → 回退逐候选路径，绝不丢候选。"""
+    service = _service(
+        [
+            _json_msg(
+                [
+                    {"content": "候选一", "kind": "semantic", "salience": 0.7},
+                    {"content": "候选二", "kind": "semantic", "salience": 0.6},
+                ]
+            ),
+            AIMessage(content="完全不是 JSON 的输出"),
+            # 回退路径：逐候选各自一次调用
+            _json_msg({"op": "ADD", "content": "候选一"}),
+            _json_msg({"op": "NONE"}),
+        ]
+    )
+    detail = await service.capture_turn(
+        user_id="u",
+        agent_id="chat",
+        thread_id="chat:t",
+        messages=[HumanMessage(content="两条候选")],
+    )
+    assert detail is not None
+    assert set(detail["ops"].values()) == {"ADD", "NONE"}
+    records = await service.store.list_memories("u", agent_id="chat")
+    assert any(r.content == "候选一" for r in records)
+
+
+async def test_update_summary_slices_by_covered_count() -> None:
+    """回归（目录 #76）：摘要转写按 prior 的 covered_message_count 切到
+    新增段——不再每轮全量重算；covered 差值写回。"""
+    from agent_base_memory.store import NodeSummary
+
+    service = _service(
+        [AIMessage(content="合并增量后的新摘要。")],
+        memory_summary_trigger_messages=1,
+        memory_summary_min_new_messages=1,
+    )
+    await service.store.upsert_node_summary(
+        NodeSummary(
+            user_id="u",
+            node_id="n1",
+            agent_id="chat",
+            summary="旧摘要",
+            covered_message_count=2,
+        )
+    )
+    messages = [
+        HumanMessage(content="旧问题甲"),
+        AIMessage(content="旧回答甲"),
+        HumanMessage(content="旧问题乙"),
+        AIMessage(content="旧回答乙"),
+        HumanMessage(content="新增段的问题XYZ"),
+        AIMessage(content="新增段的回答XYZ"),
+    ]
+    assert service.pipeline is not None
+    updated = await service.pipeline.update_summary(
+        "u",
+        "chat",
+        "chat:t",
+        "（占位：messages 在位时全量转写被切片替换）",
+        summary_node="n2",
+        prior_summary_nodes=["n1"],
+        covered_message_count=6,
+        messages=messages,
+    )
+    assert updated is True
+    prompt = str(service.pipeline._llm.received[-1][0].content)
+    assert "新增段的问题XYZ" in prompt, "增量切片未生效（全量转写仍被发送）"
+    assert "旧问题甲" not in prompt, "已覆盖段仍被重发（#76 复发）"
+    assert "旧摘要" in prompt, "prior 缺失"
+    stored = await service.store.get_node_summary("u", "n2")
+    assert stored is not None and stored.covered_message_count == 6, "covered 差值未写回"
+
+
+async def test_update_summary_gate_skips_when_few_new_messages() -> None:
+    """回归（目录 #77）：未覆盖消息数 < 门槛时跳过摘要更新——这是避免
+    重复计算的门槛（非对话轮次上限），零 LLM 调用。"""
+    from agent_base_memory.store import NodeSummary
+
+    service = _service([])  # 默认门槛 4
+    await service.store.upsert_node_summary(
+        NodeSummary(
+            user_id="u",
+            node_id="n1",
+            agent_id="chat",
+            summary="旧摘要",
+            covered_message_count=4,
+        )
+    )
+    messages = [
+        HumanMessage(content="旧问题甲"),
+        AIMessage(content="旧回答甲"),
+        HumanMessage(content="旧问题乙"),
+        AIMessage(content="旧回答乙"),
+        HumanMessage(content="只有一条新增"),
+    ]
+    assert service.pipeline is not None
+    updated = await service.pipeline.update_summary(
+        "u",
+        "chat",
+        "chat:t",
+        "（全量转写占位）",
+        summary_node="n2",
+        prior_summary_nodes=["n1"],
+        messages=messages,
+    )
+    assert updated is False
+    assert service.pipeline._llm.received == [], "门槛未生效（仍调用 LLM）"

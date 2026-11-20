@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import HumanMessage
 
+from agent_base.core.context import is_injected_system
 from agent_base.extensions.metrics import MEMORY_METRICS
 from agent_base_memory.store import KNOWN_MEMORY_KINDS
 
@@ -95,6 +96,29 @@ CONSOLIDATION_PROMPT = """你是记忆整合器。新候选记忆要与既有记
 输出纯 JSON（不要 markdown 围栏、不要解释）：
 {{"op": "ADD|UPDATE|DELETE|NONE",
   "memory_id": "仅 UPDATE/DELETE 需要", "content": "仅 UPDATE/ADD 的最终内容"}}"""
+
+# 批量整合（目录 #74）：≤5 条候选合并为单次 LLM 调用——旧实现逐候选
+# 一次调用（每轮最多 5 次 LLM + 各自一次检索），prompt 骨架重复 5 份。
+CONSOLIDATION_BATCH_PROMPT = """你是记忆整合器。对下面每条新候选记忆给出整合决策\
+（与既有记忆保持一致：去重、纠错、剔除失效）。
+
+新候选（带序号）：
+{candidates}
+
+各候选的既有相似记忆（id: 内容）：
+{existing}
+
+决策规则：
+- 既有记忆已覆盖候选信息 → NONE（或内容更完整时 UPDATE 该条）
+- 候选是既有记忆的更新/修正 → UPDATE（给出修正后的完整 content）
+- 候选与某条既有记忆直接矛盾（信息已失效，如"已换工作"）→ DELETE 该条；
+  只 DELETE 还是"DELETE+ADD"按信息价值判断
+- 全新的信息 → ADD
+
+输出纯 JSON 数组（不要 markdown 围栏、不要解释），每条候选恰好一项：
+[{{"index": 0, "op": "ADD|UPDATE|DELETE|NONE",
+   "memory_id": "仅 UPDATE/DELETE 需要", "content": "仅 UPDATE/ADD 的最终内容"}},
+ ...]"""
 
 PROFILE_MERGE_PROMPT = """你是用户画像维护器。把新事实合并进既有画像 JSON。
 
@@ -317,6 +341,148 @@ class MemoryPipeline:
                     op = "NONE"
         return op
 
+    async def _apply_decision(
+        self,
+        decision: dict[str, Any],
+        *,
+        candidate: Candidate,
+        user_id: str,
+        agent_id: str,
+        thread_id: str,
+    ) -> str:
+        """把单条整合决策落库（consolidate 与 consolidate_batch 共用）。"""
+        op = str(decision.get("op", "NONE")).upper()
+        if op not in DECISION_OPS:
+            op = "NONE"
+        memory_id = decision.get("memory_id")
+        content = decision.get("content")
+        if op == "ADD":
+            await self._service.add_memory(
+                user_id=user_id,
+                agent_id=agent_id,
+                content=str(content or candidate.content),
+                kind=candidate.kind,
+                tags=candidate.tags,
+                salience=candidate.salience,
+                source_thread_id=thread_id,
+            )
+        elif op == "UPDATE":
+            if not memory_id:
+                op = "NONE"
+            else:
+                updated = await self._service.update_memory(
+                    str(memory_id), content=str(content or candidate.content)
+                )
+                if updated is None:
+                    op = "NONE"
+        elif op == "DELETE":
+            if not memory_id:
+                op = "NONE"
+            else:
+                deleted = await self._service.delete_memory(str(memory_id))
+                if not deleted:
+                    op = "NONE"
+        return op
+
+    async def consolidate_batch(
+        self,
+        candidates: list[Candidate],
+        *,
+        user_id: str,
+        agent_id: str,
+        thread_id: str,
+    ) -> list[tuple[Candidate, str]]:
+        """批量整合（目录 #74）：全部候选合并进单次 LLM 调用。
+
+        每条候选仍各自做一次相似检索（冲突上下文是候选特定的），但裁决
+        合并为一次调用——prompt 骨架从 ≤5 份并成 1 份。输出解析失败回退
+        逐候选路径（保底，绝不因批量格式问题丢候选）。
+        """
+        candidate_blocks: list[str] = []
+        existing_blocks: list[str] = []
+        for index, candidate in enumerate(candidates):
+            similar = await self._service.search(
+                user_id=user_id,
+                agent_id=agent_id,
+                query=candidate.content,
+                top_k=3,
+                use_rerank=False,  # 整合是高频后台路径，旁路精排保延迟（ADR-004）
+            )
+            payload = json.dumps(
+                {"content": candidate.content, "kind": candidate.kind}, ensure_ascii=False
+            )
+            candidate_blocks.append(f"[{index}] {payload}")
+            existing_blocks.append(
+                f"[{index}] "
+                + (
+                    "\n".join(f"{item.record.memory_id}: {item.record.content}" for item in similar)
+                    or "（无）"
+                )
+            )
+        raw = await self._complete(
+            CONSOLIDATION_BATCH_PROMPT.format(
+                candidates="\n".join(candidate_blocks),
+                existing="\n".join(existing_blocks),
+            ),
+            profile=self._decision_profile,
+        )
+        try:
+            parsed = _parse_json_block(raw)
+        except ValueError:
+            parsed = None  # 解析失败走下方回退——绝不让候选因批量格式问题丢失
+        decisions = parsed if isinstance(parsed, list) else None
+        if decisions is None and isinstance(parsed, dict) and "op" in parsed:
+            # 容错：单候选时模型可能沿用单对象旧格式——按候选序号 0 处理；
+            # 多候选的裸对象无法确定归属，仍走逐候选回退。
+            try:
+                decisions = [dict(parsed, index=int(parsed.get("index", 0) or 0))]
+            except (TypeError, ValueError):
+                decisions = None
+        if not decisions:
+            logger.warning("memory: 批量整合输出不是 JSON 数组，回退逐候选路径")
+            return await self._consolidate_one_by_one(
+                candidates, user_id=user_id, agent_id=agent_id, thread_id=thread_id
+            )
+        by_index: dict[int, dict[str, Any]] = {}
+        for item in decisions:
+            if not isinstance(item, dict):
+                continue
+            try:
+                index = int(item.get("index", -1))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= index < len(candidates):
+                by_index[index] = item
+        results: list[tuple[Candidate, str]] = []
+        for index, candidate in enumerate(candidates):
+            decision = by_index.get(index, {"op": "NONE"})
+            op = await self._apply_decision(
+                decision,
+                candidate=candidate,
+                user_id=user_id,
+                agent_id=agent_id,
+                thread_id=thread_id,
+            )
+            results.append((candidate, op))
+        return results
+
+    async def _consolidate_one_by_one(
+        self,
+        candidates: list[Candidate],
+        *,
+        user_id: str,
+        agent_id: str,
+        thread_id: str,
+    ) -> list[tuple[Candidate, str]]:
+        """逐候选回退路径（#74 的保底）：批量解析失败时保持旧行为。"""
+        results: list[tuple[Candidate, str]] = []
+        for candidate in candidates:
+            op = await self.consolidate(
+                candidate, user_id=user_id, agent_id=agent_id, thread_id=thread_id
+            )
+            results.append((candidate, op))
+        return results
+
     # -- 画像 -----------------------------------------------------------------
     async def merge_profile(self, user_id: str, facts: list[str]) -> bool:
         """把新事实合并进用户画像；画像不存在时先建骨架。返回是否更新。"""
@@ -349,6 +515,7 @@ class MemoryPipeline:
         summary_node: str | None = None,
         prior_summary_nodes: Sequence[str] = (),
         covered_message_count: int | None = None,
+        messages: list[Any] | None = None,
     ) -> bool:
         """把既有摘要与最新对话合并为新的滚动摘要。
 
@@ -356,18 +523,51 @@ class MemoryPipeline:
         prior 取祖先链上**最近的节点摘要**（分支共享祖先、独立续写）；
         线程口径（session_summaries）仅作为新分岔无祖先摘要时的内容回退，
         写入仍落节点。非树模式与历史行为完全一致。
+
+        增量切片（目录 #76/#77）：``messages`` 在位时按 prior 的
+        ``covered_message_count`` 把转写切到**新增段**——只摘要增量 +
+        prior，不再每轮全量重算；未覆盖消息数 < ``summary_min_new_messages``
+        时直接跳过（这是避免重复计算的门槛，**不是**对话轮次上限）。
+        ``messages`` 缺席（夜间批等调用方）保持旧的全量语义。
         """
         store = self._service.store
+        covered_msgs: list[Any] | None = None
+        if messages is not None:
+            covered_msgs = [m for m in messages if not is_injected_system(m)]
+        covered_new = (
+            len(covered_msgs) if covered_msgs is not None else (covered_message_count or 0)
+        )
         if summary_node:
             prior_text = ""
+            prior_covered = 0
+            prior_found = False
             for node_id in prior_summary_nodes:
                 prior = await store.get_node_summary(user_id, node_id)
                 if prior is not None:
                     prior_text = prior.summary
+                    prior_covered = prior.covered_message_count or 0
+                    prior_found = True
                     break
             else:
                 thread_fallback = await store.get_summary(user_id, thread_id)
-                prior_text = thread_fallback.summary if thread_fallback else ""
+                if thread_fallback is not None:
+                    prior_text = thread_fallback.summary
+                    prior_covered = thread_fallback.covered_message_count or 0
+                    prior_found = True
+            prior_covered = min(prior_covered, len(covered_msgs)) if covered_msgs else prior_covered
+            if covered_msgs is not None and prior_found:
+                if (
+                    len(covered_msgs) - prior_covered
+                    < self._settings.memory.summary_min_new_messages
+                ):
+                    return False  # 增量门槛（目录 #77）：新料不足，跳过重复计算
+                # 增量切片（目录 #76）：只把新增段交给摘要器。
+                transcript = render_transcript(
+                    covered_msgs[prior_covered:],
+                    self._settings.memory.extraction_max_input_chars,
+                )
+                if not transcript.strip():
+                    return False
             raw = await self._complete(
                 SUMMARY_PROMPT.format(prior=prior_text or "（空）", transcript=transcript),
                 profile=self._bulk_profile,
@@ -383,11 +583,21 @@ class MemoryPipeline:
                     node_id=summary_node,
                     agent_id=agent_id,
                     summary=text[:1000],
-                    covered_message_count=covered_message_count or 0,
+                    covered_message_count=covered_new,
                 )
             )
             return True
         prior_summary = await store.get_summary(user_id, thread_id)
+        prior_covered = prior_summary.covered_message_count or 0 if prior_summary else 0
+        if covered_msgs is not None and prior_summary is not None:
+            if len(covered_msgs) - prior_covered < self._settings.memory.summary_min_new_messages:
+                return False  # 增量门槛（目录 #77）：新料不足，跳过重复计算
+            transcript = render_transcript(
+                covered_msgs[prior_covered:],
+                self._settings.memory.extraction_max_input_chars,
+            )
+            if not transcript.strip():
+                return False
         raw = await self._complete(
             SUMMARY_PROMPT.format(
                 prior=prior_summary.summary if prior_summary else "（空）",
@@ -406,7 +616,7 @@ class MemoryPipeline:
                 thread_id=thread_id,
                 agent_id=agent_id,
                 summary=text[:1000],
-                covered_message_count=prior_summary.covered_message_count if prior_summary else 0,
+                covered_message_count=covered_new,
             )
         )
         return True
@@ -424,12 +634,16 @@ class MemoryPipeline:
         summary_node: str | None = None,
         prior_summary_nodes: Sequence[str] = (),
         covered_message_count: int | None = None,
+        messages: list[Any] | None = None,
     ) -> dict[str, Any]:
         """一轮对话结束后的完整形成流程；每步独立审计、失败安全。
 
         ``force=True`` 旁路 ``MEMORY_CAPTURE_ENABLED`` 门控（夜间批脚本
         T3.2 的替代形成路径：每轮管线关闭时，一天一次批量抽取+整合）；
         服务端每轮路径永远用默认 False。
+
+        ``messages``（目录 #76）是本轮全量消息——摘要增量切片需要按
+        ``covered_message_count`` 切转写；缺席时摘要保持全量语义。
         """
         detail: dict[str, Any] = {
             "candidates": 0,
@@ -477,23 +691,26 @@ class MemoryPipeline:
             MEMORY_METRICS.observe(op, "ok", time.perf_counter() - started)
             return result
 
-        # 1) 抽取 + 逐条整合（合并计为一次 extract 审计 + 各 consolidate）。
+        # 1) 抽取 + 批量整合（合并计为一次 extract 审计 + 一次 consolidate
+        # 审计——目录 #74：候选裁决合并为单次 LLM 调用，解析失败自动回退
+        # 逐候选路径）。
         if force or self._settings.memory.capture_enabled:
             extracted = await _run("extract", self.extract_candidates(transcript))
             if extracted:
                 detail["candidates"] = len(extracted)
                 accepted: list[str] = []
-                for candidate in extracted:
-                    op = await _run(
-                        "consolidate",
-                        self.consolidate(
-                            candidate, user_id=user_id, agent_id=agent_id, thread_id=thread_id
-                        ),
-                    )
-                    if op is not None:
-                        detail["ops"][candidate.content[:50]] = op
-                        if op in ("ADD", "UPDATE"):
-                            accepted.append(candidate.content)
+                results = await _run(
+                    "consolidate",
+                    self.consolidate_batch(
+                        extracted, user_id=user_id, agent_id=agent_id, thread_id=thread_id
+                    ),
+                )
+                if results is None:
+                    results = []  # 失败安全：审计已记录错误，本轮不落任何操作
+                for candidate, op in results:
+                    detail["ops"][candidate.content[:50]] = op
+                    if op in ("ADD", "UPDATE"):
+                        accepted.append(candidate.content)
                 # 2) 画像合并（用被接受的记忆作为事实源）。
                 if self._settings.memory.profile_enabled and accepted:
                     updated = await _run("profile", self.merge_profile(user_id, accepted))
@@ -514,6 +731,7 @@ class MemoryPipeline:
                     summary_node=summary_node,
                     prior_summary_nodes=prior_summary_nodes,
                     covered_message_count=covered_message_count,
+                    messages=messages,
                 ),
             )
             detail["summary_updated"] = bool(summary_updated)

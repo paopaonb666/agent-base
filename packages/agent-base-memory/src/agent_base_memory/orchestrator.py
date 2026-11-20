@@ -137,11 +137,9 @@ class SnapshotCache(Protocol):
     新键重建。
     """
 
-    async def get(self, key: tuple[str, str, str, str]) -> str | None: ...
+    async def get(self, key: tuple[str, str, str]) -> str | None: ...
 
-    async def put(
-        self, key: tuple[str, str, str, str], value: str, *, max_entries: int
-    ) -> None: ...
+    async def put(self, key: tuple[str, str, str], value: str, *, max_entries: int) -> None: ...
 
     async def purge_thread(self, thread_id: str) -> int: ...
 
@@ -154,15 +152,15 @@ class ContextSnapshotCache:
     """
 
     def __init__(self) -> None:
-        self._entries: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
+        self._entries: OrderedDict[tuple[str, str, str], str] = OrderedDict()
 
-    async def get(self, key: tuple[str, str, str, str]) -> str | None:
+    async def get(self, key: tuple[str, str, str]) -> str | None:
         cached = self._entries.get(key)
         if cached is not None:
             self._entries.move_to_end(key)
         return cached
 
-    async def put(self, key: tuple[str, str, str, str], value: str, *, max_entries: int) -> None:
+    async def put(self, key: tuple[str, str, str], value: str, *, max_entries: int) -> None:
         self._entries[key] = value
         while len(self._entries) > max_entries:
             self._entries.popitem(last=False)
@@ -190,7 +188,7 @@ class RedisSnapshotCache:
         self._ttl_seconds = ttl_seconds
 
     @staticmethod
-    def _key(key: tuple[str, str, str, str]) -> str:
+    def _key(key: tuple[str, str, str]) -> str:
         # 线程口径（summary_node 为空）保持历史键格式不变（存量部署兼容）；
         # 树模式（ADR-013）追加命中的摘要节点段，切分支自然换键。
         user_id, agent_id, thread_id = key[0], key[1], key[2]
@@ -198,14 +196,14 @@ class RedisSnapshotCache:
         base = f"snap:{thread_id}/{user_id}/{agent_id}"
         return f"{base}/{summary_node}" if summary_node else base
 
-    async def get(self, key: tuple[str, str, str, str]) -> str | None:
+    async def get(self, key: tuple[str, str, str]) -> str | None:
         try:
             return await self._redis.get(self._key(key))
         except Exception:
             logger.warning("memory: 快照缓存读取失败（按未命中处理）", exc_info=True)
             return None
 
-    async def put(self, key: tuple[str, str, str, str], value: str, *, max_entries: int) -> None:
+    async def put(self, key: tuple[str, str, str], value: str, *, max_entries: int) -> None:
         try:
             await self._redis.set_ex(self._key(key), value, ttl_seconds=self._ttl_seconds)
         except Exception:
@@ -298,6 +296,9 @@ class MemoryOrchestrator:
                     summary_node=summary_node,
                     prior_summary_nodes=prior_summary_nodes,
                     covered_message_count=covered_message_count,
+                    # 全量消息（目录 #76）：摘要增量切片按 covered 计数切
+                    # 新增段，不再每轮全量重算。
+                    messages=messages,
                 )
             except Exception:
                 # 管线内部已逐步失败安全；这里兜底防任何漏网异常干扰调用方。
