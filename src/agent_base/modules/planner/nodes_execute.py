@@ -102,18 +102,28 @@ def make_execute_node(ctx: ModuleContext) -> NodeFn:
         )
         messages = _messages(state)
         # 挖掘目标恒取最后一条 human 消息：取 messages[-1] 时第一个子任务
-        # 执行完后尾部是 ToolMessage/AI 消息，后续所有子任务的 system
-        # prompt "goal" 就变成了上一轮的工具输出（目标错位）。
+        # 执行完后尾部是 ToolMessage/AI 消息，后续所有子任务的 "总目标"
+        # 就变成了上一轮的工具输出（目标错位）。
         goal = _last_human_text(messages) or "（未知）"
-        # 恒定纪律前缀 + 变量段贴尾（目录 #54）：SystemMessage 跨子任务
-        # 逐字节稳定（前缀缓存的地基）；goal/done/current 三个逐子任务
-        # 变化的插值放尾部 HumanMessage——变量前置会让"其后的 frozen +
-        # 全历史"逐子任务全量重发无缓存。
+        # 恒定纪律前缀 + 原始目标 + 变量段贴尾（目录 #3/#31/#54）：旧子
+        # 任务的完整 transcript 不再进模型输入——它们只以 done 摘要呈现
+        # （REPLAN 样式），checkpointer 全量历史仍是 recall 语义载体不动。
+        # 原始 human 消息对象保留（多模态图片不丢；goal 文本在贴尾段重复
+        # 一次是可接受的小代价——总目标通常一两行）。SystemMessage 跨子
+        # 任务逐字节稳定（前缀缓存地基）。
         system = SystemMessage(content=EXECUTE_SYSTEM)
-        task_brief = HumanMessage(
-            content=EXECUTE_TASK_TEMPLATE.format(goal=goal, done=done, current=task["goal"])
+        inputs: list[Any] = [system]
+        last_human = next(
+            (m for m in reversed(messages) if getattr(m, "type", "") == "human"), None
         )
-        return [system, *build_model_input(messages, max_tokens=max_tokens), task_brief]
+        if last_human is not None:
+            inputs.append(last_human)
+        inputs.append(
+            HumanMessage(
+                content=EXECUTE_TASK_TEMPLATE.format(goal=goal, done=done, current=task["goal"])
+            )
+        )
+        return inputs
 
     async def execute_node(state: PlanState, config: RunnableConfig) -> dict[str, Any]:
         tasks = _tasks(state)
@@ -140,7 +150,13 @@ def make_execute_node(ctx: ModuleContext) -> NodeFn:
         exhausted = True
         summary = ""
         for _ in range(p.subtask_tool_rounds):
-            final = await _stream_and_accumulate(bound_model, [*inputs, *produced])
+            # produced 单独过上下文引擎（目录 #31）：预算修剪 + 旧工具
+            # 结果折叠（#32 在 build_model_input 内）——inputs 是精选输
+            # 入（恒定前缀 + 原始 human + 变量贴尾），不与 produced 混跑
+            # 全量装配。
+            final = await _stream_and_accumulate(
+                bound_model, [*inputs, *build_model_input(produced, max_tokens=max_tokens)]
+            )
             if final is None:
                 exhausted = False  # 模型无产出：交给 check 的空输出门改判
                 break

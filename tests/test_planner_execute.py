@@ -144,3 +144,54 @@ async def test_execute_system_constant_prefix_with_variable_tail() -> None:
     tail = str(model.received[1][-1].content)
     assert "总目标：总目标" in tail  # EXECUTE_TASK_TEMPLATE 的"总目标：{goal}"行
     assert "结论一" in tail and "当前子任务：子任务2" in tail
+
+
+async def test_execute_drops_previous_subtask_transcripts() -> None:
+    """回归（目录 #3）：旧子任务完整 transcript 不进模型输入——只以 done
+    摘要呈现（REPLAN 样式）；checkpointer 全量历史仍是 recall 载体不动。"""
+    model = ScriptedChatModel([AIMessageChunk(content="子任务2结论")])
+    node = make_execute_node(_ctx(model))
+    messages = [
+        HumanMessage(content="总目标"),
+        AIMessage(content="子任务1的完整结论文本" + "很长的执行记录" * 50),
+        ToolMessage(content="旧工具结果" * 100, tool_call_id="old", name="echo"),
+    ]
+    tasks = _tasks(2)
+    tasks[0] = {**tasks[0], "status": "done", "summary": "子任务1摘要"}
+    await node({"messages": messages, "tasks": tasks, "cursor": 1}, {"configurable": {}})
+    received = model.received[0]
+    # 输入 = [恒定前缀, 原始 human（多模态不丢）, 变量贴尾]。
+    assert len(received) == 3
+    assert not any("旧工具结果" in str(m.content) for m in received), "旧子任务 transcript 仍进输入"
+    assert not any("很长的执行记录" in str(m.content) for m in received)
+    assert "子任务1摘要" in str(received[-1].content), "done 摘要缺失"
+
+
+async def test_execute_produced_folds_old_tool_rounds() -> None:
+    """回归（目录 #31+#32）：produced 过上下文引擎——旧工具轮折叠为占位，
+    最近 2 轮保持原样（长工具输出不再逐轮全文重发）。"""
+    model = ScriptedChatModel(
+        [
+            AIMessage(
+                content="", tool_calls=[{"name": "echo", "args": {"text": "r0"}, "id": "c0"}]
+            ),
+            AIMessage(
+                content="", tool_calls=[{"name": "echo", "args": {"text": "r1"}, "id": "c1"}]
+            ),
+            AIMessage(
+                content="", tool_calls=[{"name": "echo", "args": {"text": "r2"}, "id": "c2"}]
+            ),
+            AIMessage(content="完成"),
+        ]
+    )
+    node = make_execute_node(_ctx(model, tools=...))
+    result = await node(_state(_tasks()), {"configurable": {}})
+    assert result["tasks"][0]["status"] == "done"
+    # 第 4 次调用（3 个工具轮完成后）的输入里，第 0 轮的工具结果已折叠。
+    fourth_input = model.received[3]
+    folded = [m for m in fourth_input if "[工具结果已省略" in str(m.content)]
+    assert folded, "produced 未过上下文引擎（旧轮未折叠）"
+    assert {getattr(m, "tool_call_id", "") for m in folded} == {"c0"}, "折叠范围不是最旧轮"
+    # 最近 2 轮（c1/c2）保持原样。
+    verbatim = [m for m in fourth_input if getattr(m, "type", "") == "tool"]
+    assert {m.tool_call_id for m in verbatim} == {"c0", "c1", "c2"}

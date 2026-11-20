@@ -11,6 +11,7 @@ from agent_base.core.contracts import ModuleContext
 from agent_base.modules.planner.nodes_check import (
     make_check_node,
     make_replan_node,
+    make_synthesize_node,
     route_after_check,
 )
 from fakes import ScriptedChatModel
@@ -95,3 +96,28 @@ async def test_replan_parse_failure_falls_back_to_failed_goal() -> None:
     result = await node(_state(tasks), {"configurable": {}})
     assert result["tasks"][0]["goal"] == "失败项"
     assert result["tasks"][0]["status"] == "pending"
+
+
+async def test_synthesize_sends_only_plan_and_goal() -> None:
+    """回归（目录 #4）：synthesize 只发 plan 摘要 + 原始 goal——执行历史
+    （含全部工具全文）对综合是纯浪费；恒定段前置、变量段贴尾。"""
+    model = ScriptedChatModel([AIMessage(content="综合答复")])
+    node = make_synthesize_node(_ctx(model))
+    state = {
+        "messages": [
+            HumanMessage(content="原始用户目标"),
+            AIMessage(content="执行过程产生的大量中间文本" * 100),
+        ],
+        "tasks": [{**_task(), "summary": "子任务结论"}],
+        "cursor": 1,
+        "replans": 0,
+    }
+    result = await node(state, {"configurable": {}})
+    assert "综合答复" in str(result["messages"][0].content)
+    received = model.received[0]
+    # 输入 = [恒定段, 变量贴尾]——不含执行历史。
+    assert len(received) == 2
+    assert not any("大量中间文本" in str(m.content) for m in received)
+    assert "你是执行总结者" in str(received[0].content)
+    tail = str(received[-1].content)
+    assert "子任务结论" in tail and "原始用户目标" in tail

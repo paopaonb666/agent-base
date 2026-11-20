@@ -107,6 +107,24 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
   （不要输出空串）"——输出端不再逐字段写 `"unit": ""`；下游
   merge/report/persist 全部 `record.get(key) or ""` 容错（已逐一核对）。
 
+### Changed（token 效率：planner 重发经济，目录 #3/#31/#32/#4）
+
+- **execute 输入重构（#3+#31，含 #54 后续）**：`_subtask_input` 改为
+  [恒定纪律前缀, 原始 human 消息对象（多模态不丢）, 变量贴尾]——旧子
+  任务的完整 transcript 不再进模型输入，只以 done 摘要呈现（REPLAN
+  同款增量写法）；checkpointer 全量历史仍是 recall 语义载体不动。工具
+  轮循环内 `produced` 单独过 `build_model_input`（预算修剪 + #32 折
+  叠）——此前 produced 无预算叠加，8 轮工具循环里早轮大输出逐轮全文
+  重发。
+- **旧 ToolMessage 折叠（#32，core 层）**：`build_model_input` 把超出
+  最近 2 个工具轮的 ToolMessage 内容替换为占位副本
+  （`[工具结果已省略，共 N 字符]`，tool_call_id/name 保留配对完整，
+  原对象不动）；按轮计不拆散同轮多工具结果。chat 与 planner 的工具
+  重会话都经此受益。
+- **synthesize 瘦身（#4+#55）**：只发 [恒定段, 子任务清单摘要 + 原始
+  goal]——synthesize 无工具、无工具往返，执行历史（含全部工具全文，
+  ≤12k token）对综合是纯浪费；恒定段前置、变量段贴尾（缓存对齐同规）。
+
 ### Removed
 
 - **成本治理模块整体下线**（原 T4：LLM 用量计量 + 日/月预算熔断）：与

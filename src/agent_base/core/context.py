@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from langchain_core.messages import ToolMessage
+
 # 注入型系统消息的标记前缀。server 层注入时必须以它开头；修剪逻辑靠
 # 它区分"轮轮累积的注入块"与真实历史。
 MEMORY_CONTEXT_PREFIX = "【长期记忆上下文】"
@@ -41,6 +43,42 @@ ATTACHMENT_CONTEXT_PREFIX = "以下是用户上传的附件内容"
 # 修剪也不要静默撑爆上下文。
 _CJK_TOKEN_PER_CHAR = 0.6
 _ASCII_TOKEN_PER_CHAR = 0.25
+
+# 旧工具结果折叠（目录 #32）：最近 N 个工具轮的结果保持原样，更早的
+# ToolMessage 内容替换为占位——同一任务内每次往返重发全部历史工具
+# 结果（web_fetch 20k 正文级）是工具重会话的最大单项。占位是**新副本**
+# （tool_call_id/name 保留，配对完整性不受影响），原对象不动——
+# checkpointer 全量历史仍是 recall 语义载体。
+_TOOL_FOLD_KEEP_ROUNDS = 2
+
+
+def _fold_old_tool_results(body: list[Any]) -> list[Any]:
+    """把超出最近 N 轮的 ToolMessage 内容折叠为占位（不改原列表元素）。
+
+    工具轮 = AI(tool_calls) 及其后随的 ToolMessage 组；按轮计而不按条
+    计——同一轮多工具调用的结果要么全保留要么全折叠，不拆散一轮。
+    """
+    ai_rounds = [
+        i
+        for i, m in enumerate(body)
+        if getattr(m, "type", "") == "ai" and getattr(m, "tool_calls", None)
+    ]
+    if len(ai_rounds) <= _TOOL_FOLD_KEEP_ROUNDS:
+        return body
+    boundary = ai_rounds[-_TOOL_FOLD_KEEP_ROUNDS]
+    out: list[Any] = []
+    for i, message in enumerate(body):
+        if i < boundary and getattr(message, "type", "") == "tool":
+            out.append(
+                ToolMessage(
+                    content=f"[工具结果已省略，共 {len(_content_text(message.content))} 字符]",
+                    tool_call_id=getattr(message, "tool_call_id", ""),
+                    name=getattr(message, "name", "") or None,
+                )
+            )
+        else:
+            out.append(message)
+    return out
 
 
 def estimate_tokens(text: str) -> int:
@@ -99,6 +137,9 @@ def build_model_input(messages: list[Any], *, max_tokens: int) -> list[Any]:
       但不得越过本轮贴尾注入区（F1）。修剪边界不得落在工具调用序列
       中间：起点是 ToolMessage 时向后扩界，把配对的 AIMessage(tool_calls)
       整轮纳入（预算让位于配对完整性，最多多保留一个工具轮）；
+    - **旧工具结果折叠**（目录 #32）：超出最近 2 个工具轮的 ToolMessage
+      内容替换为占位副本（tool_call_id/name 保留，配对完整；原对象
+      不动）——chat 与 planner 的工具重会话都经此受益；
     - 至少保留最后一条消息（单条超预算的极端情况原样保留；若它是
       ToolMessage 则按上一条规则向后扩界到配对的 AIMessage）。
     """
@@ -187,6 +228,9 @@ def build_model_input(messages: list[Any], *, max_tokens: int) -> list[Any]:
         cut -= 1
 
     body = [messages[i] for i in kept_indices[cut:]]
+    # 旧工具结果折叠（目录 #32）：早轮工具输出换占位副本（配对完整，
+    # 原对象不动）；最近 2 轮保持原样供模型衔接。
+    body = _fold_old_tool_results(body)
     # 冻结段置顶：与本轮贴尾注入互不干扰，二者合计构成完整注入面。
     return ([frozen_message] if frozen_message is not None else []) + body
 

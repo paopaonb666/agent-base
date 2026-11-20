@@ -294,6 +294,50 @@ def test_build_model_input_single_oversized_message_kept() -> None:
     assert build_model_input([big], max_tokens=10) == [big]
 
 
+def test_build_model_input_folds_old_tool_results() -> None:
+    """回归（目录 #32）：超出最近 2 个工具轮的 ToolMessage 折叠为占位。
+
+    同一任务内每次往返重发全部历史工具结果（web_fetch 20k 正文级）是
+    工具重会话的最大单项。折叠规则：按轮计（同一轮多工具结果要么全
+    保留要么全折叠）；占位是新副本（tool_call_id 保留、配对完整）；
+    原对象不动（checkpointer 只读路径）。
+    """
+
+    def _round(call_id: str, result: str) -> list[Any]:
+        return [
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "web_search", "args": {"q": call_id}, "id": call_id}],
+            ),
+            ToolMessage(content=result, tool_call_id=call_id, name="web_search"),
+        ]
+
+    rounds = [_round(f"c{i}", f"第{i}轮结果" + "细" * 50) for i in range(4)]
+    messages: list[Any] = [
+        HumanMessage(content="任务"),
+        *rounds[0],
+        *rounds[1],
+        *rounds[2],
+        *rounds[3],
+    ]
+    trimmed = build_model_input(messages, max_tokens=10**9)
+    tools = [m for m in trimmed if getattr(m, "type", "") == "tool"]
+    assert len(tools) == 4
+    # 最近 2 轮（c2/c3）保持原样；更早的 c0/c1 折叠为占位。
+    by_id = {m.tool_call_id: m for m in tools}
+    assert by_id["c2"].content.startswith("第2轮结果"), "最近轮被误折叠"
+    assert by_id["c3"].content.startswith("第3轮结果"), "最近轮被误折叠"
+    assert by_id["c0"].content == f"[工具结果已省略，共 {len('第0轮结果' + '细' * 50)} 字符]"
+    assert by_id["c1"].content.startswith("[工具结果已省略")
+    # 配对完整性：tool_call_id 全部保留。
+    assert {m.tool_call_id for m in tools} == {"c0", "c1", "c2", "c3"}
+    # 原对象不动。
+    assert rounds[0][1].content.startswith("第0轮结果")
+    # 少于 K 轮时零折叠（无副本、逐对象相同）。
+    small = [HumanMessage(content="任务"), *rounds[0], *rounds[1]]
+    assert build_model_input(small, max_tokens=10**9) == small
+
+
 def test_build_model_input_boundary_inside_last_tool_run_extends_back() -> None:
     """回归（线程 17e25e3b 实测）：预算在最后一轮工具结果内爆掉、cut 落在
     最后一条消息上时，旧实现 kept 只剩一条孤儿 ToolMessage——`len(kept)>1`

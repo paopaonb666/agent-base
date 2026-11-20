@@ -20,11 +20,14 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
-from agent_base.core.context import build_model_input
 from agent_base.core.contracts import ModuleContext
 from agent_base.core.graphs import _stream_and_accumulate
 from agent_base.modules.planner.persist import persist_plan
-from agent_base.modules.planner.prompts import REPLAN_PROMPT, SYNTH_PROMPT
+from agent_base.modules.planner.prompts import (
+    REPLAN_PROMPT,
+    SYNTH_SYSTEM,
+    SYNTH_TASK_TEMPLATE,
+)
 from agent_base.modules.planner.state import PlanState, _cursor, _messages, _replans, _tasks
 from agent_base.modules.planner.streaming import emit_plan
 
@@ -97,18 +100,21 @@ def make_replan_node(ctx: ModuleContext) -> NodeFn:
 
 def make_synthesize_node(ctx: ModuleContext) -> NodeFn:
     model = ctx.llm
-    max_tokens = ctx.settings.memory.context_max_tokens
 
     async def synthesize_node(state: PlanState, config: RunnableConfig) -> dict[str, Any]:
-        # 保持无工具（决策 2）：不在 replan 预算之外开第二条执行路径。
+        # 只发 plan 摘要 + 原始 goal（目录 #4/#55）：synthesize 无工具、
+        # 无工具往返——执行历史（含全部工具全文，≤12k token）对综合是
+        # 纯浪费；REPLAN 的摘要写法是好样本。恒定段前置、变量段贴尾
+        # （缓存对齐同规）。
         plan = "\n".join(
             f"#{t['id']} [{t['status']}] {t['goal']}：{t['summary'][:300]}" for t in _tasks(state)
         )
+        goal = _last_human_text(_messages(state)) or "（未提供目标）"
         final = await _stream_and_accumulate(
             model,
             [
-                SystemMessage(content=SYNTH_PROMPT.format(plan=plan)),
-                *build_model_input(_messages(state), max_tokens=max_tokens),
+                SystemMessage(content=SYNTH_SYSTEM),
+                HumanMessage(content=SYNTH_TASK_TEMPLATE.format(plan=plan, goal=goal)),
             ],
         )
         emit_plan(_tasks(state), "done")
