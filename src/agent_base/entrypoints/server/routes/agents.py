@@ -441,6 +441,8 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
     store = rt.thread_index
     turn_node_id: str | None = None
     summary_nodes: list[str] = []
+    # 本轮祖先链（目录 #101）：物化与摘要候选共用一次 build_path 结果。
+    ancestor_path: list[Any] = []
     human_message: HumanMessage | None = None
     # 附件块先持后插（目录 #14 修复）：不再提前 append 到消息序列头部——
     # 旧顺序 [attachment, frozen, recall, human] 会让 build_model_input 的
@@ -590,22 +592,16 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
                     # 对方的祖先链（同分支 human 重复、跨分支上下文错支——
                     # 本轮即时污染，不是下轮可自愈的缓存脏写）。
                     if parent_node is not None:
-                        await tree_mod.materialize_branch(
-                            graph, config, tree_mod.build_path(nodes, parent_node.node_id)[:-1]
-                        )
+                        # 祖先链只算一次（目录 #101）：物化与摘要候选共用
+                        # 同一 build_path 结果（复制粘贴两遍是维护陷阱——
+                        # 两份将来改出不一致就是 bug）。
+                        ancestor_path = tree_mod.build_path(nodes, parent_node.node_id)[:-1]
+                        await tree_mod.materialize_branch(graph, config, ancestor_path)
             except TreeBusyError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             # 摘要候选（先近后远）：冻结段的会话摘要按"当前分支最近的祖先
             # 摘要"取——分支各自的摘要独立演进。
-            if parent_node is not None:
-                summary_nodes = list(
-                    reversed(
-                        [
-                            node.node_id
-                            for node in tree_mod.build_path(nodes, parent_node.node_id)[:-1]
-                        ]
-                    )
-                )
+            summary_nodes = list(reversed([node.node_id for node in ancestor_path]))
         messages_input.append(human_message)
         # 会话索引原子认领已前移到树写入之前（见上方：属主权威行先落定，
         # 树写入只发生在认领成功的路径上——审查 P1-1 的顺序修复）。
@@ -614,7 +610,6 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
                 user_id=user_id,
                 agent_id=module,
                 thread_id=full_thread_id,
-                query=body.message,
             )
             # 会话摘要贴尾块（目录 #19）：从冻结段挪出——摘要每 ~12 条
             # 消息推进一次新节点，留在 frozen 里会让头部缓存周期性整体

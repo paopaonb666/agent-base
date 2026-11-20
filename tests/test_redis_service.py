@@ -372,11 +372,11 @@ async def test_memory_plugin_wires_redis_shared_state(tmp_path: object) -> None:
     assert plugin is not None
     service = plugin.service
     await service.save_profile("u1", {"偏好": ["简洁回答"]})
-    first = await service.compose_context(user_id="u1", agent_id="chat", thread_id="t9", query="q")
+    first = await service.compose_context(user_id="u1", agent_id="chat", thread_id="t9")
     assert first is not None
     # 快照落在共享 Redis（键 snap:{thread}/{user}/{agent}），第二"worker"命中同一份。
     assert await fake.get("snap:t9/u1/chat") == first
-    second = await service.compose_context(user_id="u1", agent_id="chat", thread_id="t9", query="q")
+    second = await service.compose_context(user_id="u1", agent_id="chat", thread_id="t9")
     assert second == first
     await service.purge_thread("t9")
     assert await fake.get("snap:t9/u1/chat") is None

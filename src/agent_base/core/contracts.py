@@ -47,12 +47,7 @@ class MemoryPort(Protocol):
     ) -> Any: ...
 
     async def compose_context(
-        self,
-        *,
-        user_id: str,
-        agent_id: str,
-        thread_id: str,
-        query: str,
+        self, *, user_id: str, agent_id: str, thread_id: str
     ) -> str | None: ...
 
     async def summary_context(

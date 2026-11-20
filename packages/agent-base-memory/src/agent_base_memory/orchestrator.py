@@ -305,14 +305,7 @@ class MemoryOrchestrator:
                 logger.exception("memory: capture_turn 意外失败")
                 return None
 
-    async def compose_context(
-        self,
-        *,
-        user_id: str,
-        agent_id: str,
-        thread_id: str,
-        query: str,
-    ) -> str | None:
+    async def compose_context(self, *, user_id: str, agent_id: str, thread_id: str) -> str | None:
         """线程级**冻结**注入段（M6d + T2.1）：画像 + 记忆块。
 
         快照在线程首轮定型并缓存（LRU 上限 ``context_snapshot_max``）：

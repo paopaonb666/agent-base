@@ -32,7 +32,9 @@ def make_plan_node(ctx: ModuleContext) -> NodeFn:
     max_subtasks = ctx.settings.planner.max_subtasks
 
     async def plan_node(state: PlanState, config: RunnableConfig) -> dict[str, Any]:
-        goal = _last_human_text(_messages(state)) or "（未提供目标）"
+        # 规划只需要意图（目录 #50）：超长 goal 截 2000 字符——上限 100k
+        # 字符的消息全文直进 PLAN_PROMPT 是纯浪费。
+        goal = _last_human_text(_messages(state))[:2000] or "（未提供目标）"
         raw = str(
             (
                 await model.ainvoke(

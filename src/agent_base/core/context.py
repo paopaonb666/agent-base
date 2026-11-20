@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from langchain_core.messages import ToolMessage
@@ -81,12 +82,17 @@ def _fold_old_tool_results(body: list[Any]) -> list[Any]:
     return out
 
 
-def estimate_tokens(text: str) -> int:
-    """CJK 感知的粗略 token 估算（不引入分词器依赖）。"""
+def estimate_tokens(text: str, *, ascii_per_char: float = _ASCII_TOKEN_PER_CHAR) -> int:
+    """CJK 感知的粗略 token 估算（不引入分词器依赖）。
+
+    ``ascii_per_char``（目录 #21）：工具结果多为 JSON/代码（实际 ~3 字符
+    /token），tool 消息用 0.3 系数校准——统一 0.25 低估 ~25%，叠加 #20
+    的漏算会让工具重会话超修剪目标甚至超窗整包重发。
+    """
     if not text:
         return 0
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    return int(cjk * _CJK_TOKEN_PER_CHAR + (len(text) - cjk) * _ASCII_TOKEN_PER_CHAR)
+    return int(cjk * _CJK_TOKEN_PER_CHAR + (len(text) - cjk) * ascii_per_char)
 
 
 def _content_text(content: Any) -> str:
@@ -182,7 +188,18 @@ def build_model_input(messages: list[Any], *, max_tokens: int) -> list[Any]:
 
     # 2) token 预算：从尾部向前累积。
     def token_of(index: int) -> int:
-        return estimate_tokens(_content_text(messages[index].content)) + 4  # 每条消息的固定开销
+        message = messages[index]
+        text = _content_text(message.content)
+        # tool 消息用 0.3 的 ASCII 系数（目录 #21：JSON/代码 ~3 字符/token，
+        # 统一 0.25 低估 ~25%——与 #20 叠加会让工具重会话超窗整包重发）。
+        ascii_per_char = 0.3 if getattr(message, "type", "") == "tool" else _ASCII_TOKEN_PER_CHAR
+        total = estimate_tokens(text, ascii_per_char=ascii_per_char) + 4  # 每条消息的固定开销
+        # AIMessage 的 tool_calls（工具名+args JSON）也占输入（目录 #20）：
+        # 此前零计数，工具重会话实际输入被低估 20-40%。
+        tool_calls = getattr(message, "tool_calls", None)
+        if tool_calls:
+            total += estimate_tokens(json.dumps(tool_calls, ensure_ascii=False, default=str))
+        return total
 
     total = 0
     cut = 0  # kept_indices 里保留的起点

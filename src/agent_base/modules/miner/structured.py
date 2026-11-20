@@ -56,6 +56,18 @@ def make_structured_invoke(llm: BaseChatModel, schema: type[BaseModel]) -> Struc
         "native": llm.with_structured_output(schema, method="function_calling"),
         "degraded": False,
     }
+    # 降级头的常量前缀（目录 #61/#69/#70）：指令 + 精简 schema 在前、可变
+    # 正文在尾——40 个并发候选调用共享同一段前缀；schema 只精简一次并
+    # 缓存在工厂闭包（去 title，描述已在模型侧压成短标签 #66）。
+    schema_json = json.dumps(
+        {k: v for k, v in schema.model_json_schema().items() if k != "title"},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    degraded_header = (
+        "只输出一个符合以下 JSON Schema 的 JSON 对象，"
+        f"不要输出任何其他文字（不要 markdown 围栏）：\n{schema_json}\n\n"
+    )
 
     async def invoke(prompt: str, config: RunnableConfig) -> Any:
         if not state["degraded"]:
@@ -66,11 +78,7 @@ def make_structured_invoke(llm: BaseChatModel, schema: type[BaseModel]) -> Struc
                 if not any(marker in text for marker in _PROTOCOL_ERROR_MARKERS):
                     raise
                 state["degraded"] = True  # 进程内记住：后续直走降级路径
-        schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
-        enhanced = (
-            f"{prompt}\n\n只输出一个符合以下 JSON Schema 的 JSON 对象，"
-            f"不要输出任何其他文字（不要 markdown 围栏）：\n{schema_json}"
-        )
+        enhanced = f"{degraded_header}{prompt}"
         raw = str((await llm.ainvoke(enhanced, config)).content)
         data = _extract_json_object(raw)
         try:

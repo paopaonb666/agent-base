@@ -44,15 +44,26 @@ def _state(tasks: list[dict[str, Any]], cursor: int = 0, replans: int = 0) -> di
 
 
 async def test_empty_summary_done_fails_gate() -> None:
+    # 目录 #47：重试预算（attempts=2）耗尽后仍空 → failed 进 replan 路径。
     node = make_check_node(_ctx(ScriptedChatModel([])))
-    result = await node(_state([_task(summary="   ")]), {"configurable": {}})
+    result = await node(_state([_task(summary="   ", attempts=2)]), {"configurable": {}})
     assert result["tasks"][0]["status"] == "failed"
     assert result["tasks"][0]["summary"] == "输出为空"
 
 
+async def test_empty_summary_retries_in_place_first() -> None:
+    """回归（目录 #47）：空输出先原地重试一次（revert 回 pending）——模型
+    一次空产出不再直接触发整轮 replan（新计划 + 重执行剩余全量）。"""
+    node = make_check_node(_ctx(ScriptedChatModel([])))
+    result = await node(_state([_task(summary="   ")]), {"configurable": {}})
+    assert result["tasks"][0]["status"] == "pending", "未原地重试（#47 复发）"
+    assert result["cursor"] == 0, "重试应回到同一子任务"
+    assert int(result["tasks"][0].get("attempts") or 0) == 1
+
+
 async def test_min_summary_chars_gate() -> None:
     node = make_check_node(_ctx(ScriptedChatModel([]), planner_min_summary_chars=10))
-    result = await node(_state([_task(summary="太短")]), {"configurable": {}})
+    result = await node(_state([_task(summary="太短", attempts=2)]), {"configurable": {}})
     assert result["tasks"][0]["status"] == "failed"
     assert "不足" in result["tasks"][0]["summary"]
 

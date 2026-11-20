@@ -596,26 +596,20 @@ class MemoryService:
             covered_message_count=covered_message_count,
         )
 
-    async def compose_context(
-        self,
-        *,
-        user_id: str,
-        agent_id: str,
-        thread_id: str,
-        query: str,
-    ) -> str | None:
+    async def compose_context(self, *, user_id: str, agent_id: str, thread_id: str) -> str | None:
         """线程级**冻结**注入段（M6d + T2.1）：画像 + 记忆块。
 
         同线程返回逐字节相同的缓存内容（供应商前缀缓存的地基）；逐轮
         变化的查询相关召回走 ``recall_context``，会话摘要走
         ``summary_context``（目录 #19：摘要出 frozen）。任何一步失败都
-        降级为"缺那一节"；整体无内容时返回 None。
+        降级为"缺那一节"；整体无内容时返回 None。frozen 与查询无关
+        （目录 #102：query 参数已删——防后来者误加查询相关内容破坏
+        冻结语义）。
         """
         return await self.orchestrator.compose_context(
             user_id=user_id,
             agent_id=agent_id,
             thread_id=thread_id,
-            query=query,
         )
 
     async def summary_context(

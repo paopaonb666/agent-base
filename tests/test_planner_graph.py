@@ -48,7 +48,9 @@ async def test_failure_then_replan_succeeds() -> None:
     model = ScriptedChatModel(
         [
             _plan('[{"id": 1, "goal": "A"}]'),
-            # 第一次 execute：模型不产出任何内容 → 空输出门改判 failed。
+            # 第一次 execute：模型不产出任何内容 → 空输出门原地重试一次
+            # （目录 #47），仍空才改判 failed 进 replan。
+            AIMessage(content=""),
             AIMessage(content=""),
             # replan：重新规划。
             _plan('[{"id": 1, "goal": "重试 A"}]'),
@@ -67,13 +69,16 @@ async def test_replan_budget_exhausted_synthesizes_best_effort() -> None:
     model = ScriptedChatModel(
         [
             _plan('[{"id": 1, "goal": "A"}]'),
-            AIMessage(content=""),  # execute：空输出 → failed
+            AIMessage(content=""),  # execute：空输出 → 原地重试（目录 #47）
+            AIMessage(content=""),  # 仍空 → failed
             # replan 1（parse 失败 → 以 failed 目标兜底单任务）
             AIMessage(content="不是 JSON"),
-            AIMessage(content=""),  # execute：又空输出 → failed
+            AIMessage(content=""),  # execute：又空输出 → 原地重试
+            AIMessage(content=""),  # 仍空 → failed
             # replan 2（预算 max_replans=2 的最后一次）
             AIMessage(content="还不是 JSON"),
-            AIMessage(content=""),  # execute：仍空输出 → failed
+            AIMessage(content=""),  # execute：仍空输出 → 原地重试
+            AIMessage(content=""),  # 仍空 → failed
             # replans=2 == max_replans → 直接 synthesize（不再 replan）
             AIMessage(content="如实汇报：没有完成任何子任务"),
         ]
@@ -91,6 +96,7 @@ async def test_empty_output_gate_triggers_replan() -> None:
         [
             _plan('[{"id": 1, "goal": "A"}]'),
             AIMessageChunk(content=""),  # execute 停止但 summary 为空
+            AIMessageChunk(content=""),  # 目录 #47：check 原地重试一次（仍空）
             _plan('[{"id": 1, "goal": "重做 A"}]'),
             AIMessage(content="这次有产出"),
             AIMessage(content="最终答复"),

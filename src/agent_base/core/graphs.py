@@ -38,7 +38,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import interrupt
 
-from agent_base.core.context import build_model_input
+from agent_base.core.context import build_model_input, content_text
 from agent_base.core.contracts import Graph, ModuleContext
 from agent_base.core.tool_routing import recent_tool_names
 from agent_base.core.tools import handle_tool_error
@@ -59,12 +59,13 @@ def _stateless_tool_error(exc: Exception, tool: str = "") -> str:
 def _last_user_text(messages: Sequence[Any]) -> str:
     """最近一条用户消息文本——路由与 few-shot 的语义查询源。
 
-    多模态 content（list）直接 str 化：嵌入端有自己的截断策略；
-    没有用户消息（理论上只在异常重放里）返回空串，调用方各自降级。
+    多模态 content（list）拼接 text 段（目录 #94：直接 str 化会把
+    base64 图像 repr 混进查询，污染路由选样与 few-shot 嵌入）；没有
+    用户消息（理论上只在异常重放里）返回空串，调用方各自降级。
     """
     for message in reversed(messages):
         if isinstance(message, HumanMessage):
-            return str(message.content)
+            return content_text(message.content)
     return ""
 
 

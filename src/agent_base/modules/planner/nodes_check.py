@@ -43,15 +43,27 @@ def make_check_node(ctx: ModuleContext) -> NodeFn:
         cur = _cursor(state)
         if cur < len(tasks):
             t = tasks[cur]
-            if t["status"] == "done" and not t["summary"].strip():
-                # 评审修正 3：模型中途放弃（无产出就停止调工具）不得静默放行。
-                tasks[cur] = {**t, "status": "failed", "summary": "输出为空"}
-            elif min_chars and t["status"] == "done" and len(t["summary"]) < min_chars:
-                tasks[cur] = {
-                    **t,
-                    "status": "failed",
-                    "summary": f"输出不足 {min_chars} 字",
-                }
+            attempts = int(t.get("attempts") or 0)
+            empty = t["status"] == "done" and not t["summary"].strip()
+            short = min_chars and t["status"] == "done" and len(t["summary"]) < min_chars
+            if empty or short:
+                if attempts < 2:
+                    # 目录 #47：空输出/过短先**原地重试**一次（attempts 已
+                    # 计数，revert 回 pending 让路由送回 execute）——模型
+                    # 一次空产出不再直接触发整轮 replan（新计划 + 重执行
+                    # 剩余全量）。评审修正 3 的"不得静默放行"保持：重试
+                    # 仍空才判 failed。
+                    tasks[cur] = {**t, "status": "pending", "summary": ""}
+                elif empty:
+                    # 评审修正 3：模型中途放弃（无产出就停止调工具）不得
+                    # 静默放行。
+                    tasks[cur] = {**t, "status": "failed", "summary": "输出为空"}
+                else:
+                    tasks[cur] = {
+                        **t,
+                        "status": "failed",
+                        "summary": f"输出不足 {min_chars} 字",
+                    }
         next_idx = next((i for i, t in enumerate(tasks) if t["status"] == "pending"), len(tasks))
         await persist_plan(ctx, config, tasks=tasks, cursor=next_idx, replans=_replans(state))
         return {"tasks": tasks, "cursor": next_idx}

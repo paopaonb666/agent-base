@@ -401,7 +401,6 @@ async def test_service_compose_context_end_to_end() -> None:
         user_id="alice",
         agent_id="chat",
         thread_id="chat:t1",
-        query="我该用什么主题？",
     )
     recall = await service.recall_context(user_id="alice", query="我该用什么主题？")
     assert frozen is not None and recall is not None
@@ -504,24 +503,18 @@ async def test_service_snapshot_frozen_within_thread() -> None:
         store=MemoryMemoryStore(), embedder=HashEmbedding(), settings=_settings()
     )
     await service.save_profile("alice", {"偏好": ["旧偏好"]})
-    first = await service.compose_context(
-        user_id="alice", agent_id="chat", thread_id="chat:t1", query="q"
-    )
+    first = await service.compose_context(user_id="alice", agent_id="chat", thread_id="chat:t1")
     assert first is not None
     # 中途变更：数据层照常更新。
     await service.save_profile("alice", {"偏好": ["新偏好"]})
     await service.store.upsert_block(
         MemoryBlock(user_id="alice", agent_id="chat", label="human", content="中途改的块")
     )
-    second = await service.compose_context(
-        user_id="alice", agent_id="chat", thread_id="chat:t1", query="q"
-    )
+    second = await service.compose_context(user_id="alice", agent_id="chat", thread_id="chat:t1")
     assert second == first
     assert "旧偏好" in second and "新偏好" not in second and "中途改的块" not in second
     # 新线程不共享快照：反映最新数据。
-    fresh = await service.compose_context(
-        user_id="alice", agent_id="chat", thread_id="chat:t2", query="q"
-    )
+    fresh = await service.compose_context(user_id="alice", agent_id="chat", thread_id="chat:t2")
     assert fresh is not None and "新偏好" in fresh and "中途改的块" in fresh
     await service.aclose()
 
@@ -545,7 +538,7 @@ async def test_service_summary_context_tail_block_and_frozen_stability() -> None
         )
     )
     frozen_before = await service.compose_context(
-        user_id="alice", agent_id="chat", thread_id="chat:t1", query="q"
+        user_id="alice", agent_id="chat", thread_id="chat:t1"
     )
     summary_block = await service.summary_context(
         user_id="alice",
@@ -567,7 +560,7 @@ async def test_service_summary_context_tail_block_and_frozen_stability() -> None
         )
     )
     frozen_after = await service.compose_context(
-        user_id="alice", agent_id="chat", thread_id="chat:t1", query="q"
+        user_id="alice", agent_id="chat", thread_id="chat:t1"
     )
     summary_after = await service.summary_context(
         user_id="alice",
@@ -594,14 +587,12 @@ async def test_service_snapshot_lru_eviction() -> None:
         settings=_settings(memory_context_snapshot_max=1),
     )
     await service.save_profile("alice", {"偏好": ["v1"]})
-    first = await service.compose_context(
-        user_id="alice", agent_id="chat", thread_id="chat:t1", query="q"
-    )
+    first = await service.compose_context(user_id="alice", agent_id="chat", thread_id="chat:t1")
     # t2 进缓存 → t1 被逐出。
-    await service.compose_context(user_id="alice", agent_id="chat", thread_id="chat:t2", query="q")
+    await service.compose_context(user_id="alice", agent_id="chat", thread_id="chat:t2")
     await service.save_profile("alice", {"偏好": ["v2"]})
     recomputed = await service.compose_context(
-        user_id="alice", agent_id="chat", thread_id="chat:t1", query="q"
+        user_id="alice", agent_id="chat", thread_id="chat:t1"
     )
     assert first is not None and recomputed is not None
     assert recomputed != first
@@ -615,16 +606,12 @@ async def test_service_purge_thread_drops_snapshot() -> None:
         store=MemoryMemoryStore(), embedder=HashEmbedding(), settings=_settings()
     )
     await service.save_profile("alice", {"偏好": ["x"]})
-    before = await service.compose_context(
-        user_id="alice", agent_id="chat", thread_id="chat:t1", query="q"
-    )
+    before = await service.compose_context(user_id="alice", agent_id="chat", thread_id="chat:t1")
     assert before is not None and "x" in before
     # 数据层改为 y 后 purge：快照被级联清理 → 重新组装反映 y（而非缓存的 x）。
     await service.save_profile("alice", {"偏好": ["y"]})
     await service.purge_thread("chat:t1")
-    after = await service.compose_context(
-        user_id="alice", agent_id="chat", thread_id="chat:t1", query="q"
-    )
+    after = await service.compose_context(user_id="alice", agent_id="chat", thread_id="chat:t1")
     assert after is not None and "y" in after and "x" not in after
     await service.aclose()
 
@@ -672,3 +659,44 @@ def test_build_model_input_frozen_head_survives_budget() -> None:
     assert str(model_input[0].content).startswith(MEMORY_CONTEXT_FROZEN_PREFIX)
     assert model_input[-1] == messages[-1]
     assert len(model_input) < len(messages)  # 历史体确实被修剪
+
+
+def test_build_model_input_counts_tool_calls_and_tool_ascii() -> None:
+    """回归（目录 #20/#21）：AIMessage 的 tool_calls 计入预算；tool 消息
+    ASCII 用 0.3 系数——此前工具重会话被低估 20-40%，超窗整包重发。"""
+    small = AIMessage(content="", tool_calls=[{"name": "s", "args": {"q": "x"}, "id": "c1"}])
+    big = AIMessage(content="", tool_calls=[{"name": "s", "args": {"q": "参" * 100}, "id": "c2"}])
+
+    def _seq(first_ai: Any) -> list[Any]:
+        return [
+            HumanMessage(content="h"),
+            first_ai,
+            ToolMessage(content="r", tool_call_id=first_ai.tool_calls[0]["id"], name="s"),
+            HumanMessage(content="h2"),
+            small,
+            ToolMessage(content="r", tool_call_id="c1", name="s"),
+        ]
+
+    # 小 args：一轮两消息都装得下（估算 ≈ tool_calls JSON + 常量）。
+    assert len(build_model_input(_seq(small), max_tokens=10**9)) == 6
+    # 大 args（#20 计入后估算 ≈ 65+ tokens）：第一轮被整轮裁掉。
+    trimmed = build_model_input(_seq(big), max_tokens=40)
+    assert big not in trimmed, "tool_calls 未计入预算（#20 复发）"
+    # #21：tool 消息的 ASCII 用 0.3（统一 0.25 会低估 JSON/代码）。
+    ascii_text = "abcdefgh" * 10  # 纯 ASCII 80 字符
+    assert estimate_tokens(ascii_text, ascii_per_char=0.3) == int(80 * 0.3)
+    assert estimate_tokens(ascii_text, ascii_per_char=0.25) == 20
+
+
+def test_last_user_text_strips_multimodal_base64() -> None:
+    """回归（目录 #94）：多模态 content 拼 text 段——base64 图像 repr 不进
+    路由/few-shot 嵌入查询（此前 str(list) 把图像数据混进查询前缀）。"""
+    from agent_base.core.graphs import _last_user_text
+
+    message = HumanMessage(
+        content=[
+            {"type": "text", "text": "看这张图"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAAHDRP"}},
+        ]
+    )
+    assert _last_user_text([message]) == "看这张图"

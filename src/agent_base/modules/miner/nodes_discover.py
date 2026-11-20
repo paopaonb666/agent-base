@@ -197,7 +197,7 @@ def make_discover_node(ctx: ModuleContext) -> NodeFn:
         snippets: list[str] = []
         for query in queries:
             try:
-                result = await search.ainvoke({"query": query, "max_results": 10}, config=config)
+                result = await search.ainvoke({"query": query, "max_results": 6}, config=config)
                 snippets.append(str(result))
             except Exception as exc:
                 errors.append(f"搜索失败 {query!r}: {exc}")

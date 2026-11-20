@@ -31,7 +31,11 @@ from langchain_core.runnables import RunnableConfig
 
 from agent_base.core.contracts import ModuleContext
 from agent_base.core.threads import ThreadId
-from agent_base.modules.miner.nodes_discover import _find_tool, _normalize_url
+from agent_base.modules.miner.nodes_discover import (
+    _find_tool,
+    _normalize_url,
+    _shrink_search_snippets,
+)
 from agent_base.modules.miner.nodes_scope import NodeFn
 from agent_base.modules.miner.persist import persist_mining
 from agent_base.modules.miner.prompts import EXTRACT_SYSTEM
@@ -237,7 +241,9 @@ def make_extract_node(ctx: ModuleContext) -> NodeFn:
                 raw = await search.ainvoke(
                     {"query": fallback_query, "max_results": 3}, config=config
                 )
-                content = str(raw)
+                # 剥格式只留条目行（目录 #60）：降级内容是 format_web_context
+                # 的渲染（头部/URL/摘要行），此前整段当"正文"送抽取。
+                content = _shrink_search_snippets([str(raw)], snippet_chars=200)
                 if _is_junk_content(content):
                     content = ""
             except Exception as exc:
