@@ -603,20 +603,38 @@ class MemoryService:
         agent_id: str,
         thread_id: str,
         query: str,
-        summary_nodes: Sequence[str] = (),
     ) -> str | None:
-        """线程级**冻结**注入段（M6d + T2.1）：画像 + 记忆块 + 会话摘要。
+        """线程级**冻结**注入段（M6d + T2.1）：画像 + 记忆块。
 
-        同线程同分支返回逐字节相同的缓存内容（供应商前缀缓存的地基）；
-        逐轮变化的查询相关召回走 ``recall_context``。任何一步失败都降级
-        为"缺那一节"；整体无内容时返回 None。``summary_nodes``（ADR-013）
-        是先近后远的祖先节点候选——取最近一个有摘要的祖先。
+        同线程返回逐字节相同的缓存内容（供应商前缀缓存的地基）；逐轮
+        变化的查询相关召回走 ``recall_context``，会话摘要走
+        ``summary_context``（目录 #19：摘要出 frozen）。任何一步失败都
+        降级为"缺那一节"；整体无内容时返回 None。
         """
         return await self.orchestrator.compose_context(
             user_id=user_id,
             agent_id=agent_id,
             thread_id=thread_id,
             query=query,
+        )
+
+    async def summary_context(
+        self,
+        *,
+        user_id: str,
+        agent_id: str,
+        thread_id: str,
+        summary_nodes: Sequence[str] = (),
+    ) -> str | None:
+        """**贴尾**会话摘要块（目录 #19）：从冻结段挪出的独立注入段。
+
+        ``summary_nodes``（ADR-013）是先近后远的祖先节点候选——取最近
+        一个有摘要的祖先；未命中回退线程口径摘要。
+        """
+        return await self.orchestrator.summary_context(
+            user_id=user_id,
+            agent_id=agent_id,
+            thread_id=thread_id,
             summary_nodes=summary_nodes,
         )
 

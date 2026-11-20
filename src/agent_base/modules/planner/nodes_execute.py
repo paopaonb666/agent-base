@@ -21,7 +21,7 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
-from langchain_core.messages import SystemMessage, ToolCall, ToolMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolCall, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 
@@ -31,7 +31,7 @@ from agent_base.core.graphs import _stream_and_accumulate
 from agent_base.core.tool_routing import recent_tool_names
 from agent_base.core.tools import handle_tool_error
 from agent_base.modules.planner.nodes_plan import _last_human_text
-from agent_base.modules.planner.prompts import EXECUTE_SYSTEM
+from agent_base.modules.planner.prompts import EXECUTE_SYSTEM, EXECUTE_TASK_TEMPLATE
 from agent_base.modules.planner.state import PlanState, Task, _cursor, _messages, _tasks
 from agent_base.modules.planner.streaming import emit_plan
 
@@ -105,10 +105,15 @@ def make_execute_node(ctx: ModuleContext) -> NodeFn:
         # 执行完后尾部是 ToolMessage/AI 消息，后续所有子任务的 system
         # prompt "goal" 就变成了上一轮的工具输出（目标错位）。
         goal = _last_human_text(messages) or "（未知）"
-        system = SystemMessage(
-            content=EXECUTE_SYSTEM.format(goal=goal, done=done, current=task["goal"])
+        # 恒定纪律前缀 + 变量段贴尾（目录 #54）：SystemMessage 跨子任务
+        # 逐字节稳定（前缀缓存的地基）；goal/done/current 三个逐子任务
+        # 变化的插值放尾部 HumanMessage——变量前置会让"其后的 frozen +
+        # 全历史"逐子任务全量重发无缓存。
+        system = SystemMessage(content=EXECUTE_SYSTEM)
+        task_brief = HumanMessage(
+            content=EXECUTE_TASK_TEMPLATE.format(goal=goal, done=done, current=task["goal"])
         )
-        return [system, *build_model_input(messages, max_tokens=max_tokens)]
+        return [system, *build_model_input(messages, max_tokens=max_tokens), task_brief]
 
     async def execute_node(state: PlanState, config: RunnableConfig) -> dict[str, Any]:
         tasks = _tasks(state)

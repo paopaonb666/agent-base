@@ -6,6 +6,8 @@ import json
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
+from langgraph.checkpoint.memory import InMemorySaver
+from tests.fakes import HashEmbedding, ScriptedChatModel
 
 from agent_base.core.config import Settings
 from agent_base.core.contracts import ModuleContext
@@ -17,7 +19,6 @@ from agent_base.core.tool_fewshot import (
     build_tool_fewshot,
     load_fewshot_examples,
 )
-from tests.fakes import HashEmbedding, ScriptedChatModel
 
 
 def _examples() -> list[FewShotExample]:
@@ -168,6 +169,48 @@ async def test_graph_injects_fewshot_segment() -> None:
     assert any("工具调用示例" in str(m.content) for m in injected)
 
 
+async def test_graph_fewshot_segment_sits_at_tail() -> None:
+    """回归（目录 #17）：few-shot 段贴尾（最后一条 human 之前）。
+
+    few-shot 内容随查询逐轮变化——旧实现插在 frozen 与全部历史之前
+    （无模块提示词时甚至插在位置 0），每轮都在输入头部断开供应商前缀
+    缓存的最长公共前缀。贴尾注入只牺牲自己之后的缓存，历史体的缓存
+    跨轮持续命中；P2-7 的"提示词首位权重"不破坏（模块提示词仍在最前）。
+    """
+
+    def _run() -> str:
+        return "ok"
+
+    pool_tool = StructuredTool.from_function(
+        func=_run, name="wiki_search", description="search encyclopedia"
+    )
+    settings = Settings(_env_file=None)
+    model = ScriptedChatModel([AIMessage(content="a"), AIMessage(content="b")])
+    ctx = ModuleContext(
+        settings=settings,
+        llm=model,
+        tools=[pool_tool],
+        tool_fewshot=_store(top_n=1),
+        checkpointer=InMemorySaver(),
+    )
+    graph = build_single_agent_graph(ctx, name="fewshot-demo", system_prompt="你是写作助手。")
+    config = {"configurable": {"thread_id": "fewshot:tail"}}
+    await graph.ainvoke(
+        {"messages": [HumanMessage(content="search encyclopedia articles quantum")]}, config
+    )
+    await graph.ainvoke(
+        {"messages": [HumanMessage(content="search encyclopedia articles physics")]}, config
+    )
+    received = model.received[-1]
+    fewshot_idx = next(i for i, m in enumerate(received) if "工具调用示例" in str(m.content))
+    # few-shot 段在输入尾部：位于模块提示词与最后一条 human 之间的全部
+    # 历史之后——绝不是位置 0/1（旧实现）。
+    assert fewshot_idx > 1
+    assert getattr(received[fewshot_idx - 1], "type", "") != "system"
+    assert received[-1].content == "search encyclopedia articles physics"
+    assert received[0].content == "你是写作助手。"  # P2-7：模块提示词仍在最前
+
+
 async def test_graph_without_fewshot_keeps_prompt_unchanged() -> None:
     def _run() -> str:
         return "ok"
@@ -185,7 +228,5 @@ async def test_graph_without_fewshot_keeps_prompt_unchanged() -> None:
     )
     received = model.received[-1]
     assert not any(
-        "工具调用示例" in str(m.content)
-        for m in received
-        if getattr(m, "type", "") == "system"
+        "工具调用示例" in str(m.content) for m in received if getattr(m, "type", "") == "system"
     )

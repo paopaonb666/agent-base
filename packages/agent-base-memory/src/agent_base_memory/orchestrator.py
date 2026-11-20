@@ -15,7 +15,11 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import TYPE_CHECKING, Any, Protocol
 
-from agent_base_memory.context import compose_frozen_context, compose_recall_context
+from agent_base_memory.context import (
+    compose_frozen_context,
+    compose_recall_context,
+    compose_summary_context,
+)
 from agent_base_memory.pipeline import MemoryPipeline, render_transcript
 from agent_base_memory.retrieval import ScoredMemory
 
@@ -307,41 +311,27 @@ class MemoryOrchestrator:
         agent_id: str,
         thread_id: str,
         query: str,
-        summary_nodes: Sequence[str] = (),
     ) -> str | None:
-        """线程级**冻结**注入段（M6d + T2.1）：画像 + 记忆块 + 会话摘要。
+        """线程级**冻结**注入段（M6d + T2.1）：画像 + 记忆块。
 
         快照在线程首轮定型并缓存（LRU 上限 ``context_snapshot_max``）：
-        同线程同分支返回逐字节相同的内容，即使画像/记忆块/摘要中途
-        已更新——供应商前缀缓存按最长公共前缀命中，冻结头部是输入缓存
-        的地基；数据变更在**下个会话**进入注入（接受的行为权衡，见
+        同线程返回逐字节相同的内容，即使画像/记忆块中途已更新——供应
+        商前缀缓存按最长公共前缀命中，冻结头部是输入缓存的地基；数据
+        变更在**下个会话**进入注入（接受的行为权衡，见
         ``compose_frozen_context``）。``purge_thread`` 会级联清理。
 
-        树模式（ADR-013）：``summary_nodes`` 是先近后远的祖先节点 id 候
-        选——取**最近一个有摘要的祖先**（分支共享祖先摘要、独立续写）；
-        缓存键带命中的摘要节点，同分支持续命中，切分支自动重建。候选
-        为空（非树模式）走线程口径 ``session_summaries``。逐轮变化的查
-        询相关召回走 ``recall_context``（贴尾注入）。任何一步失败都降级
-        为"缺那一节"；整体无内容时返回 None。
+        会话摘要已从冻结段挪出（目录 #19）：摘要每 ~12 条消息推进一次
+        新节点，曾让快照键随之变化、整段头部缓存周期性重建。摘要现在
+        走 ``summary_context`` 的贴尾块（逐轮近稳定的尾部），本方法的快
+        照键因此不再含摘要节点——frozen 的缓存跨摘要推进持续命中。
+        逐轮变化的查询相关召回走 ``recall_context``（贴尾注入）。任何
+        一步失败都降级为"缺那一节"；整体无内容时返回 None。
         """
-        candidates = [node_id for node_id in summary_nodes if node_id]
         try:
-            # 先近后远找最近的祖先摘要；候选为空或全部未命中时回退线程
-            # 口径（非树模式的原路径 / 新分岔的树干内容回退）。
-            summary_text: str | None = None
-            hit_node = ""
-            for node_id in candidates:
-                record = await self._store.get_node_summary(user_id, node_id)
-                if record is not None:
-                    summary_text, hit_node = record.summary, node_id
-                    break
-            key = (user_id, agent_id, thread_id, hit_node)
+            key = (user_id, agent_id, thread_id)
             cached = await self._snapshots.get(key)
             if cached is not None:
                 return cached
-            if summary_text is None:
-                thread_record = await self._store.get_summary(user_id, thread_id)
-                summary_text = thread_record.summary if thread_record else None
             global_blocks = await self._store.list_blocks(user_id, "*")
             agent_blocks = await self._store.list_blocks(user_id, agent_id)
             profile = (
@@ -350,7 +340,6 @@ class MemoryOrchestrator:
             frozen = compose_frozen_context(
                 profile=profile,
                 blocks=[*global_blocks, *agent_blocks],
-                summary=summary_text,
                 max_chars=self._settings.context_max_chars,
             )
         except Exception:
@@ -359,6 +348,39 @@ class MemoryOrchestrator:
         if frozen is not None:
             await self._snapshots.put(key, frozen, max_entries=self._settings.context_snapshot_max)
         return frozen
+
+    async def summary_context(
+        self,
+        *,
+        user_id: str,
+        agent_id: str,
+        thread_id: str,
+        summary_nodes: Sequence[str] = (),
+    ) -> str | None:
+        """**贴尾**会话摘要块（目录 #19）：从冻结段挪出的独立注入段。
+
+        树模式（ADR-013）：``summary_nodes`` 是先近后远的祖先节点 id 候
+        选——取**最近一个有摘要的祖先**（分支共享祖先摘要、独立续写）；
+        候选为空或全部未命中时回退线程口径 ``session_summaries``（非树
+        模式的原路径 / 新分岔的树干内容回退）。逐轮近稳定（每 ~12 条消
+        息推进一次），放尾部不牵动冻结头部。失败降级为 None。
+        """
+        try:
+            summary_text: str | None = None
+            for node_id in (node_id for node_id in summary_nodes if node_id):
+                record = await self._store.get_node_summary(user_id, node_id)
+                if record is not None:
+                    summary_text = record.summary
+                    break
+            if summary_text is None:
+                thread_record = await self._store.get_summary(user_id, thread_id)
+                summary_text = thread_record.summary if thread_record else None
+            return compose_summary_context(
+                summary=summary_text, max_chars=self._settings.context_max_chars
+            )
+        except Exception:
+            logger.warning("memory: 会话摘要块组装失败（本轮不注入）", exc_info=True)
+            return None
 
     async def recall_context(self, *, user_id: str, query: str) -> str | None:
         """本轮**召回**注入段（M6d + T2.1）：按查询召回的相关记忆。

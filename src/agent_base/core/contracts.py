@@ -53,6 +53,14 @@ class MemoryPort(Protocol):
         agent_id: str,
         thread_id: str,
         query: str,
+    ) -> str | None: ...
+
+    async def summary_context(
+        self,
+        *,
+        user_id: str,
+        agent_id: str,
+        thread_id: str,
         summary_nodes: Sequence[str] = (),
     ) -> str | None: ...
 

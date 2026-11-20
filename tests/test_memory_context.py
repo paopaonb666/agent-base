@@ -6,7 +6,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from agent_base.core.context import MEMORY_CONTEXT_FROZEN_PREFIX
+from agent_base.core.context import MEMORY_CONTEXT_FROZEN_PREFIX, MEMORY_SUMMARY_PREFIX
 from agent_base_memory.context import (
     ATTACHMENT_CONTEXT_PREFIX,
     MEMORY_CONTEXT_PREFIX,
@@ -14,13 +14,14 @@ from agent_base_memory.context import (
     compose_context,
     compose_frozen_context,
     compose_recall_context,
+    compose_summary_context,
     estimate_tokens,
     is_injected_system,
     render_profile,
 )
 from agent_base_memory.retrieval import ScoredMemory
 from agent_base_memory.service import MemoryService
-from agent_base_memory.store import MemoryBlock, MemoryMemoryStore, MemoryRecord
+from agent_base_memory.store import MemoryBlock, MemoryMemoryStore, MemoryRecord, NodeSummary
 from fakes import HashEmbedding, ScriptedChatModel
 
 # ─────────────────────────── 估算与判定 ───────────────────────────
@@ -220,6 +221,74 @@ def test_build_model_input_never_splits_tool_pairs() -> None:
         assert tool_msg in trimmed
 
 
+def test_build_model_input_aligns_cut_to_turn_boundary() -> None:
+    """回归（目录 #18）：修剪边界对齐到用户轮起点。
+
+    贪心切点落在轮中间时（kept 以 AI 开头——"有答无问"的断层），对齐
+    把 kept 起点推进到下一条真实 human：整轮保留或整轮丢弃，历史体从
+    轮边界起逐字节稳定。
+    """
+    messages: list[Any] = [
+        HumanMessage(content="轮一" * 120),
+        AIMessage(content="答一" * 120),
+        HumanMessage(content="轮二" * 120),
+        AIMessage(content="答二" * 120),
+        HumanMessage(content="轮三问题"),
+        AIMessage(content="轮三结论"),
+    ]
+    # 预算卡在"装得下轮三 + 答二、装不下轮二"的位置：贪心切点落在
+    # 答二之后/轮二之前的不稳定位置，对齐后 kept 必须从"轮二问题"开始
+    # ——轮二作为整轮保留，轮一整轮丢弃。
+    trimmed = build_model_input(messages, max_tokens=420)
+    assert trimmed[0].content == "轮二" * 120
+    assert trimmed[-1].content == "轮三结论"
+    assert all(m.content != "答一" * 120 for m in trimmed)
+
+
+def test_build_model_input_cut_stable_within_budget_headroom() -> None:
+    """回归（目录 #18）：预算内新增消息不移动切点（滞回）。
+
+    爆预算后的轮对齐给出整轮粒度的余量——下一轮的新消息装进余量时，
+    kept 起点逐字节不动（供应商前缀缓存从头部持续命中）；只有整轮
+    装不下才前移一次。
+    """
+    messages: list[Any] = [
+        HumanMessage(content="轮一" * 120),
+        AIMessage(content="答一" * 120),
+        HumanMessage(content="轮二" * 120),
+        AIMessage(content="答二" * 120),
+        HumanMessage(content="轮三问题"),
+        AIMessage(content="轮三结论"),
+    ]
+    first = build_model_input(messages, max_tokens=420)
+    # 轮内新增一条短消息（同一轮的后续输出）。
+    messages.append(AIMessage(content="补充说明"))
+    second = build_model_input(messages, max_tokens=420)
+    assert second[0].content == first[0].content == "轮二" * 120
+
+
+def test_build_model_input_alignment_never_drops_current_injections() -> None:
+    """回归（目录 #18 + F1）：轮对齐不得越过本轮贴尾注入区。
+
+    injection_floor（注入区最小下标）是切点的天花板——本轮的召回块/
+    附件块随 human 保留，历史注入副本仍被剔除。
+    """
+    messages: list[Any] = [
+        HumanMessage(content="轮一" * 120),
+        AIMessage(content="答一" * 120),
+        SystemMessage(content=MEMORY_CONTEXT_FROZEN_PREFIX + "本轮冻结快照"),
+        SystemMessage(content=MEMORY_CONTEXT_PREFIX + "本轮召回块"),
+        SystemMessage(content=ATTACHMENT_CONTEXT_PREFIX + "，供回答时参考：\n\n附件全文"),
+        HumanMessage(content="附件说了什么？"),
+    ]
+    trimmed = build_model_input(messages, max_tokens=300)
+    contents = [str(m.content) for m in trimmed]
+    assert any(c.startswith(MEMORY_CONTEXT_PREFIX) for c in contents), "召回块被对齐丢弃"
+    assert any(c.startswith(ATTACHMENT_CONTEXT_PREFIX) for c in contents), "附件块被对齐丢弃"
+    assert trimmed[0].content.startswith(MEMORY_CONTEXT_FROZEN_PREFIX)
+    assert contents[-1] == "附件说了什么？"
+
+
 def test_build_model_input_single_oversized_message_kept() -> None:
     big = HumanMessage(content="巨" * 50_000)
     assert build_model_input([big], max_tokens=10) == [big]
@@ -353,16 +422,16 @@ async def test_chat_graph_trims_model_input() -> None:
 
 
 def test_compose_frozen_and_recall_split() -> None:
-    """冻结段=画像+记忆块+摘要；召回段=相关记忆——互不混入。"""
+    """冻结段=画像+记忆块（摘要已挪出，目录 #19）；召回段=相关记忆——互不混入。"""
     frozen = compose_frozen_context(
         profile={"偏好": ["简洁回答"]},
         blocks=[MemoryBlock(user_id="u", agent_id="chat", label="human", content="在写小说")],
-        summary="聊过写作进度",
         max_chars=10_000,
     )
     assert frozen is not None
     assert frozen.startswith(MEMORY_CONTEXT_FROZEN_PREFIX)
-    assert "简洁回答" in frozen and "写小说" in frozen and "写作进度" in frozen
+    assert "简洁回答" in frozen and "写小说" in frozen
+    assert "写作进度" not in frozen  # 摘要不再进冻结段
     assert "混不进来" not in frozen
 
     recall = compose_recall_context(recalled=[_scored("查询相关的记忆", 0.9)], max_chars=10_000)
@@ -371,13 +440,22 @@ def test_compose_frozen_and_recall_split() -> None:
     assert "查询相关" in recall
     assert "简洁回答" not in recall
 
+    # 会话摘要贴尾块（目录 #19）：独立前缀（非冻结注入段），空摘要不注入。
+    summary = compose_summary_context(summary="聊过写作进度", max_chars=10_000)
+    assert summary is not None
+    assert summary.startswith(MEMORY_SUMMARY_PREFIX)
+    assert "写作进度" in summary
+    assert "简洁回答" not in summary
+    assert compose_summary_context(summary=None, max_chars=10_000) is None
+    assert compose_summary_context(summary="  ", max_chars=10_000) is None
+
     # 空内容语义与 compose_context 一致：None = 本轮不注入。
-    assert compose_frozen_context(profile=None, blocks=[], summary=None, max_chars=100) is None
+    assert compose_frozen_context(profile=None, blocks=[], max_chars=100) is None
     assert compose_recall_context(recalled=[], max_chars=100) is None
 
 
 async def test_service_snapshot_frozen_within_thread() -> None:
-    """同线程第二次 compose 逐字节相同——即使画像/记忆块/摘要中途已变。"""
+    """同线程第二次 compose 逐字节相同——即使画像/记忆块中途已变。"""
     service = MemoryService(
         store=MemoryMemoryStore(), embedder=HashEmbedding(), settings=_settings()
     )
@@ -401,6 +479,66 @@ async def test_service_snapshot_frozen_within_thread() -> None:
         user_id="alice", agent_id="chat", thread_id="chat:t2", query="q"
     )
     assert fresh is not None and "新偏好" in fresh and "中途改的块" in fresh
+    await service.aclose()
+
+
+async def test_service_summary_context_tail_block_and_frozen_stability() -> None:
+    """回归（目录 #19）：会话摘要是独立贴尾块，frozen 不随摘要推进重建。
+
+    旧实现把摘要冻进 frozen 且快照键含命中的摘要节点——每 ~12 条消息
+    摘要推进一次新节点，头部缓存整段重建。现在：frozen（画像/记忆块）
+    的字节在摘要推进前后逐字节相同；摘要走 ``summary_context`` 的独立
+    块（先近后远找祖先，未命中回退线程口径）。
+    """
+    service = MemoryService(
+        store=MemoryMemoryStore(), embedder=HashEmbedding(), settings=_settings()
+    )
+    await service.save_profile("alice", {"偏好": ["简洁回答"]})
+    # 树口径：祖先节点已带摘要。
+    await service.store.upsert_node_summary(
+        NodeSummary(
+            user_id="alice", node_id="node-parent", agent_id="chat", summary="此前聊过写作进度"
+        )
+    )
+    frozen_before = await service.compose_context(
+        user_id="alice", agent_id="chat", thread_id="chat:t1", query="q"
+    )
+    summary_block = await service.summary_context(
+        user_id="alice",
+        agent_id="chat",
+        thread_id="chat:t1",
+        summary_nodes=["node-child", "node-parent"],
+    )
+    assert frozen_before is not None and summary_block is not None
+    assert frozen_before.startswith(MEMORY_CONTEXT_FROZEN_PREFIX)
+    assert "简洁回答" in frozen_before
+    assert "写作进度" not in frozen_before, "摘要仍混在冻结段里（#19 复发）"
+    assert summary_block.startswith(MEMORY_SUMMARY_PREFIX)
+    assert "写作进度" in summary_block
+
+    # 摘要推进（新节点落库）后：frozen 字节不变，贴尾块随最近祖先更新。
+    await service.store.upsert_node_summary(
+        NodeSummary(
+            user_id="alice", node_id="node-child", agent_id="chat", summary="推进后的新摘要"
+        )
+    )
+    frozen_after = await service.compose_context(
+        user_id="alice", agent_id="chat", thread_id="chat:t1", query="q"
+    )
+    summary_after = await service.summary_context(
+        user_id="alice",
+        agent_id="chat",
+        thread_id="chat:t1",
+        summary_nodes=["node-child", "node-parent"],
+    )
+    assert frozen_after == frozen_before, "摘要推进重建了冻结头部（#19 复发）"
+    assert summary_after is not None and "推进后的新摘要" in summary_after
+
+    # 无祖先命中 → 回退线程口径；全空 → 不注入。
+    fallback = await service.summary_context(
+        user_id="alice", agent_id="chat", thread_id="chat:t1", summary_nodes=["node-missing"]
+    )
+    assert fallback is None
     await service.aclose()
 
 

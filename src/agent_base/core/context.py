@@ -27,7 +27,13 @@ MEMORY_CONTEXT_PREFIX = "【长期记忆上下文】"
 # 冻结注入段（成本治理 T2.1）：画像/记忆块/摘要线程内快照，逐轮逐字节
 # 相同。build_model_input 把它提升到模型输入头部——供应商前缀缓存按
 # 最长公共前缀命中，稳定的头部让历史体的缓存跨轮持续增长。
+# （目录 #19：会话摘要已从冻结段挪出——摘要每 ~12 条消息推进一次新
+# 节点，曾经让 frozen 的快照键随之变化、整段头部缓存周期性重建；现在
+# 摘要走独立贴尾块，frozen 只留线程内真正不变的画像与记忆块。）
 MEMORY_CONTEXT_FROZEN_PREFIX = "【长期记忆上下文·固定】"
+# 会话摘要贴尾块（目录 #19）：非冻结注入段——回溯收集时与召回/附件
+# 同侧（连续段一起保留），历史副本照常剔除。
+MEMORY_SUMMARY_PREFIX = "【长期记忆·会话摘要】"
 ATTACHMENT_CONTEXT_PREFIX = "以下是用户上传的附件内容"
 
 # token 近似估算系数（DeepSeek 系 tokenizer 的经验值：中文约 0.6 token/字，
@@ -61,6 +67,8 @@ def injected_kind(message: Any) -> str | None:
     content = _content_text(message.content)
     if content.startswith(MEMORY_CONTEXT_FROZEN_PREFIX):
         return MEMORY_CONTEXT_FROZEN_PREFIX
+    if content.startswith(MEMORY_SUMMARY_PREFIX):
+        return MEMORY_SUMMARY_PREFIX
     if content.startswith(MEMORY_CONTEXT_PREFIX):
         return MEMORY_CONTEXT_PREFIX
     if content.startswith(ATTACHMENT_CONTEXT_PREFIX):
@@ -84,9 +92,13 @@ def build_model_input(messages: list[Any], *, max_tokens: int) -> list[Any]:
       的缓存，不动历史），历史里的全部剔除——否则会随 checkpoint 轮轮
       累积，把上下文撑爆；
     - 从尾部按 token 预算保留近期消息（冻结头部不计入预算——它受组装
-      期预算约束）；修剪边界不得落在工具调用序列中间：起点是 ToolMessage
-      时向后扩界，把配对的 AIMessage(tool_calls) 整轮纳入（预算让位于
-      配对完整性，最多多保留一个工具轮）；
+      期预算约束）；修剪边界**轮对齐**（T2.2 目录 #18）：贪心切点向前
+      推进到下一条真实 human（用户轮起点），kept 体变成"整轮拼接"——
+      轮内新增消息装进剩余预算时切点一字节不动（天然滞回），长会话的
+      供应商前缀缓存从头部持续命中；对齐丢弃的比贪心多（宁少勿超），
+      但不得越过本轮贴尾注入区（F1）。修剪边界不得落在工具调用序列
+      中间：起点是 ToolMessage 时向后扩界，把配对的 AIMessage(tool_calls)
+      整轮纳入（预算让位于配对完整性，最多多保留一个工具轮）；
     - 至少保留最后一条消息（单条超预算的极端情况原样保留；若它是
       ToolMessage 则按上一条规则向后扩界到配对的 AIMessage）。
     """
@@ -141,6 +153,28 @@ def build_model_input(messages: list[Any], *, max_tokens: int) -> list[Any]:
             cut = run + 1
             break
 
+    # 2.5) 修剪边界轮对齐（目录 #18）：贪心切点**向前**推进到下一条真实
+    #    human（用户轮起点）——kept 体变成"整轮拼接"，轮内新增消息装进
+    #    剩余预算时切点一字节不动（天然滞回），只在"下一个整轮装不下"
+    #    时才前移一次，前缀缓存从头部持续命中。对齐丢弃的比贪心多（宁
+    #    少勿超），这是有意的：漂移的代价是每轮全量缓存失效。不得越过
+    #    本轮贴尾注入区（F1：注入块必须随本轮保留）——天花板用 kept
+    #    位置表达（cut 是 kept_indices 的下标，注入块必然排在 kept 的最
+    #    后几格）：cut 只能停在注入区起点之前；无注入区时最多对齐到最
+    #    后一条（与贪心的保底一致）。
+    injection_kept_positions = [
+        position for position, index in enumerate(kept_indices) if index in current_injections
+    ]
+    injection_floor = (
+        min(injection_kept_positions) if injection_kept_positions else len(kept_indices)
+    )
+    while (
+        cut > 0
+        and cut < injection_floor
+        and getattr(messages[kept_indices[cut]], "type", "") != "human"
+    ):
+        cut += 1
+
     # 3) 修剪边界安全：起点不得是 ToolMessage——它的 AIMessage(tool_calls)
     #    已被裁掉，输入会以孤儿 tool 消息开头，上游（DeepSeek/OpenAI）以
     #    "tool must follow tool_calls" 400 拒绝。向**后**扩界而不是向前
@@ -165,6 +199,7 @@ __all__ = [
     "ATTACHMENT_CONTEXT_PREFIX",
     "MEMORY_CONTEXT_FROZEN_PREFIX",
     "MEMORY_CONTEXT_PREFIX",
+    "MEMORY_SUMMARY_PREFIX",
     "build_model_input",
     "content_text",
     "estimate_tokens",

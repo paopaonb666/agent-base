@@ -40,8 +40,8 @@ from langgraph.types import interrupt
 
 from agent_base.core.context import build_model_input
 from agent_base.core.contracts import Graph, ModuleContext
-from agent_base.core.tools import handle_tool_error
 from agent_base.core.tool_routing import recent_tool_names
+from agent_base.core.tools import handle_tool_error
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +164,7 @@ def make_approval_tool_executor(
                 # 调用不走此分支（直通语义不变）。
                 return ToolMessage(
                     content=f"[审批] 工具 {tool_name} 未获得人工决策，按拒绝处理："
-                            "请重新发起该调用以进入审批。",
+                    "请重新发起该调用以进入审批。",
                     tool_call_id=call_id,
                     name=tool_name,
                 )
@@ -185,8 +185,8 @@ def make_approval_tool_executor(
                 # 对未知动作不命中任何分支，直接放行执行）。
                 return ToolMessage(
                     content=f"[审批] 工具 {tool_name} 的决策动作 "
-                            f"{decision.get('action')!r} 不可识别，按拒绝处理："
-                            "请重新发起该调用以进入审批。",
+                    f"{decision.get('action')!r} 不可识别，按拒绝处理："
+                    "请重新发起该调用以进入审批。",
                     tool_call_id=call_id,
                     name=tool_name,
                 )
@@ -202,7 +202,7 @@ def make_approval_tool_executor(
                 # 而不是「人意图改参却跑原参」——改参意图未落实即不执行。
                 return ToolMessage(
                     content=f"[审批] 工具 {tool_name} 的修改决策缺少新参数（args），"
-                            "按拒绝处理：请重新发起该调用并给出参数。",
+                    "按拒绝处理：请重新发起该调用并给出参数。",
                     tool_call_id=call_id,
                     name=tool_name,
                 )
@@ -260,7 +260,9 @@ def build_single_agent_graph(
     max_tokens = ctx.settings.memory.context_max_tokens
     approval_names = _resolve_approval(ctx)
     reporter = ctx.tool_resilience.reporter if ctx.tool_resilience is not None else None
-    error_handler: ToolErrorFunc = reporter.handle if reporter is not None else _stateless_tool_error
+    error_handler: ToolErrorFunc = (
+        reporter.handle if reporter is not None else _stateless_tool_error
+    )
     router = ctx.tool_router
     fewshot = ctx.tool_fewshot
     recent_rounds = ctx.settings.toolkit.routing_recent_rounds
@@ -286,10 +288,18 @@ def build_single_agent_graph(
             # 的示例——教模型调不在绑定集里的工具等于教它幻觉。
             segment = await fewshot.render_segment(query, available=bound_names)
             if segment:
-                # 与模块提示词同规则：临时拼装、不落库、不参与去重。插入在
-                # 模块提示词**之后**（审查 P2-7：此前整体前插会让 few-shot
-                # 段跑到模块提示词前面，弱化提示词的首位权重）。
-                insert_at = 1 if system_prompt is not None else 0
+                # 与模块提示词同规则：临时拼装、不落库、不参与去重。贴尾
+                # 注入（目录 #17）：插在最后一条 human 之前——few-shot 段
+                # 内容随查询逐轮变化，放在 frozen 与历史之前会让供应商
+                # 前缀缓存从头部逐轮失效（与 frozen 头部设计初衷相反）；
+                # 贴尾只牺牲自己之后那一小段。审查 P2-7 的"提示词首位
+                # 权重"约束不破坏：模块提示词仍在最前，few-shot 反而在
+                # 全部历史之后（首位权重只升不降）。
+                insert_at = len(model_input)
+                for i in range(len(model_input) - 1, -1, -1):
+                    if getattr(model_input[i], "type", "") == "human":
+                        insert_at = i
+                        break
                 model_input.insert(insert_at, SystemMessage(content=segment))
         final = await _stream_and_accumulate(bound, model_input)
         if final is None:

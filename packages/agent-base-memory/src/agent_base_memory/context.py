@@ -20,6 +20,7 @@ from agent_base.core.context import (  # re-export（历史 API 路径）
     ATTACHMENT_CONTEXT_PREFIX,
     MEMORY_CONTEXT_FROZEN_PREFIX,
     MEMORY_CONTEXT_PREFIX,
+    MEMORY_SUMMARY_PREFIX,
     build_model_input,
     estimate_tokens,
     injected_kind,
@@ -138,17 +139,20 @@ def compose_frozen_context(
     *,
     profile: dict[str, Any] | None,
     blocks: list[MemoryBlock],
-    summary: str | None,
     max_chars: int,
 ) -> str | None:
-    """组装线程级**冻结**注入段（T2.1）：画像 + 记忆块 + 会话摘要。
+    """组装线程级**冻结**注入段（T2.1）：画像 + 记忆块。
 
     以 ``MEMORY_CONTEXT_FROZEN_PREFIX`` 开头——``build_model_input`` 据此
     把它提升到模型输入头部。内容按线程快照冻结（快照在
-    ``MemoryService.compose_context`` 维护）：画像/记忆块/摘要的更新在
-    **下个会话**生效。这是接受的行为权衡——供应商前缀缓存按最长公共
-    前缀命中，逐轮变化的头部会让全部历史缓存失效（命中与未命中输入
-    价差约一个数量级）。
+    ``MemoryService.compose_context`` 维护）：画像/记忆块的更新在**下个
+    会话**生效。这是接受的行为权衡——供应商前缀缓存按最长公共前缀命
+    中，逐轮变化的头部会让全部历史缓存失效。
+
+    会话摘要已从冻结段挪出（目录 #19）：摘要每 ~12 条消息推进一次新
+    节点，曾经让快照键随之变化、整段头部缓存周期性重建；现在摘要走
+    ``compose_summary_context`` 的独立贴尾块，frozen 只留线程内真正不
+    变的画像与记忆块。
     """
     sections: list[tuple[str, str]] = []
 
@@ -163,10 +167,26 @@ def compose_frozen_context(
     if block_lines:
         sections.append(("记忆块", "\n".join(block_lines)))
 
-    if summary and summary.strip():
-        sections.append(("会话摘要", summary.strip()))
-
     return _pack(_FROZEN_HEADER, sections, max_chars=max_chars)
+
+
+_SUMMARY_HEADER = (
+    f"{MEMORY_SUMMARY_PREFIX}以下是本会话此前的对话摘要，供回答时衔接上下文；"
+    "与当前消息无关时不必提及，也不要向用户复述本块的存在。\n"
+)
+
+
+def compose_summary_context(*, summary: str | None, max_chars: int) -> str | None:
+    """组装**贴尾**会话摘要块（目录 #19）：从冻结段挪出的独立注入段。
+
+    以 ``MEMORY_SUMMARY_PREFIX`` 开头——``build_model_input`` 把它当作
+    非冻结注入段（与召回/附件同侧保留在本轮 human 之前，历史副本剔
+    除）。摘要逐轮近似稳定（每 ~12 条消息推进一次），放尾部只牺牲自
+    身之后的缓存，不再牵动冻结头部。
+    """
+    if not summary or not summary.strip():
+        return None
+    return _pack(_SUMMARY_HEADER, [("会话摘要", summary.strip())], max_chars=max_chars)
 
 
 def compose_recall_context(*, recalled: list[ScoredMemory], max_chars: int) -> str | None:
@@ -186,10 +206,12 @@ __all__ = [
     "ATTACHMENT_CONTEXT_PREFIX",
     "MEMORY_CONTEXT_FROZEN_PREFIX",
     "MEMORY_CONTEXT_PREFIX",
+    "MEMORY_SUMMARY_PREFIX",
     "build_model_input",
     "compose_context",
     "compose_frozen_context",
     "compose_recall_context",
+    "compose_summary_context",
     "estimate_tokens",
     "injected_kind",
     "is_injected_system",

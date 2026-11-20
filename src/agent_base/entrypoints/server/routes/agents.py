@@ -615,10 +615,21 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
                 agent_id=module,
                 thread_id=full_thread_id,
                 query=body.message,
+            )
+            # 会话摘要贴尾块（目录 #19）：从冻结段挪出——摘要每 ~12 条
+            # 消息推进一次新节点，留在 frozen 里会让头部缓存周期性整体
+            # 重建。现在 frozen 只留画像/记忆块（线程内真不变），摘要走
+            # 独立贴尾块（注入顺序：frozen → summary → recall → 附件 →
+            # human——回溯收集 summary/recall/attachment 连续段后停在
+            # frozen，全部保留）。
+            summary_block = await memory.summary_context(
+                user_id=user_id,
+                agent_id=module,
+                thread_id=full_thread_id,
                 summary_nodes=summary_nodes,
             )
             recall_block = await memory.recall_context(user_id=user_id, query=body.message)
-            for block in (context_block, recall_block):
+            for block in (context_block, summary_block, recall_block):
                 if block:
                     messages_input.insert(-1, SystemMessage(content=block))
         # 附件块最后插入（目录 #14）：落位在记忆块之后、human 之前——
