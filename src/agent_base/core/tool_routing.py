@@ -95,14 +95,27 @@ def build_tool_embedder(settings: Settings) -> ToolEmbedder:
 
 
 def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
-    """core 自带的余弦相似度（不依赖记忆包）：维度不齐/零向量 → 0。"""
+    """core 自带的余弦相似度（不依赖记忆包）：维度不齐/零向量 → 0。
+
+    先按各自 max|xi| 重缩放再算 dot/范数（数值稳定余弦的标准做法）：
+    分量 ≲2.2e-162 时 x*x 下溢为 0，非零向量被 norm==0 分支误判成零
+    向量；≈1e308 时 dot 与范数溢出为 inf，inf/inf = nan。重缩放把两头
+    的量级灾难都归一到安全区间——缩放后最大分量恰为 ±1.0，范数 ≥ 1，
+    旧的 norm==0 分支被前面的零向量特判覆盖，不再需要。非有限输入
+    （inf/nan 分量）不在保证范围内，行为维持 nan（嵌入方归一化向量
+    契约使其不可达）。
+    """
     if len(a) != len(b) or not a:
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(y * y for y in b))
-    if norm_a == 0.0 or norm_b == 0.0:
+    scale_a = max(abs(x) for x in a)
+    scale_b = max(abs(x) for x in b)
+    if scale_a == 0.0 or scale_b == 0.0:
         return 0.0
+    a_scaled = [x / scale_a for x in a]
+    b_scaled = [x / scale_b for x in b]
+    dot = sum(x * y for x, y in zip(a_scaled, b_scaled, strict=True))
+    norm_a = math.sqrt(sum(x * x for x in a_scaled))
+    norm_b = math.sqrt(sum(y * y for y in b_scaled))
     return dot / (norm_a * norm_b)
 
 

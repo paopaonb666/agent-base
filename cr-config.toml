@@ -1,0 +1,8 @@
+[cosmic-ray]
+module-path = "src/agent_base/core/tool_routing.py"
+timeout = 60.0
+excluded-modules = []
+test-command = ".venv/Scripts/python.exe -m pytest tests/test_tool_routing.py tests/test_tool_routing_properties.py --no-cov -q"
+
+[cosmic-ray.distributor]
+name = "local"

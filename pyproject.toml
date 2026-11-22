@@ -134,6 +134,9 @@ dev = [
     "pytest-asyncio>=0.23",
     # 覆盖率门（阶段 5）由 addopts 中的 --cov* 打开，本地与 CI 都必须装。
     "pytest-cov>=5.0",
+    # 属性测试（test_tool_routing_properties.py 等）：pytest-asyncio auto 模式
+    # 下协程不会被 await，async 测试需 asyncio.run 同步包装（见该文件头注释）。
+    "hypothesis>=6.150",
     "ruff>=0.4",
     "mypy>=1.10",
     "pip-audit>=2.7",

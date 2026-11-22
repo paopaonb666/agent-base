@@ -111,6 +111,24 @@ async def test_select_degrades_to_full_pool_on_unavailable_embedder() -> None:
     assert [t.name for t in selected] == [t.name for t in pool]  # 回全量池
 
 
+async def test_select_degrades_to_full_pool_on_length_mismatched_index() -> None:
+    """索引嵌入返回长度不齐的非 None 列表（第三方实现违约）也应降级全量池
+    ——变异审计缺口：_build_index 的长度比较此前无测试触达。"""
+
+    class _ShapeMismatchEmbedder:
+        """恒返回 1 条向量：非 None 但与请求数不符。"""
+
+        dims: int | None = 4
+
+        async def embed(self, texts: Any) -> list[list[float]] | None:
+            return [[1.0, 0.0, 0.0, 0.0]]
+
+    pool = _pool()  # 2 basic + 6 advanced，top_k=2 → 路由路径被进入
+    router = ToolRouter(pool, embedder=_ShapeMismatchEmbedder(), top_k=2)
+    selected = await router.select("search encyclopedia articles")
+    assert [t.name for t in selected] == [t.name for t in pool]  # 回全量池
+
+
 async def test_small_advanced_pool_short_circuits() -> None:
     """advanced 本来就不超 top_k：路由无收益，全量即最优。"""
     tools = [_mk("a", "alpha"), _mk("b", "beta"), _mk("c", "gamma")]
@@ -154,6 +172,16 @@ def test_recent_tool_names_scans_recent_rounds() -> None:
         "new_tool",
     }
     assert set(recent_tool_names(messages, rounds=1)) == {"new_tool"}
+
+
+def test_recent_tool_names_default_window_is_three_rounds() -> None:
+    """默认参数 rounds=3（变异审计缺口：不传 rounds 的调用此前不存在，
+    默认值被改成 4/2 的变异可存活）。四轮历史只回捞最近三轮。"""
+    messages = [
+        AIMessage(content="", tool_calls=[{"name": f"t{i}", "args": {}, "id": f"c{i}"}])
+        for i in range(4)
+    ]
+    assert recent_tool_names(messages) == ["t3", "t2", "t1"]
 
 
 def test_build_tool_router_disabled_returns_none() -> None:
