@@ -69,8 +69,13 @@ def _query_terms(query: str) -> list[str]:
     if not text:
         return []
     if " " not in text and any("\u4e00" <= ch <= "\u9fff" for ch in text):
+        if len(text) == 1:
+            # 单字中文查询（账本 解析-10）：bigram 切片为空——零词项让
+            # 相关性恒 0、排序整体失效，回退单字词项。
+            return [text]
         return [text[i : i + 2] for i in range(len(text) - 1)]
-    return [t for t in text.split() if len(t) > 1]
+    terms = [t for t in text.split() if len(t) > 1]
+    return terms or [t for t in text.split() if t]
 
 
 def score_relevance(result: SearchResult, query: str) -> float:
@@ -120,10 +125,23 @@ def format_web_context(results: list[SearchResult]) -> str:
     """
     if not results:
         return ""
-    lines = ["以下是从互联网搜索到的相关信息：\n"]
+    header = "以下是从互联网搜索到的相关信息：\n"
+    used = len(header)
+    body: list[str] = []
+    omitted = 0
     for r in results:
-        lines.append(f"[{r.position}] {r.title}")
-        lines.append(f"    URL: {r.url}")
-        lines.append(f"    摘要: {r.snippet[:_SNIPPET_MAX_CHARS]}")
-        lines.append("")
-    return "\n".join(lines)[:_WEB_CONTEXT_MAX_CHARS]
+        # 条目粒度截断（账本 解析-13）：末尾 [:4000] 兜底会在条目中间
+        # 静默截断——模型不知道有更多结果，且降级解析会切出残缺 URL。
+        block = (
+            f"[{r.position}] {r.title}\n"
+            f"    URL: {r.url}\n"
+            f"    摘要: {r.snippet[:_SNIPPET_MAX_CHARS]}\n"
+        )
+        if used + len(block) + 1 > _WEB_CONTEXT_MAX_CHARS:
+            omitted = len(results) - len(body)
+            break
+        body.append(block)
+        used += len(block) + 1
+    if omitted:
+        body.append(f"…（后续 {omitted} 条已省略）")
+    return header + "\n".join(body)

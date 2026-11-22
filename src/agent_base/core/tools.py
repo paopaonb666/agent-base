@@ -204,7 +204,9 @@ class _TimeoutTool(BaseTool):
         if self.resilience is not None:
             if outcome == "ok":
                 self.resilience.reporter.note_success(self.name, thread_id)
-            if outcome != "blocked":
+            # cancelled 不进注册表（账本 X3）：取消不是健康信号，计数清零
+            # 会吞掉此前累积的连续失败（冷却不触发）。
+            if outcome not in ("blocked", "cancelled"):
                 self.resilience.registry.record(self.name, outcome)
         TOOL_METRICS.observe_tool(self.name, outcome, time.perf_counter() - started)
 
@@ -234,12 +236,12 @@ class _TimeoutTool(BaseTool):
             config = ensure_config()
             for attempt in range(attempts):
                 result: list[Any] = []
-                error: list[Exception] = []
+                error: list[BaseException] = []
                 done = threading.Event()
 
                 def _target(
                     result: list[Any] = result,
-                    error: list[Exception] = error,
+                    error: list[BaseException] = error,
                     done: threading.Event = done,
                 ) -> None:
                     # 默认参数绑定本轮容器（ruff B023）：超时遗留的守护线程
@@ -247,7 +249,9 @@ class _TimeoutTool(BaseTool):
                     # 下一轮重绑的新列表（账本 F11，2026-11-22）。
                     try:
                         result.append(self.inner.invoke(kwargs, config))
-                    except Exception as target_exc:  # 局部绑定，与外层 exc 区名
+                    except BaseException as target_exc:  # 局部绑定，与外层 exc 区名
+                        # SystemExit 一并转 error（账本 流式-2）：守护线程
+                        # 静默死亡会让调用方拿到空 result。
                         error.append(target_exc)
                     finally:
                         done.set()
@@ -265,6 +269,11 @@ class _TimeoutTool(BaseTool):
                     raise ToolTimeoutError(error_text)
                 if error:
                     exc = error[0]
+                    if not isinstance(exc, Exception):
+                        # sync 线程兜底转来的 SystemExit 等（账本 流式-2）：
+                        # 不进韧性分类/重试，原样上抛。
+                        outcome = "error"
+                        raise exc
                     outcome = "error"
                     error_text = handle_tool_error(exc)
                     if self._should_retry(attempt, attempts, exc=exc):
@@ -325,6 +334,14 @@ class _TimeoutTool(BaseTool):
                         await asyncio.sleep(delay)
                         continue
                     raise ToolTimeoutError(error_text) from exc
+                except asyncio.CancelledError:
+                    # 取消既不是成功也不是失败（账本 X3，2026-11-22）：
+                    # 此前 finally 用初始 outcome="ok" 落账——清零健康账本
+                    # 与修复预算、指标记成成功。显式改判后 _track 跳过
+                    # 注册表记账（见 _track 的 cancelled 守卫）。
+                    outcome = "cancelled"
+                    error_text = f"tool {self.name!r} cancelled mid-call"
+                    raise
                 except Exception as exc:
                     outcome = "error"
                     error_text = handle_tool_error(exc)

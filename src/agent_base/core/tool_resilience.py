@@ -110,8 +110,14 @@ def classify_tool_error(exc: Exception) -> ErrorClass:
     if mro_names & _TRANSIENT_MRO_NAMES:
         return "transient"
     text = str(exc).lower()
-    if any(pattern in text for pattern in _TRANSIENT_MESSAGE_PATTERNS):
-        return "transient"
+    for pattern in _TRANSIENT_MESSAGE_PATTERNS:
+        # 状态码按词边界匹配（账本 X10，2026-11-22）：裸子串把
+        # "cannot parse row 1429" 当成 429 烧退避重试。
+        if pattern.isdigit():
+            if re.search(r"(?<!\d)" + pattern + r"(?!\d)", text):
+                return "transient"
+        elif pattern in text:
+            return "transient"
     return "permanent"
 
 
@@ -361,8 +367,9 @@ class ToolErrorReporter:
             self._repair_counts.pop(key, None)
 
     def _prune_expired(self) -> None:
-        if len(self._repair_counts) < 256:
-            return  # 常规规模不扫描；超界才做过期清扫
+        # 惰性过期不受规模门槛约束（账本 X8，2026-11-22）：len<256 短路让
+        # TTL 在常态规模下是死代码——预算跨 TTL 存续，第 3 次失败直接给
+        # 终止性反馈。全量扫描 O(n) 且只在修复路径锁内低频执行。
         horizon = time.monotonic() - self._repair_ttl_seconds
         for key in [k for k, (_, ts) in self._repair_counts.items() if ts < horizon]:
             del self._repair_counts[key]
@@ -421,7 +428,7 @@ class ToolResilience:
             self.retry_backoff_base_seconds * (2**attempt),
             self.retry_backoff_cap_seconds,
         )
-        return delay * (1.0 + random.uniform(0.0, 0.1))
+        return float(delay * (1.0 + random.uniform(0.0, 0.1)))
 
 
 __all__ = [

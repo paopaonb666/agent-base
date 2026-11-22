@@ -34,6 +34,7 @@ from langchain_core.messages import (
 )
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
+from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import interrupt
@@ -169,44 +170,42 @@ def make_approval_tool_executor(
                     tool_call_id=call_id,
                     name=tool_name,
                 )
-            if gated and decision.get("action") == "reject":
+            # 窄化（账本 MX）：此后 gated ⇒ decision 非 None 是运行时不变量
+            # ——ungated 时 decision 为 None，但 action 恒为空串，所有分支
+            # 的 gated 守卫保持直通语义。显式窄化让 mypy 存量（M4-M8）清零。
+            action = str(decision.get("action")) if decision is not None else ""
+            if action == "reject":
                 return ToolMessage(
                     content=f"[审批] 人工拒绝执行工具 {tool_name}：请改用其他方式满足请求。",
                     tool_call_id=call_id,
                     name=tool_name,
                 )
-            if (
-                gated
-                and decision is not None
-                and decision.get("action") not in ("approve", "reject", "modify")
-            ):
+            if gated and action not in ("approve", "reject", "modify"):
                 # 未知动作（脏 resume 值/直驱 Command/未来契约漂移）：按拒绝
                 # 处理——审批门的兜底方向必须是 fail-closed，绝不让未知值
                 # 穿透 if/elif 链落到原参数执行（审查 P0：此前的链式判断
                 # 对未知动作不命中任何分支，直接放行执行）。
                 return ToolMessage(
                     content=f"[审批] 工具 {tool_name} 的决策动作 "
-                    f"{decision.get('action')!r} 不可识别，按拒绝处理："
+                    f"{action!r} 不可识别，按拒绝处理："
                     "请重新发起该调用以进入审批。",
                     tool_call_id=call_id,
                     name=tool_name,
                 )
             args = dict(tc.get("args") or {})
-            if (
-                gated
-                and decision.get("action") == "modify"
-                and isinstance(decision.get("args"), dict)
-            ):
-                args = dict(decision["args"])
-            elif gated and decision.get("action") == "modify":
-                # modify 未带 args（端点已 422 拦截，这里兜底）：按拒绝处理
-                # 而不是「人意图改参却跑原参」——改参意图未落实即不执行。
-                return ToolMessage(
-                    content=f"[审批] 工具 {tool_name} 的修改决策缺少新参数（args），"
-                    "按拒绝处理：请重新发起该调用并给出参数。",
-                    tool_call_id=call_id,
-                    name=tool_name,
-                )
+            if action == "modify":
+                new_args = decision.get("args") if decision is not None else None
+                if isinstance(new_args, dict):
+                    args = dict(new_args)
+                else:
+                    # modify 未带 args（端点已 422 拦截，这里兜底）：按拒绝处理
+                    # 而不是「人意图改参却跑原参」——改参意图未落实即不执行。
+                    return ToolMessage(
+                        content=f"[审批] 工具 {tool_name} 的修改决策缺少新参数（args），"
+                        "按拒绝处理：请重新发起该调用并给出参数。",
+                        tool_call_id=call_id,
+                        name=tool_name,
+                    )
             tool = tool_map.get(tool_name)
             if tool is None:
                 return ToolMessage(
@@ -222,6 +221,12 @@ def make_approval_tool_executor(
                 if isinstance(result, ToolMessage):
                     return result
                 return ToolMessage(content=str(result), tool_call_id=call_id, name=tool_name)
+            except GraphBubbleUp:
+                # 嵌套 interrupt 透传（账本 X1）：工具内部调用 interrupt()
+                # （subgraph-as-tool / 嵌套 HITL）必须让图暂停等 resume——
+                # 与 ToolNode 语义对齐。裸 except Exception 会把它转成错误
+                # ToolMessage，嵌套 HITL 静默失效。
+                raise
             except Exception as exc:
                 return ToolMessage(
                     content=handler(exc, tool_name), tool_call_id=call_id, name=tool_name

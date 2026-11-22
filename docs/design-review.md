@@ -73,9 +73,13 @@ BM25 + 向量 + recency/salience 的混合排序。候选之外的内容不参�
 **后果**：极端输入下 planner 可能先触发 LangGraph 的递归上限错误，
 而不是优雅地返回部分结果；错误信息可定位到 recursion limit。
 **缓解**：调低 `PLANNER_MAX_REPLANS` 或子任务工具轮次；把
-`AGENT_RECURSION_LIMIT` 调到 `8 + 2 * max_subtasks * (subtask_tool_rounds + 1)`
-可覆盖最坏路径。**升级路径**：为 planner 引入显式步数账本，在进入下一
-子任务前检查剩余预算。
+`AGENT_RECURSION_LIMIT` 调到 `1(plan) + 2 × 子任务总数（含重排新增）+
+max_replans + 1(synthesize)`（默认参数下约 34，与 core/config.py
+PlannerSettings docstring 的步数账一致——2026-11-23 修正：此前的
+`8 + 2 × max_subtasks × (subtask_tool_rounds + 1)` 公式把工具轮也计入
+super-step，与图拓扑不符，按它调会过度放宽上限）。
+**升级路径**：为 planner 引入显式步数账本，在进入下一子任务前检查剩余
+预算。
 
 ## 质量门
 

@@ -12,7 +12,7 @@ import ast
 import json
 import operator
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -53,7 +53,9 @@ def current_time(tz: str = "local") -> str:
         now = datetime.now().astimezone()
         return f"{now.isoformat()} ({now.tzname()})"
     if tz.strip().lower() == "utc":
-        return f"{datetime.now().isoformat()} (UTC)"
+        # UTC 分支真按 UTC 求值（账本 解析-01）：此前是 naive 本地时间贴
+        # UTC 标签——模型拿到偏差 N 小时的"UTC"时间写进回答。
+        return f"{datetime.now(timezone.utc).isoformat()} (UTC)"
     try:
         zone = ZoneInfo(tz.strip())
     except ZoneInfoNotFoundError as exc:
@@ -74,6 +76,10 @@ def _safe_eval(node: ast.expr) -> int | float:
         left, right = _safe_eval(node.left), _safe_eval(node.right)
         if isinstance(node.op, ast.Div) and right == 0:
             raise ValueError("除数为零")
+        if isinstance(node.op, (ast.FloorDiv, ast.Mod)) and right == 0:
+            # 整除/取模除零同口径（账本 解析-12）：裸 ZeroDivisionError 绕过
+            # 自家可读错误契约——docstring 即提示词，错误文本是模型自愈输入。
+            raise ValueError("除数为零（整除/取模）")
         result = _BIN_OPS[type(node.op)](left, right)
         assert isinstance(result, (int, float))
         return result

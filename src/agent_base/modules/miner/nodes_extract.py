@@ -382,6 +382,11 @@ def make_extract_node(ctx: ModuleContext) -> NodeFn:
                 or (isinstance(cid, int) and cid in harvested_ids)
             ):
                 return candidate, None, None  # 幂等：已完成的不重跑
+            # 批内幂等占位（账本 解析-06，2026-11-23）：done_names 快照只含
+            # 批前记录——同 (name, source_url) 不同 unit 拼写的候选会各自
+            # 跑一次模型、落两条同键记录。先占位再抽取，批内后续同名键
+            # 直接跳过（失败不回滚：批内不重试同键）。
+            done_names.add(key)
             async with semaphore:
                 try:
                     return await _extract_one(candidate, config, fetch_cache)

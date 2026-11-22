@@ -65,10 +65,29 @@ class KnowledgeService:
                 chunk_chars=self._settings.doc_chunk_chars,
                 overlap=self._settings.doc_chunk_overlap,
             )
+            vectors = await self._embedder.embed([span.text for span in parts])
+            if vectors is None and not isinstance(self._embedder, NullEmbedding):
+                # 运行时故障先于删旧（账本 W8，2026-11-23）：此前幂等重
+                # 摄取先删旧分块再 embed——非 Null embedder 故障返回 None
+                # 时静默落**无向量**分块且审计记 ok，文档检索从向量能力
+                # 静默降级为关键词。中止并保留原状，审计如实记降级。
+                # （NullEmbedding 的 None 是合法无向量形态——关键词可
+                # 检索——照常落库，不属故障。）
+                MEMORY_METRICS.observe("ingest", "degraded", time.perf_counter() - started)
+                await self._audit.record(
+                    op="ingest",
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    thread_id=thread_id,
+                    status="error",
+                    error_text="embedder unavailable (vectors=None); old chunks preserved",
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    detail={"file_id": file_id},
+                )
+                return 0
             # 幂等：同一 file_id 重复摄取（重试/重解析场景）先清旧分块，
             # 防止 chunk_id 随机生成导致的重复堆积。
             await self._store.delete_chunks_for_file(file_id)
-            vectors = await self._embedder.embed([span.text for span in parts])
             chunks = [
                 DocChunk(
                     chunk_id=new_memory_id(),

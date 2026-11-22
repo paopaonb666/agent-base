@@ -48,6 +48,10 @@ class _ToolSafeStreamChatOpenAI(ChatOpenAI):
             # 协议违规）。_generate 是同步 HTTP 调用（秒级起步）——必须挪进
             # 工作线程，否则整个事件循环被冻结，单 worker 下所有并发请求
             # 停摆到调用结束。
+            # 取消语义（账本 X9，2026-11-22）：asyncio.to_thread 不可取消
+            # ——调用方取消后工作线程会把当前请求跑完（token 照扣，上界
+            # 为 LLM_REQUEST_TIMEOUT_SECONDS）。已知取舍：换原生异步实现
+            # 是大改，当前以请求超时兜底。
             result = await asyncio.to_thread(
                 self._generate, messages, stop=stop, run_manager=run_manager, **kwargs
             )
@@ -91,6 +95,12 @@ class LlmUsageMeter(BaseCallbackHandler):
             raise ValueError(f"unknown llm profile {profile!r}; expected {LLM_PROFILES}")
         self._profile = profile
         self._metrics = metrics
+
+    def on_llm_error(self, error: BaseException, **kwargs: Any) -> None:
+        # 失败调用同样计次（账本 X6，2026-11-22）：langchain 失败走
+        # on_llm_error——只实现 on_llm_end 时故障期观测面全零，与
+        # "调用次数恒计"的 docstring 矛盾。token 按无用量记 0。
+        self._metrics.observe(self._profile, 0, 0)
 
     def on_llm_end(self, response: LLMResult, **kwargs: Any) -> None:
         # 提取失败只降级 token 记录（按无用量计次），调用次数恒计——
@@ -136,7 +146,19 @@ def build_llm(settings: Settings, profile: str = "main") -> ChatOpenAI:
         model = settings.llm.model
         base_url = settings.llm.base_url
         api_key = settings.llm.api_key.get_secret_value().strip()
-    kwargs: dict[str, Any] = {"model": model, "base_url": base_url}
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "base_url": base_url,
+        # SDK 静默重试与 ResilientLLM 包装层叠加会把 429 放大 9 倍（账本
+        # X2，2026-11-22）——重试只留一层（后台管线在包装层；图执行路径
+        # 不该有 SDK 内部整包重发）。
+        "max_retries": 0,
+        # 单请求挂钟上界（账本 X5）：SDK 默认 read=600s。
+        "request_timeout": settings.llm.request_timeout_seconds,
+        # 自定义 base_url 下 langchain-openai 不自动开 include_usage，
+        # 流式 token 用量恒 0（账本 X7）——显式请求。
+        "stream_usage": True,
+    }
     if api_key:
         kwargs["api_key"] = api_key
     # 快档走工具安全子类（见类 docstring：SiliconFlow 流式工具调用的
@@ -150,6 +172,16 @@ def build_llm(settings: Settings, profile: str = "main") -> ChatOpenAI:
             "LLM_API_KEY is not configured and no ambient OPENAI_API_KEY is set; "
             "copy .env.example to .env, set LLM_API_KEY, then retry"
         ) from exc
+
+
+def _is_transient_llm_error(exc: BaseException) -> bool:
+    """瞬时错误判定：结构化状态码优先（openai SDK 异常带 status_code），
+    无状态码的连接类错误按瞬时处理（账本 X4 的收紧面，与
+    tool_resilience.classify_tool_error 的裸子串问题同源）。"""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status in (408, 429) or status >= 500
+    return True
 
 
 class ResilientLLM:
@@ -192,16 +224,20 @@ class ResilientLLM:
                     return await self._primary.ainvoke(messages)
             except Exception as exc:
                 last_error = exc
-                if attempt < attempts - 1:
-                    delay = self._base_delay * (2**attempt)
-                    logger.warning(
-                        "llm: 快速档调用失败（第 %d/%d 次），%.1fs 后重试: %s",
-                        attempt + 1,
-                        attempts,
-                        delay,
-                        exc,
-                    )
-                    await asyncio.sleep(delay)
+                # 确定性错误不烧重试（账本 X4，2026-11-22）：400/401 等
+                # 4xx 重试只会重发同样的非法输入——直接走回退/抛出。
+                # 瞬时判定见 _is_transient_llm_error（结构化状态码优先）。
+                if not _is_transient_llm_error(exc) or attempt >= attempts - 1:
+                    break
+                delay = self._base_delay * (2**attempt)
+                logger.warning(
+                    "llm: 快速档调用失败（第 %d/%d 次），%.1fs 后重试: %s",
+                    attempt + 1,
+                    attempts,
+                    delay,
+                    exc,
+                )
+                await asyncio.sleep(delay)
         if self._fallback is not None:
             logger.warning("llm: 快速档重试耗尽，回退主力模型")
             return await self._fallback.ainvoke(messages)

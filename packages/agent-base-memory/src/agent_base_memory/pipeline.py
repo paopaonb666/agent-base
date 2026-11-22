@@ -258,9 +258,15 @@ class MemoryPipeline:
             if kind not in KNOWN_MEMORY_KINDS:
                 kind = "semantic"
             try:
-                salience = min(max(float(item.get("salience", 0.5)), 0.0), 1.0)
+                salience = float(item.get("salience", 0.5))
             except (TypeError, ValueError):
                 salience = 0.5
+            if salience != salience:
+                # NaN 判定（账本 W10，2026-11-23）：json.loads 原生接受 NaN
+                # 字面量，min/max 链对 NaN 失效——落库后该记忆 hybrid 分
+                # 恒 NaN，在一切 min_score>0 的检索中被静默排除。
+                salience = 0.5
+            salience = min(max(salience, 0.0), 1.0)
             tags = item.get("tags")
             candidates.append(
                 Candidate(
@@ -425,11 +431,15 @@ class MemoryPipeline:
         decisions = parsed if isinstance(parsed, list) else None
         if decisions is None and isinstance(parsed, dict) and "op" in parsed:
             # 容错：单候选时模型可能沿用单对象旧格式——按候选序号 0 处理；
-            # 多候选的裸对象无法确定归属，仍走逐候选回退。
-            try:
-                decisions = [dict(parsed, index=int(parsed.get("index", 0) or 0))]
-            except (TypeError, ValueError):
+            # 多候选的裸对象无法确定归属（账本 W5，2026-11-23：此前强按
+            # index=0 裁决，其余候选静默丢弃），按承诺走逐候选回退。
+            if len(candidates) > 1:
                 decisions = None
+            else:
+                try:
+                    decisions = [dict(parsed, index=int(parsed.get("index", 0) or 0))]
+                except (TypeError, ValueError):
+                    decisions = None
         if not decisions:
             logger.warning("memory: 批量整合输出不是 JSON 数组，回退逐候选路径")
             return await self._consolidate_one_by_one(
@@ -448,6 +458,21 @@ class MemoryPipeline:
         results: list[tuple[Candidate, str]] = []
         for index, candidate in enumerate(candidates):
             decision = by_index.get(index, {"op": "NONE"})
+            if decision.get("op") == "ADD":
+                # 批内去重（账本 W6，2026-11-23）：裁决期检索先于全部落库
+                # ——同轮相近候选互不可见，双双 ADD 成重复记忆。落库前按
+                # 当前库面重查一次：前一条 ADD 已入库，强相似（≥ 全额门槛
+                # recall_min_score）即降级 NONE。门槛取全额是保守方向——
+                # 宁可少录也不录重复。
+                similar = await self._service.search(
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    query=candidate.content,
+                    top_k=1,
+                    use_rerank=False,
+                )
+                if similar and similar[0].score >= self._settings.memory.recall_min_score:
+                    decision = {"op": "NONE"}
             op = await self._apply_decision(
                 decision,
                 candidate=candidate,
@@ -546,7 +571,13 @@ class MemoryPipeline:
                     prior_text = thread_fallback.summary
                     prior_covered = thread_fallback.covered_message_count or 0
                     prior_found = True
-            prior_covered = min(prior_covered, len(covered_msgs)) if covered_msgs else prior_covered
+            if covered_msgs and prior_covered > len(covered_msgs):
+                # 口径漂移（账本 W4，2026-11-23）：基线比当前分支还长——
+                # 消息被回退/重写，旧摘要描述的段落已不在本支。重置基线
+                # 并丢弃旧摘要文本，全量重摘（钳制只会让增量恒 0，摘要
+                # 停摆且过时内容持续注入）。
+                prior_covered = 0
+                prior_text = ""
             if covered_msgs is not None and prior_found:
                 if (
                     len(covered_msgs) - prior_covered
@@ -556,6 +587,17 @@ class MemoryPipeline:
                 # 增量切片（目录 #76）：只把新增段交给摘要器。
                 transcript = render_transcript(
                     covered_msgs[prior_covered:],
+                    self._settings.memory.extraction_max_input_chars,
+                )
+                if not transcript.strip():
+                    return False
+            elif covered_msgs is not None and not prior_found:
+                # 首建摘要（账本 W1，2026-11-23）：无 prior 时调用方
+                # transcript 是尾部窗口——只转写窗口却把 covered 记成全量
+                # 长度，中段消息在任何一轮摘要里都不再出现。改为全量转写，
+                # 覆盖数与内容一致。
+                transcript = render_transcript(
+                    covered_msgs,
                     self._settings.memory.extraction_max_input_chars,
                 )
                 if not transcript.strip():
@@ -581,6 +623,11 @@ class MemoryPipeline:
             return True
         prior_summary = await store.get_summary(user_id, thread_id)
         prior_covered = prior_summary.covered_message_count or 0 if prior_summary else 0
+        prior_stale = False
+        if covered_msgs and prior_covered > len(covered_msgs):
+            # 口径漂移（账本 W4）：重置基线并判旧摘要失效，全量重摘。
+            prior_covered = 0
+            prior_stale = True
         if covered_msgs is not None and prior_summary is not None:
             if len(covered_msgs) - prior_covered < self._settings.memory.summary_min_new_messages:
                 return False  # 增量门槛（目录 #77）：新料不足，跳过重复计算
@@ -590,9 +637,21 @@ class MemoryPipeline:
             )
             if not transcript.strip():
                 return False
+        elif covered_msgs is not None and prior_summary is None:
+            # 首建摘要（账本 W1）：全量转写，覆盖数与内容一致。
+            transcript = render_transcript(
+                covered_msgs,
+                self._settings.memory.extraction_max_input_chars,
+            )
+            if not transcript.strip():
+                return False
         raw = await self._complete(
             SUMMARY_PROMPT.format(
-                prior=prior_summary.summary if prior_summary else "（空）",
+                prior=(
+                    prior_summary.summary
+                    if prior_summary is not None and not prior_stale
+                    else "（空）"
+                ),
                 transcript=transcript,
             ),
             profile=self._bulk_profile,

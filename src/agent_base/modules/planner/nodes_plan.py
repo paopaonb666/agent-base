@@ -42,9 +42,11 @@ def make_plan_node(ctx: ModuleContext) -> NodeFn:
                 )
             ).content
         )
-        tasks = _parse_tasks(raw, max_subtasks=max_subtasks, fallback_goal=goal)
-        if not tasks:
-            # 第一次解析失败：带错误反馈重试一次。
+        tasks = _parse_tasks(raw, max_subtasks=max_subtasks)
+        if tasks is None:
+            # 第一次解析失败：带错误反馈重试一次（账本 解析-09：此前
+            # _parse_tasks 恒回退单任务，重试分支是死代码——docstring
+            # 承诺的"两次解析失败降级"实为一次）。
             retry = str(
                 (
                     await model.ainvoke(
@@ -55,6 +57,7 @@ def make_plan_node(ctx: ModuleContext) -> NodeFn:
                 ).content
             )
             tasks = _parse_tasks(retry, max_subtasks=max_subtasks, fallback_goal=goal)
+            assert tasks is not None  # 带 fallback_goal 的解析失败恒降级单任务
         emit_plan(tasks, "created", detail=f"拆解出 {len(tasks)} 个子任务")
         await persist_plan(ctx, config, tasks=tasks, cursor=0, replans=0)
         return {"tasks": tasks, "cursor": 0, "replans": 0}
@@ -70,8 +73,11 @@ def _last_human_text(messages: list[Any]) -> str:
     return ""
 
 
-def _parse_tasks(raw: str, *, max_subtasks: int, fallback_goal: str) -> list[Task]:
-    """模型输出 → 规范化 Task 列表；任何解析失败都降级为单任务。"""
+def _parse_tasks(
+    raw: str, *, max_subtasks: int, fallback_goal: str | None = None
+) -> list[Task] | None:
+    """模型输出 → 规范化 Task 列表；解析失败时：给了 fallback_goal 降级
+    为单任务，否则返回 None（调用方借此激活反馈重试，账本 解析-09）。"""
     try:
         match = _JSON_ARRAY.search(raw)
         if match is None:
@@ -89,6 +95,8 @@ def _parse_tasks(raw: str, *, max_subtasks: int, fallback_goal: str) -> list[Tas
             for i, goal in enumerate(goals)
         ]
     except (ValueError, TypeError, json.JSONDecodeError, AttributeError):
+        if fallback_goal is None:
+            return None
         return [
             {
                 "id": 1,

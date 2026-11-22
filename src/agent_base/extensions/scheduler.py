@@ -172,14 +172,16 @@ async def run_memory_capture(
             logger.info("scheduler: 夜间批全局锁被持有（其他实例在跑），本实例让位")
             return {"processed": 0, "skipped": 0, "failed": 0, "reason": "locked"}
 
-    async def _renew_lock_heartbeat() -> None:
+    async def _renew_lock_heartbeat(redis: Any, token: str) -> None:
+        # redis 经参数窄化（账本 M9 定性：运行时不可达——任务仅在
+        # rt.redis 非空时创建；参数化让 mypy 存量清零）。
         interval = max(1.0, rt.settings.redis.lock_ttl_seconds / 3.0)
         while True:
             await asyncio.sleep(interval)
             try:
-                renewed = await rt.redis.renew_lock(
+                renewed = await redis.renew_lock(
                     "lock:nightly_capture",
-                    lock_token,  # type: ignore[arg-type]
+                    token,
                     ttl_seconds=rt.settings.redis.lock_ttl_seconds,
                 )
             except Exception:
@@ -194,7 +196,7 @@ async def run_memory_capture(
     renew_task: asyncio.Task[None] | None = None
     try:
         if rt.redis is not None and lock_token is not None:
-            renew_task = asyncio.create_task(_renew_lock_heartbeat())
+            renew_task = asyncio.create_task(_renew_lock_heartbeat(rt.redis, lock_token))
         # python -O 下 assert 会消失（退化为 AttributeError）——显式守卫。
         if rt.thread_index is None:
             raise RuntimeError("scheduler: thread_index 未装配，夜间批无法枚举线程")
@@ -397,6 +399,9 @@ class Scheduler:
         self._states = {job.name: _JobState(job=job) for job in jobs}
         self._tasks: list[asyncio.Task[None]] = []
         self._running = False
+        # per-job 互斥（账本 流式-6）：trigger/定时循环共用，单进程内
+        # 防同一任务重入并发执行（redis 全局锁只是多实例层）。
+        self._job_locks: dict[str, asyncio.Lock] = {}
 
     @property
     def jobs(self) -> list[SchedulerJob]:
@@ -433,7 +438,7 @@ class Scheduler:
             return False
         from agent_base.entrypoints.server.background import spawn_background
 
-        spawn_background(self._execute(state), name=f"scheduler:{job_name}")
+        spawn_background(self._execute_guarded(state), name=f"scheduler:{job_name}")
         return True
 
     def status(self) -> dict[str, Any]:
@@ -460,6 +465,17 @@ class Scheduler:
             return "degraded"
         return "ok"
 
+    async def _execute_guarded(self, state: _JobState) -> None:
+        """per-job 互斥（账本 流式-6）：定时批跑中手动触发/webhook 重试
+        会让同一 state 并发执行（计数交错覆写、单进程夜间批双跑重复写
+        记忆）。进程内锁兜底——redis 全局锁只是多实例层。"""
+        lock = self._job_locks.setdefault(state.job.name, asyncio.Lock())
+        if lock.locked():
+            logger.info("scheduler: 任务 %s 上一轮仍在跑，跳过本次触发", state.job.name)
+            return
+        async with lock:
+            await self._execute(state)
+
     async def _loop(self, state: _JobState) -> None:
         while True:
             if not self._running:
@@ -469,7 +485,7 @@ class Scheduler:
                 await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 return
-            await self._execute(state)
+            await self._execute_guarded(state)
             if state.consecutive_failures:
                 backoff = min(
                     _BACKOFF_BASE_SECONDS * (2 ** (state.consecutive_failures - 1)),

@@ -346,7 +346,18 @@ class MemoryService:
         )
         final_k = top_k or self._settings.memory.recall_top_k
         min_score = self._settings.memory.recall_min_score
-        if embedder is None and min_score > 0:
+        # 运行时健康判定（账本 W2，2026-11-23）：门槛放宽看**本轮是否真
+        # 拿到 query embedding**——embedder 类型非 Null 但端点故障/冷却
+        # （embed 返回 None）时向量分量缺失，全额门槛会拒杀相关记忆。
+        # 预取一次并下传 recall_memories，避免双重 embed 调用。
+        query_embedding: list[float] | None = None
+        if embedder is not None:
+            try:
+                vectors = await embedder.embed([query or " "])
+                query_embedding = vectors[0] if vectors else None
+            except Exception:
+                query_embedding = None
+        if (embedder is None or query_embedding is None) and min_score > 0:
             # 降级关键词路径：混合分缺向量主力分量（权重 0.4），硬门槛会
             # 误杀老而准的关键词命中（如 14 天前的一条精确匹配只剩 ~0.45）
             # ——阈值放宽一半，宁可多给几条弱序结果也不静默丢相关记忆。
@@ -362,6 +373,7 @@ class MemoryService:
             agent_id=agent_id,
             query=query,
             embedder=embedder,
+            query_embedding=query_embedding,
             top_k=final_k * self._settings.memory.rerank_fetch_multiplier
             if active_reranker is not None
             else final_k,
@@ -389,6 +401,12 @@ class MemoryService:
                     reverse=True,
                 )
                 results = rescored[:final_k]
+            else:
+                # 精排降级回补（账本 W7，2026-11-23）：宽召回门槛是押注
+                # "精排会压噪音"——精排没发生就收回一半（回到只放宽一次
+                # 的水平），按混合分重滤，弱相关候选不再借宽门槛放行。
+                if min_score > 0:
+                    results = [item for item in results if item.score >= min_score * 2]
             MEMORY_METRICS.observe(
                 "rerank",
                 "ok" if scores is not None else "degraded",

@@ -12,7 +12,6 @@ provider 的 thinking 模式不支持强制 ``tool_choice``（实测 DeepSeek v4
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
@@ -31,15 +30,18 @@ _PROTOCOL_ERROR_MARKERS = (
     "does not support",
 )
 
-_JSON_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
-
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
-    """从模型输出中提取第一个 JSON 对象（容忍 ``` 围栏与前后散文）。"""
-    match = _JSON_OBJECT.search(raw)
-    if match is None:
-        raise ValueError("no JSON object found in model output")
-    parsed = json.loads(match.group(0))
+    r"""从模型输出中提取第一个 JSON 对象（容忍 ``` 围栏与前后散文）。
+
+    括号配平提取（账本 解析-04，2026-11-23）：贪婪 ``\{.*\}`` 会吃到
+    最后一个 ``}``——JSON 后带含花括号尾注时 json.loads 必失败、整轮
+    candidates=[]。core.verification 已修同款（审查 P2-9），统一复用。
+    """
+    from agent_base.core.verification import _extract_json_object as _balanced
+
+    text = _balanced(raw)
+    parsed = json.loads(text)
     if not isinstance(parsed, dict):
         raise ValueError("model output is not a JSON object")
     return parsed

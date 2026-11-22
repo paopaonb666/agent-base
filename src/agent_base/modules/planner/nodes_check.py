@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -30,6 +31,8 @@ from agent_base.modules.planner.prompts import (
 )
 from agent_base.modules.planner.state import PlanState, _cursor, _messages, _replans, _tasks
 from agent_base.modules.planner.streaming import emit_plan
+
+logger = logging.getLogger(__name__)
 
 # LangGraph 节点的统一签名：状态进、状态更新字典出。
 NodeFn = Callable[[PlanState, RunnableConfig], Awaitable[dict[str, Any]]]
@@ -80,6 +83,7 @@ def make_replan_node(ctx: ModuleContext) -> NodeFn:
         tasks = _tasks(state)
         done = [t for t in tasks if t["status"] == "done"]
         failed = [t for t in tasks if t["status"] == "failed"]
+        pending = [t for t in tasks if t["status"] == "pending"]
         goal = _last_human_text(_messages(state)) or "（未提供目标）"
         raw = str(
             (
@@ -94,6 +98,7 @@ def make_replan_node(ctx: ModuleContext) -> NodeFn:
                             f"#{t['id']} {t['goal']}：{t['summary'][:150]}" for t in failed
                         )
                         or "（无）",
+                        pending="\n".join(f"#{t['id']} {t['goal']}" for t in pending) or "（无）",
                         max_subtasks=max_subtasks,
                     ),
                     config,
@@ -102,7 +107,23 @@ def make_replan_node(ctx: ModuleContext) -> NodeFn:
         )
         fallback_goal = failed[-1]["goal"] if failed else goal
         new_tasks = _parse_tasks(raw, max_subtasks=max_subtasks, fallback_goal=fallback_goal)
-        merged = [*done, *new_tasks][:max_subtasks]
+        assert new_tasks is not None  # replan 恒给 fallback_goal，解析失败降级单任务
+        # 合并配额（账本 解析-03/11，2026-11-23）：pending 目标进 replan
+        # 输入且并入计划——此前双重丢弃（输入没有、合并 [*done, *new] 也
+        # 没有），任务 2/3 的目标无声消失；截断按新任务优先的配额执行，
+        # 被丢弃的目标 warn 记录（不再是静默消失）。
+        merged = [*done]
+        new_cut = new_tasks[: max(0, max_subtasks - len(merged))]
+        merged.extend(new_cut)
+        kept_pending = pending[: max(0, max_subtasks - len(merged))]
+        merged.extend(kept_pending)
+        dropped = [t["goal"] for t in pending[len(kept_pending) :]] + [
+            t["goal"] for t in new_tasks[len(new_cut) :]
+        ]
+        if dropped:
+            logger.warning(
+                "planner: 重规划容量截断，%d 个未执行目标未入列：%s", len(dropped), dropped
+            )
         emit_plan(merged, "replanned", detail=f"重规划为 {len(merged)} 个子任务")
         await persist_plan(ctx, config, tasks=merged, cursor=len(done), replans=_replans(state) + 1)
         return {"tasks": merged, "cursor": len(done), "replans": _replans(state) + 1}

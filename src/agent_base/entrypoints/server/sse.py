@@ -106,8 +106,11 @@ _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 _URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
 
 
-def _safe_error_text(exc: Exception) -> str:
+def _safe_error_text(exc: BaseException) -> str:
     """给客户端的错误摘要：类型名 + 消息，URL 脱敏、长度封顶。
+
+    收 BaseException（账本 流式-2）：SystemExit/KeyboardInterrupt 也走
+    error 帧，不能在观测/脱敏层就把它们拒之门外。
 
     原始 ``str(exc)`` 可能携带内部端点、文件路径等部署细节；完整堆栈
     已经带着 request_id 进了服务端日志，客户端只需要可行动的摘要。
@@ -326,13 +329,23 @@ async def _produce(
         if on_complete is not None:
             # 独立任务：随后的哨兵与 finally 取消都不影响它跑完。
             spawn_background(on_complete, name="memory-capture")
-    except Exception as exc:
-        logger.exception("sse: stream failed")
-        await queue.put(ErrorEvent(message=_safe_error_text(exc)))
+    except asyncio.CancelledError:
+        raise  # 客户端断开的正常取消语义：finally 收尾。
+    except BaseException as exc:
+        # SystemExit/KeyboardInterrupt 也给 error 帧并按取消语义收尾（账本
+        # 流式-2）：裸 except Exception 放行后客户端无 error/done 帧，且
+        # BaseException 从任务重抛会杀死事件循环。工具里 sys.exit() 可达。
+        logger.exception("sse: stream failed (base exception)")
+        # error 帧同样走 _emit 双写（账本 流式-3）：观察端点/跨实例镜像
+        # 必须能感知本轮已死，而不是戛然而止。
+        await _emit(queue, ErrorEvent(message=_safe_error_text(exc)), bus, channel)
     finally:
-        # 哨兵必须送达：队列暂时满就等消费者排空。若任务已被取消（客户端
-        # 断开），sleep 抛 CancelledError，循环随之终止。
-        while True:
+        # 哨兵送达：正常终结时消费者会排空队列。取消路径（客户端断开）
+        # 消费端已死、队列可能满——等待必须有界（账本 流式-1：此前无界
+        # 自旋，取消只投递一次，sleep 不再抛 CancelledError，循环永不
+        # 退出 → gather 不返回 → run lock 永不释放）。有界后放弃投递：
+        # 客户端已断开，丢弃哨兵无害。
+        for _ in range(120):  # ~6s 上界
             try:
                 queue.put_nowait(None)
                 break
@@ -393,3 +406,14 @@ async def _event_stream(
         await asyncio.gather(producer, heartbeat, return_exceptions=True)
         if run_lock is not None:
             run_lock.release()
+            # 无主锁清理（账本 流式-9）：_RUN_LOCKS 条目随线程数无界累积。
+            # 解锁后无等待者即回收——release 与 pop 之间无 await，单循环内
+            # 原子；等待者可能持有同一对象引用，仅在零等待时移除。
+            for key, lock in list(_RUN_LOCKS.items()):
+                if (
+                    lock is run_lock
+                    and not run_lock.locked()
+                    and not getattr(run_lock, "_waiters", None)
+                ):
+                    _RUN_LOCKS.pop(key, None)
+                    break

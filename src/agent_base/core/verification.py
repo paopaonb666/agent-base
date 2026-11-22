@@ -76,6 +76,11 @@ def _aggregate(
     score = sum(r.score for r in results) / len(results)
     if require_all_pass:
         grade = Grade.PASS if all(r.grade == Grade.PASS for r in results) else Grade.FAIL
+    elif any(r.grade == Grade.FAIL for r in results):
+        # 判官 verdict 权威（账本 解析-02，2026-11-23）：有 FAIL verdict 时
+        # 不因平均分达标判 PASS——分数与 verdict 相互独立（LLM 可能给出
+        # 高分 + FAIL），模块"宁可错杀不放水"同样适用于这个方向。
+        grade = Grade.FAIL
     elif score >= pass_threshold:
         grade = Grade.PASS
     elif score >= 0.5:

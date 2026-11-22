@@ -135,7 +135,16 @@ async def search_memory(
         )
 
     if q:
-        scored = await memory.search(user_id=user_id, agent_id=module, query=q, top_k=limit)
+        # kind 过滤前移到召回侧的折中（账本 W3，2026-11-23）：此前 top_k
+        # 截断**之后**才过滤——kind 命中会被挤出候选直接空返回。recall
+        # 链暂无 kinds 下推参数，先按 3×limit 超取再过滤截回，把"被挤出"
+        # 概率压到个位数档；后续引入下推参数即可替换。
+        scored = await memory.search(
+            user_id=user_id,
+            agent_id=module,
+            query=q,
+            top_k=limit * 3 if kind else limit,
+        )
         results = [
             {
                 "score": round(item.score, 4),
@@ -144,7 +153,7 @@ async def search_memory(
             }
             for item in scored
             if kind is None or item.record.kind == kind
-        ]
+        ][:limit]
         return {"query": q, "memories": results}
     records = await memory.list_memories(
         user_id,

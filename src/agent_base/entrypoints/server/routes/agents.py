@@ -520,8 +520,16 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
             if info.extracted_text.strip():
                 # 头部只留文件名与格式（目录 #15）：页数/字符数对模型价值
                 # 极低，逐文件 ~15 字符的注入成本白付。
+                marker = ""
+                if info.truncated and info.text_len > len(info.extracted_text):
+                    # 截断告知（账本 解析-05）：截断对模型完全静默时，模型
+                    # 会基于残缺正文自信作答。
+                    marker = (
+                        f"\n[注意：正文已截断至 {len(info.extracted_text)} 字符，"
+                        f"原始共 {info.text_len} 字符]"
+                    )
                 blocks.append(
-                    f"[附件文件：{info.filename}（{info.format}）]\n{info.extracted_text}"
+                    f"[附件文件：{info.filename}（{info.format}）]\n{info.extracted_text}{marker}"
                 )
             else:
                 note = info.warning or "无法提取文本"
@@ -602,10 +610,6 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
             if claimed.user_id != user_id:
                 raise HTTPException(status_code=404, detail=f"线程不存在：{user_thread_id}")
             claimed_fresh = preexisting is None
-            # 附件绑定（账本 C4）：认领成功后才落到本线程——失败路径不留
-            # 跨线程副作用（bind_thread 无条件覆写 thread_id）。
-            if rt.file_store is not None and effective_attachments:
-                await rt.file_store.bind_thread(effective_attachments, full_thread_id)
         if store is not None:
             # 树写临界区（ADR-013）：落 human 节点 + 推指针。Redis 在场用
             # 分布式锁，缺席退化进程内锁（本地开发 / 测试语义）。
@@ -669,6 +673,11 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
             # 摘要候选（先近后远）：冻结段的会话摘要按"当前分支最近的祖先
             # 摘要"取——分支各自的摘要独立演进。
             summary_nodes = list(reversed([node.node_id for node in ancestor_path]))
+        # 附件绑定（账本 C4 + 流式-4）：认领成功**且**树写成功后才落到本
+        # 线程——树写失败路径连绑定一并免掉，文件不会绑到幽灵线程
+        # （索引行已回滚，孤儿清理与级联删除都够不着它）。
+        if rt.file_store is not None and effective_attachments:
+            await rt.file_store.bind_thread(effective_attachments, full_thread_id)
         messages_input.append(human_message)
         # 会话索引原子认领已前移到树写入之前（见上方：属主权威行先落定，
         # 树写入只发生在认领成功的路径上——审查 P1-1 的顺序修复）。

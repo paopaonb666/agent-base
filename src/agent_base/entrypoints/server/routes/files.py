@@ -82,7 +82,10 @@ async def upload_file(
     data = b"".join(chunks)
     if not data:
         raise HTTPException(status_code=400, detail="上传文件为空")
-    suffix = (file.filename or "").rsplit(".", 1)[-1].lower()
+    # 文件名 255 上限（账本 流式-8）：MySQL strict mode 对超长 filename
+    # 直接 500，memory/sqlite 无限制——三后端同一上限在上传入口收口。
+    filename = (file.filename or "")[:255]
+    suffix = filename.rsplit(".", 1)[-1].lower()
     if suffix in IMAGE_EXTENSIONS:
         # 图片：不走文本解析，按 magic bytes 校验后整字节入库，
         # invoke 时以多模态 content blocks 注入 vision 模型。
@@ -96,7 +99,7 @@ async def upload_file(
             )
         info = UploadedFileInfo(
             file_id=uuid.uuid4().hex[:12],
-            filename=file.filename or "",
+            filename=filename,
             format=mime.split("/", 1)[1],
             pages=None,
             paragraphs=None,
@@ -110,7 +113,7 @@ async def upload_file(
         spawn_background(file_store.purge_orphans(), name="purge-orphans")
         return info.meta()
     try:
-        doc = parse_document(data, filename=file.filename or "")
+        doc = parse_document(data, filename=filename)
     except DocumentParseError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     # 空提取文本（扫描件/纯图片 PDF）不是错误，但要显式告知前端。
@@ -119,7 +122,7 @@ async def upload_file(
         warning = "未能从文件中提取到文本：可能是扫描件或纯图片 PDF"
     info = UploadedFileInfo(
         file_id=uuid.uuid4().hex[:12],
-        filename=file.filename or "",
+        filename=filename,
         format=doc.format,
         pages=doc.pages,
         paragraphs=doc.paragraphs,

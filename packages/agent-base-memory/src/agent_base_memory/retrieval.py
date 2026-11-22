@@ -79,6 +79,9 @@ def tokenize(text: str) -> list[str]:
         if len(run) == 1:
             tokens.append(run)
             continue
+        # doc 侧只发二元组（W9 修正记录，2026-11-23：首版实现曾为多字
+        # run 追加单字 token——高频字（的/户）在 BM25 里全面误配，噪音
+        # 过滤被摧毁；单字查询改由 _hybrid_scores 的子串旁路承担）。
         tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
     return tokens
 
@@ -229,6 +232,15 @@ def _hybrid_scores(
     """
     w = weights or _WEIGHTS
     bm25_raw = _BM25_CACHE.scores(texts, tokenize(query))
+    # 单字中文查询的旁路（账本 W9，2026-11-23）：单字与 doc 二元组 token
+    # 零交集——BM25 恒 0 时按原文子串命中给有界加分（0.5/字）。doc 侧
+    # 不发单字 token：高频字会摧毁 BM25 的噪音甄别（首版过修实测）。
+    singles = [ch for ch in dict.fromkeys(tokenize(query)) if len(ch) == 1 and "一" <= ch <= "鿿"]
+    if singles and not any(bm25_raw):
+        bm25_raw = [
+            score + 0.5 * sum(1 for ch in singles if ch in text)
+            for score, text in zip(bm25_raw, texts, strict=True)
+        ]
     bm25_max = max(bm25_raw, default=0.0)
     results: list[tuple[float, dict[str, float]]] = []
     for i, keyword_raw in enumerate(bm25_raw):
@@ -329,6 +341,7 @@ async def recall_memories(
     now: float | None = None,
     min_score: float = 0.0,
     weights: Mapping[str, float] | None = None,
+    query_embedding: list[float] | None = None,
 ) -> list[ScoredMemory]:
     """一次完整召回：取候选 → TTL 过滤 → 混合打分 → top-k + 访问记账。"""
     # 容量契约（H2）：候选集上限与 store 的列表上限一致。达到上限说明
@@ -349,11 +362,14 @@ async def recall_memories(
     records = [record for record in records if not record.memory_id.startswith(PROFILE_ID_PREFIX)]
     if not records:
         return []
-    query_embedding: list[float] | None = None
-    if embedder is not None:
+    precomputed = query_embedding
+    if precomputed is None and embedder is not None:
+        # 调用方（service.search）已预取 embedding 时直接复用（W2）——
+        # 避免同一查询双重 embed 调用。
         vectors = await embedder.embed([query])
         if vectors:
-            query_embedding = vectors[0]
+            precomputed = vectors[0]
+    query_embedding = precomputed
     scored = score_memories(
         records,
         query,

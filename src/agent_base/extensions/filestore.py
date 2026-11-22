@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from dataclasses import dataclass, field, replace
@@ -146,8 +147,14 @@ class MemoryUploadedFileStore:
 
     async def bind_thread(self, file_ids: list[str], thread_id: str) -> None:
         for fid in file_ids:
-            if fid in self._files:
-                self._files[fid] = replace(self._files[fid], thread_id=thread_id)
+            info = self._files.get(fid)
+            if info is None:
+                continue
+            if info.thread_id not in ("", thread_id):
+                # 已被其他线程绑定（账本 流式-5）：不覆写——覆写会让"删新
+                # 线程级联删掉仍被旧线程引用的文件"。
+                continue
+            self._files[fid] = replace(info, thread_id=thread_id)
 
     async def list_for_user(
         self, user_id: str, *, module: str | None = None, limit: int = 200
@@ -205,6 +212,12 @@ class SqliteUploadedFileStore:
 
     @staticmethod
     def _to_info(row: Any) -> UploadedFileInfo:
+        # created_at 从行内还原（账本 流式-7）：此前 SELECT 缺列，落到
+        # default_factory=time.time——"上传时间"漂移成本次查询时刻。
+        created_at = time.time()
+        if row[13] is not None:
+            with contextlib.suppress(ValueError):
+                created_at = datetime.fromisoformat(str(row[13])).timestamp()
         return UploadedFileInfo(
             file_id=row[0],
             thread_id=row[1],
@@ -219,6 +232,7 @@ class SqliteUploadedFileStore:
             warning=row[10],
             extracted_text=row[11] or "",
             content=bytes(row[12]) if row[12] is not None else b"",
+            created_at=created_at,
         )
 
     async def save(self, info: UploadedFileInfo) -> None:
@@ -250,7 +264,7 @@ class SqliteUploadedFileStore:
         placeholders = ",".join("?" for _ in file_ids)
         rows = await self._conn.execute_fetchall(
             f"SELECT file_id, thread_id, module, user_id, filename, format, pages,"
-            f" paragraphs, truncated, text_len, warning, extracted_text, content"
+            f" paragraphs, truncated, text_len, warning, extracted_text, content, created_at"
             f" FROM uploaded_files WHERE file_id IN ({placeholders})",
             file_ids,
         )
@@ -260,9 +274,12 @@ class SqliteUploadedFileStore:
 
     async def bind_thread(self, file_ids: list[str], thread_id: str) -> None:
         placeholders = ",".join("?" for _ in file_ids)
+        # 只绑定无主或本线程的文件（账本 流式-5）：已被其他线程绑定的
+        # 不覆写，防止跨线程级联删除。
         await self._conn.execute(
-            f"UPDATE uploaded_files SET thread_id = ? WHERE file_id IN ({placeholders})",
-            [thread_id, *file_ids],
+            f"UPDATE uploaded_files SET thread_id = ? WHERE file_id IN ({placeholders})"
+            " AND (thread_id = '' OR thread_id = ?)",
+            [thread_id, *file_ids, thread_id],
         )
         await self._conn.commit()
 
@@ -293,7 +310,7 @@ class SqliteUploadedFileStore:
     ) -> list[UploadedFileInfo]:
         sql = (
             "SELECT file_id, thread_id, module, user_id, filename, format, pages,"
-            " paragraphs, truncated, text_len, warning, extracted_text, content"
+            " paragraphs, truncated, text_len, warning, extracted_text, content, created_at"
             " FROM uploaded_files WHERE user_id = ?"
         )
         params: list[Any] = [user_id]

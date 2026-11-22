@@ -113,6 +113,10 @@ class LlmSettings(BaseModel):
     api_key: SecretStr = SecretStr("")
     base_url: str = "https://api.deepseek.com/v1"
     model: str = "deepseek-chat"
+    # 单请求挂钟上界（账本 X5，2026-11-22）：SDK 默认 read=600s，经
+    # ResilientLLM 包装最坏 3×600s。300s 足够长输出；SDK 内部重试已在
+    # build_llm 关闭（X2），超时不叠加。
+    request_timeout_seconds: float = 300.0
 
     @field_validator("provider")
     @classmethod
@@ -121,6 +125,13 @@ class LlmSettings(BaseModel):
             raise ValueError(
                 f"unknown LLM_PROVIDER {value!r}; expected one of {sorted(KNOWN_PROVIDERS)}"
             )
+        return value
+
+    @field_validator("request_timeout_seconds")
+    @classmethod
+    def _validate_request_timeout(cls, value: float) -> float:
+        if not (value > 0) or not math.isfinite(value):
+            raise ValueError("LLM_REQUEST_TIMEOUT_SECONDS must be finite and > 0")
         return value
 
     @model_validator(mode="after")
