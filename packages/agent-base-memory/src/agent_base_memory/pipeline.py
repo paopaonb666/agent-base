@@ -571,6 +571,7 @@ class MemoryPipeline:
                     prior_text = thread_fallback.summary
                     prior_covered = thread_fallback.covered_message_count or 0
                     prior_found = True
+            drifted = False
             if covered_msgs and prior_covered > len(covered_msgs):
                 # 口径漂移（账本 W4，2026-11-23）：基线比当前分支还长——
                 # 消息被回退/重写，旧摘要描述的段落已不在本支。重置基线
@@ -578,9 +579,13 @@ class MemoryPipeline:
                 # 停摆且过时内容持续注入）。
                 prior_covered = 0
                 prior_text = ""
+                drifted = True
             if covered_msgs is not None and prior_found:
                 if (
-                    len(covered_msgs) - prior_covered
+                    not drifted  # 漂移重置无条件重摘（终审-7）：门槛只管增量
+                    # 路径——回退后消息数低于门槛时若仍走门槛，covered=12
+                    # 的过时摘要会原样保留并继续注入，正是要消除的形态。
+                    and len(covered_msgs) - prior_covered
                     < self._settings.memory.summary_min_new_messages
                 ):
                     return False  # 增量门槛（目录 #77）：新料不足，跳过重复计算
@@ -624,12 +629,18 @@ class MemoryPipeline:
         prior_summary = await store.get_summary(user_id, thread_id)
         prior_covered = prior_summary.covered_message_count or 0 if prior_summary else 0
         prior_stale = False
+        drifted = False
         if covered_msgs and prior_covered > len(covered_msgs):
             # 口径漂移（账本 W4）：重置基线并判旧摘要失效，全量重摘。
             prior_covered = 0
             prior_stale = True
+            drifted = True
         if covered_msgs is not None and prior_summary is not None:
-            if len(covered_msgs) - prior_covered < self._settings.memory.summary_min_new_messages:
+            if (
+                not drifted  # 漂移重置无条件重摘（终审-7）：门槛只管增量路径
+                and len(covered_msgs) - prior_covered
+                < self._settings.memory.summary_min_new_messages
+            ):
                 return False  # 增量门槛（目录 #77）：新料不足，跳过重复计算
             transcript = render_transcript(
                 covered_msgs[prior_covered:],

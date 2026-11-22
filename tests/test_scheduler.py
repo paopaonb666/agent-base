@@ -248,3 +248,24 @@ def test_health_no_scheduler_component_when_disabled() -> None:
     with _client() as client:
         health = client.get("/health").json()
     assert "scheduler" not in health["components"]
+
+
+async def test_trigger_is_mutex_per_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    """S6（终审-5）：同一任务重入触发必须互斥——慢执行中第二次 trigger
+    被跳过，_execute 只跑一份。"""
+    rt = _runtime()
+    sched = Scheduler(
+        rt,
+        [SchedulerJob(name="mutex1", type="counting", schedule={"every_seconds": 3600}, params={})],
+    )
+    calls: list[int] = []
+
+    async def _slow_execute(state: object) -> None:
+        calls.append(1)
+        await asyncio.sleep(0.3)
+
+    monkeypatch.setattr(sched, "_execute", _slow_execute)
+    assert sched.trigger("mutex1") is True
+    assert sched.trigger("mutex1") is True  # 上一轮仍在跑：跳过
+    await asyncio.sleep(0.5)
+    assert len(calls) == 1, f"同任务重入并发执行（S6）：{len(calls)} 份"

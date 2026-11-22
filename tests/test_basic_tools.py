@@ -16,7 +16,10 @@ def test_current_time_default_is_local_with_tz_name() -> None:
 
 
 def test_current_time_utc() -> None:
+    """UTC 分支真按 UTC 求值（账本 P01/终审-6）：naive 本地钟面贴 UTC
+    标签的旧行为在本锁下必红——本地时区偏移不是 +00:00。"""
     rendered = current_time.invoke({"tz": "UTC"})
+    assert "+00:00" in rendered, f"UTC 分支仍返回本地钟面（P01）：{rendered}"
     assert rendered.endswith("(UTC)")
 
 
@@ -54,6 +57,14 @@ def test_calculator_evaluates(expression: str, expected: str) -> None:
 def test_calculator_rejects_division_by_zero() -> None:
     with pytest.raises(ValueError, match="除数为零"):
         calculator.invoke({"expression": "1 / 0"})
+
+
+def test_calculator_rejects_floordiv_mod_zero() -> None:
+    """整除/取模除零同口径（账本 P12/终审-6）：不得裸抛 ZeroDivisionError。"""
+    with pytest.raises(ValueError, match="除数为零"):
+        calculator.invoke({"expression": "5 // 0"})
+    with pytest.raises(ValueError, match="除数为零"):
+        calculator.invoke({"expression": "5 % 0"})
 
 
 def test_calculator_rejects_syntax_error() -> None:

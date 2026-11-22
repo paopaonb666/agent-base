@@ -382,10 +382,12 @@ class MemoryService:
             min_score=min_score,
             weights=self._hybrid_weights(),
         )
+        reranked = False
         if active_reranker is not None and len(results) > 1:
             rerank_started = time.perf_counter()
             scores = await active_reranker.rerank(query, [item.record.content for item in results])
             if scores is not None:
+                reranked = True
                 rescored: list[ScoredMemory] = []
                 for item, rerank_score in zip(results, scores, strict=True):
                     components = dict(item.components)
@@ -401,17 +403,16 @@ class MemoryService:
                     reverse=True,
                 )
                 results = rescored[:final_k]
-            else:
-                # 精排降级回补（账本 W7，2026-11-23）：宽召回门槛是押注
-                # "精排会压噪音"——精排没发生就收回一半（回到只放宽一次
-                # 的水平），按混合分重滤，弱相关候选不再借宽门槛放行。
-                if min_score > 0:
-                    results = [item for item in results if item.score >= min_score * 2]
             MEMORY_METRICS.observe(
                 "rerank",
                 "ok" if scores is not None else "degraded",
                 time.perf_counter() - rerank_started,
             )
+        if active_reranker is not None and not reranked and min_score > 0:
+            # 精排降级回补（账本 W7/终审-8，2026-11-23）：宽召回门槛是押注
+            # "精排会压噪音"——精排没发生（降级返回 None，或候选数 ≤1 根本
+            # 没进精排）就收回一半（回到只放宽一次的水平），按混合分重滤。
+            results = [item for item in results if item.score >= min_score * 2]
         if active_reranker is not None and len(results) > final_k:
             # 精排降级（None）或候选数不足触发精排：按混合分原序截回 top_k。
             results = results[:final_k]

@@ -204,6 +204,11 @@ def _extract_json_object(content: str) -> str:
     raise ValueError("响应中的 JSON 对象未闭合")
 
 
+# 公开别名（终审-15）：miner/structured 跨模块复用走公开名——下划线私有
+# 函数没有正式契约，重构即碎。
+extract_json_object = _extract_json_object
+
+
 _JUDGE_PROMPT = """你是一个输出质量评审专家。请依据下列标准评估给定输出的质量：
 
 {rubric}

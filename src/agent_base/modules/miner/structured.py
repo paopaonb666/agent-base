@@ -38,7 +38,7 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     最后一个 ``}``——JSON 后带含花括号尾注时 json.loads 必失败、整轮
     candidates=[]。core.verification 已修同款（审查 P2-9），统一复用。
     """
-    from agent_base.core.verification import _extract_json_object as _balanced
+    from agent_base.core.verification import extract_json_object as _balanced
 
     text = _balanced(raw)
     parsed = json.loads(text)

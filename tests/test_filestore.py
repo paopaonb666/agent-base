@@ -237,3 +237,17 @@ async def test_list_for_user_scopes_and_order() -> None:
         assert [r.file_id for r in rows] == ["a3", "a2", "a1"]
     finally:
         await sqlite_store.aclose()
+
+
+def test_mysql_bind_thread_no_overwrite_guard() -> None:
+    """S5（终审-4）：MySQL 后端 bind_thread 必须带防覆写守卫——与
+    Memory/Sqlite 后端同口径（已被其他线程绑定的不覆写）。无 MySQL 服务
+    的环境下以 SQL 形态锁行为。"""
+    import inspect
+
+    from agent_base.extensions.filestore import MysqlUploadedFileStore
+
+    source = inspect.getsource(MysqlUploadedFileStore.bind_thread)
+    assert "thread_id = '' OR thread_id = %s" in source, (
+        "MySQL bind_thread 无防覆写守卫（S5 在 MySQL 后端复发）"
+    )

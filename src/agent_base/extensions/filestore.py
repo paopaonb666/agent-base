@@ -421,9 +421,12 @@ class MysqlUploadedFileStore:
         try:
             async with conn.cursor() as cur:
                 placeholders = ",".join("%s" for _ in file_ids)
+                # 只绑定无主或本线程的文件（账本 S5/终审-4）：与 Memory/
+                # Sqlite 后端同口径——已被其他线程绑定的不覆写。
                 await cur.execute(
-                    f"UPDATE uploaded_files SET thread_id = %s WHERE file_id IN ({placeholders})",
-                    [thread_id, *file_ids],
+                    f"UPDATE uploaded_files SET thread_id = %s WHERE file_id IN ({placeholders})"
+                    " AND (thread_id = '' OR thread_id = %s)",
+                    [thread_id, *file_ids, thread_id],
                 )
         finally:
             conn.close()

@@ -37,7 +37,7 @@ from agent_base.core.tool_resilience import (
 )
 from agent_base.core.tools import build_tool_pool
 from agent_base.entrypoints.server import create_app
-from agent_base.extensions.metrics import LlmMetrics
+from agent_base.extensions.metrics import TOOL_METRICS, LlmMetrics
 from agent_base.modules.chat.module import ChatModule
 from fakes import ScriptedChatModel
 
@@ -126,6 +126,15 @@ def test_nested_interrupt_not_swallowed_by_gate_executor() -> None:
         assert not any("tool execution failed" in d for d in deltas), (
             f"嵌套 interrupt 被吞成错误 ToolMessage：{deltas}"
         )
+        # 正向锚定（终审-10）：工具内的 interrupt 让图在工具轮暂停——
+        # 模型未被再次调用（"已执行"收尾 delta 不存在），流以 done 收口。
+        # （sse 对非门形态的嵌套载荷记日志丢弃，见账本观察项。）旧吞没
+        # 行为下工具产出错误 ToolMessage → 模型被调用 → "已执行"出现，
+        # 本断言红。
+        assert not any("已执行" in d for d in deltas), (
+            "嵌套 interrupt 被吞后图继续跑完（正向锚定失败）"
+        )
+        assert events[-1]["event"] == "done", f"流未正常收口：{events[-1]}"
 
 
 # ── X2/X5/X7：build_llm 客户端参数 ────────────────────────────────────
@@ -292,12 +301,31 @@ class _FakeModule:
         return self._tools
 
 
-def test_cancelled_tool_metrics_distinct_status() -> None:
-    """X3 附属：取消在指标/审计里是 cancelled，不是 ok。"""
-    # 覆盖在 async 版本中通过 _track 的 outcome 传递；此处锁字符串契约。
-    from agent_base.core.tools import _TimeoutTool  # noqa: F401  确认可导入
+async def test_cancelled_tool_metrics_distinct_status() -> None:
+    """X3 附属（终审-1 重写）：取消在指标里是独立 cancelled 计数，不是 ok。"""
 
-    assert "cancelled" not in ("ok", "error", "timeout", "blocked")
+    @tool
+    async def hanging_metrics() -> str:
+        """挂到被取消（指标面专属工具名，避免全局计数串扰）。"""
+        await asyncio.sleep(30)
+        return "never"
+
+    pool = build_tool_pool({"m": _FakeModule("m", [hanging_metrics])}, timeout=10)
+    before = TOOL_METRICS.render_tool_metrics()
+    wrapped = pool[0]
+    task = asyncio.create_task(wrapped.ainvoke({}))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    after = TOOL_METRICS.render_tool_metrics()
+    assert 'tool="hanging_metrics",outcome="cancelled"' in after, (
+        f"取消未以独立 cancelled 状态入指标（终审-1）：{after}"
+    )
+    assert 'tool="hanging_metrics",outcome="ok"' not in after.replace(
+        'tool="hanging_metrics",outcome="cancelled"', ""
+    ), "取消被记成 ok（终审-1）"
+    _ = before
 
 
 # ── X9：fast 工具轮取消语义声明 ───────────────────────────────────────

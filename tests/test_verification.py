@@ -259,3 +259,15 @@ async def test_llm_judge_in_loop_end_to_end() -> None:
     outcome = await loop.run("写总结", agent)
     assert outcome.grade == Grade.PASS
     assert outcome.attempts == 2
+
+
+def test_aggregate_fail_verdict_vetoes_high_score() -> None:
+    """P02（终审-5）：判官 verdict 权威——FAIL 不因平均分达标判 PASS。"""
+    from agent_base.core.verification import Grade, GradingResult, _aggregate
+
+    results = [
+        GradingResult(grade=Grade.FAIL, score=0.9, feedback="有硬伤"),
+        GradingResult(grade=Grade.PASS, score=0.95, feedback=""),
+    ]
+    aggregated = _aggregate(results, pass_threshold=0.8, require_all_pass=False)
+    assert aggregated.grade == Grade.FAIL, f"FAIL verdict 被 {aggregated.grade} 放行（P02）"

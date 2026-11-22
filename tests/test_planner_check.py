@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from agent_base.core.config import Settings
@@ -132,3 +133,49 @@ async def test_synthesize_sends_only_plan_and_goal() -> None:
     assert "你是执行总结者" in str(received[0].content)
     tail = str(received[-1].content)
     assert "子任务结论" in tail and "原始用户目标" in tail
+
+
+async def test_replan_keeps_pending_goals() -> None:
+    """P03（终审-5）：pending 目标进 replan 输入且并入计划——不得双重丢弃。"""
+    model = ScriptedChatModel([AIMessage(content='[{"id": 1, "goal": "重试失败项"}]')])
+    node = make_replan_node(_ctx(model))
+    tasks = [
+        _task(id=1, status="done", goal="已完成"),
+        _task(id=2, status="failed", goal="失败项", summary="工具轮数耗尽"),
+        _task(id=3, status="pending", goal="尚未开始的目标"),
+    ]
+    result = await node(_state(tasks, cursor=1), {"configurable": {}})
+    goals = [t["goal"] for t in result["tasks"]]
+    assert "尚未开始的目标" in goals, f"pending 目标被双重丢弃（P03）：{goals}"
+    # replan 输入（模型收到的 prompt）必须包含 pending 段。
+    prompt_text = str(model.received[0][-1].content if model.received else "")
+    assert "尚未开始的目标" in prompt_text, "pending 目标未进 replan 输入（P03）"
+
+
+async def test_replan_quota_truncation_prefers_new_and_warns(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """P11（终审-5）：done=4、max=5 时新任务只入 1 条——被截断的 pending/
+    new 目标必须 warn 记录（不再静默消失）。"""
+    import logging
+
+    model = ScriptedChatModel(
+        [AIMessage(content='[{"id": 1, "goal": "新任务A"}, {"id": 2, "goal": "新任务B"}]')]
+    )
+    node = make_replan_node(_ctx(model, planner_max_subtasks=5))
+    tasks = [
+        _task(id=1, status="done", goal="完成一"),
+        _task(id=2, status="done", goal="完成二"),
+        _task(id=3, status="done", goal="完成三"),
+        _task(id=4, status="done", goal="完成四"),
+        _task(id=5, status="pending", goal="待办一"),
+    ]
+    with caplog.at_level(logging.WARNING, logger="agent_base.modules.planner.nodes_check"):
+        result = await node(_state(tasks, cursor=4), {"configurable": {}})
+    goals = [t["goal"] for t in result["tasks"]]
+    assert len(goals) <= 5
+    assert "新任务A" in goals  # 新任务优先入列（终审-5 的配额方向）
+    assert "新任务B" not in goals  # 超配额被截
+    assert any("截断" in r.message for r in caplog.records), (
+        "被截断目标未 warn 记录（P11）：静默消失回归"
+    )

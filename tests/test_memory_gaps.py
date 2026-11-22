@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from agent_base.core.config import Settings
@@ -28,7 +29,7 @@ from fakes import HashEmbedding, ScriptedChatModel
 def _settings(**overrides: object) -> Settings:
     defaults: dict[str, object] = {"llm_api_key": "sk-test"}
     defaults.update(overrides)
-    return Settings(_env_file=None, **overrides)
+    return Settings(_env_file=None, **defaults)
 
 
 class _BrokenEmbedder(HashEmbedding):
@@ -129,20 +130,38 @@ async def test_runtime_broken_embedder_relaxes_min_score() -> None:
 # ── W7：精排降级回补门槛 ──────────────────────────────────────────────
 
 
-async def test_rerank_degradation_compensates_min_score() -> None:
-    """W7：精排降级（返回 None）当轮回补一半门槛。"""
+async def test_rerank_degradation_compensates_min_score(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W7（终审-2 重写）：精排降级当轮回补门槛（撤销精排减半——回补线
+    = min_score × 2）。monkeypatch recall_memories 给出受控分数（0.4/0.6，
+    回补线 0.5），避免靠构造真实混合分落区间。"""
+    import agent_base_memory.service as service_module
+    from agent_base_memory.retrieval import ScoredMemory
+
     service = _service()
-    await service.add_memory(user_id="alice", agent_id="chat", content="用户喜欢喝茶")
-    # 非空 reranker + 运行时降级 → 宽门槛 0.125，回补后 0.25。
+    record = await service.add_memory(user_id="alice", agent_id="chat", content="用户喜欢喝茶")
+
+    async def _controlled_recall(*args: Any, **kwargs: Any) -> list[ScoredMemory]:
+        # 模拟 recall 阶段输出的两条候选：宽门槛 0.125 下双双通过；回补
+        # 线 = min_score × 2 = 0.5（撤销精排减半）——0.4 被滤，0.6 保留。
+        return [
+            ScoredMemory(record=record, score=0.4, components={"keyword": 0.5}),
+            ScoredMemory(record=record, score=0.6, components={"keyword": 0.7}),
+        ]
+
+    monkeypatch.setattr(service_module, "recall_memories", _controlled_recall)
     failing = MemoryService(
         store=service.store,
         embedder=HashEmbedding(),
         settings=_settings(),
         reranker=_FailingReranker(),
     )
-    hits = await failing.search(user_id="alice", agent_id="chat", query="完全无关的查询内容")
-    floor = _settings().memory.recall_min_score / 2
-    assert all(item.score >= floor for item in hits), "降级当轮未回补门槛（W7）"
+    hits = await failing.search(user_id="alice", agent_id="chat", query="无关查询占位词")
+    scores = [item.score for item in hits]
+    assert scores == [pytest.approx(0.6)], (
+        f"精排降级当轮未回补门槛（W7）：0.4 弱相关候选被放行 → {scores}"
+    )
 
 
 # ── W5/W6：批量整合 ──────────────────────────────────────────────────
@@ -190,7 +209,7 @@ async def test_consolidate_adds_deduped_against_fresh_store() -> None:
     model._queue = [AIMessage(content='[{"index": 0, "op": "ADD"}, {"index": 1, "op": "ADD"}]')]
     await pipeline.consolidate_batch(candidates, user_id="alice", agent_id="chat", thread_id="t4")
     memories = await service.store.list_memories("alice", agent_id="chat", limit=100)
-    assert len(memories) <= 1, f"同轮相近候选双双落库（W6）：{[m.content for m in memories]}"
+    assert len(memories) == 1, f"同轮相近候选双双落库（W6）：{[m.content for m in memories]}"
 
 
 # ── W8：重摄取 embed 失败保留旧分块 ───────────────────────────────────
