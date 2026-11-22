@@ -16,7 +16,7 @@ class ThreadIndexRepo(Protocol):
     向任意用户返回全库线程列表。
     """
 
-    async def upsert_thread_index(self, entry: ThreadIndex) -> None:  # noqa: D102 — 见下
+    async def upsert_thread_index(self, entry: ThreadIndex) -> None:
         """.. deprecated:: invoke 的属主写入走 ``claim_thread_index`` 原子
         认领（get→upsert 的两步形态在预检与写入之间有属主翻转窗口）。
         保留协议面仅为存量实现/测试兼容——新代码不得调用，退回本方法

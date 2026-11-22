@@ -45,6 +45,26 @@ ATTACHMENT_CONTEXT_PREFIX = "以下是用户上传的附件内容"
 _CJK_TOKEN_PER_CHAR = 0.6
 _ASCII_TOKEN_PER_CHAR = 0.25
 
+# CJK 判定区段（0.6 中文系数）：统一表意文字及其扩展/兼容区、CJK 标点、
+# 日文假名、韩文音节、全角形式。此前只认 U+4E00-9FFF——中文标点（，。）
+# 与全角字符按 ASCII 0.25 计，标点在中文文本中占比可观，系统性低估
+# 违背"宁大勿小"（账本 C2，2026-11-22）。
+_CJK_RANGES: tuple[tuple[int, int], ...] = (
+    (0x3000, 0x303F),  # CJK 标点符号（，。、《》）
+    (0x3040, 0x30FF),  # 日文假名
+    (0x3400, 0x4DBF),  # CJK 扩展 A
+    (0x4E00, 0x9FFF),  # CJK 统一表意文字
+    (0xAC00, 0xD7A3),  # 韩文音节
+    (0xF900, 0xFAFF),  # CJK 兼容表意文字
+    (0xFF00, 0xFFEF),  # 全角形式（！？ＡＢ１２）
+)
+
+
+def _is_cjk_char(ch: str) -> bool:
+    code = ord(ch)
+    return any(lo <= code <= hi for lo, hi in _CJK_RANGES)
+
+
 # 旧工具结果折叠（目录 #32）：最近 N 个工具轮的结果保持原样，更早的
 # ToolMessage 内容替换为占位——同一任务内每次往返重发全部历史工具
 # 结果（web_fetch 20k 正文级）是工具重会话的最大单项。占位是**新副本**
@@ -91,7 +111,7 @@ def estimate_tokens(text: str, *, ascii_per_char: float = _ASCII_TOKEN_PER_CHAR)
     """
     if not text:
         return 0
-    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    cjk = sum(1 for ch in text if _is_cjk_char(ch))
     return int(cjk * _CJK_TOKEN_PER_CHAR + (len(text) - cjk) * ascii_per_char)
 
 
@@ -226,12 +246,23 @@ def build_model_input(messages: list[Any], *, max_tokens: int) -> list[Any]:
     injection_floor = (
         min(injection_kept_positions) if injection_kept_positions else len(kept_indices)
     )
-    while (
-        cut > 0
-        and cut < injection_floor
-        and getattr(messages[kept_indices[cut]], "type", "") != "human"
-    ):
-        cut += 1
+    # 轮对齐只在"下一条真实 human 存在"时进行——原实现无目标时一路推进到
+    # 注入区起点/结尾：切点越过最后一条 human 的会话（修剪已丢光头部 human，
+    # 或 planner produced 这种纯 AI+Tool 序列）会把 kept 丢到只剩一条甚至
+    # 推过结尾，令 step 3 的 kept_indices[cut] 越界 IndexError（账本 C1，
+    # 2026-11-22：聊天工具超重轮与 planner produced 均可复现）。上限
+    # len(kept_indices)-1 与"至少保留最后一条"的保底对齐。
+    next_human = next(
+        (
+            position
+            for position in range(cut, len(kept_indices))
+            if getattr(messages[kept_indices[position]], "type", "") == "human"
+        ),
+        None,
+    )
+    if cut > 0 and next_human is not None:
+        aligned = min(injection_floor, next_human, len(kept_indices) - 1)
+        cut = max(cut, aligned)
 
     # 3) 修剪边界安全：起点不得是 ToolMessage——它的 AIMessage(tool_calls)
     #    已被裁掉，输入会以孤儿 tool 消息开头，上游（DeepSeek/OpenAI）以

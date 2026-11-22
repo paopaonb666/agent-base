@@ -162,9 +162,7 @@ class HmacHeaderAuth:
                 if not claimed:
                     raise HTTPException(status_code=401, detail="X-User-Nonce 已使用：重放被拒绝")
                 return
-        self._note_local_replay(
-            f"{user_id}\x00{nonce}", expires_at=time.time() + 2 * window
-        )
+        self._note_local_replay(f"{user_id}\x00{nonce}", expires_at=time.time() + 2 * window)
 
     def _note_local_replay(self, nonce: str, *, expires_at: float) -> None:
         """进程内 LRU 口径（单进程部署 / Redis 故障回退）。

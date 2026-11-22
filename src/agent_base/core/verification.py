@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -198,6 +197,7 @@ def _extract_json_object(content: str) -> str:
             if depth == 0:
                 return content[start : i + 1]
     raise ValueError("响应中的 JSON 对象未闭合")
+
 
 _JUDGE_PROMPT = """你是一个输出质量评审专家。请依据下列标准评估给定输出的质量：
 

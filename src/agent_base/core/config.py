@@ -25,6 +25,7 @@ pydantic-settings 把环境变量（大小写不敏感）映射到这些字段�
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Annotated, Any
 
@@ -122,6 +123,18 @@ class LlmSettings(BaseModel):
             )
         return value
 
+    @model_validator(mode="after")
+    def _validate_provider_base_url(self) -> LlmSettings:
+        # 交叉校验（账本 F9，2026-11-22）：provider 换了但 base_url 仍是
+        # deepseek 默认——智谱 key 打 deepseek 端点直到首次调用才 401，
+        # 违背本模块 B5"每个可能出错的字段都在启动时校验"。
+        if self.provider != "deepseek" and self.base_url == "https://api.deepseek.com/v1":
+            raise ValueError(
+                f"LLM_PROVIDER={self.provider!r} requires an explicit LLM_BASE_URL "
+                "(default base_url belongs to deepseek)"
+            )
+        return self
+
 
 class LlmFastSettings(BaseModel):
     """LLM 快速档配置节：env 前缀 ``LLM_FAST_``（免费/低价模型吃批量任务）。
@@ -162,6 +175,16 @@ class CheckpointerSettings(BaseModel):
     # 重启可恢复；memory 仅在显式选择时使用（什么都不持久化）。
     backend: str = "sqlite"
     sqlite_path: str = "./agent_base_state.db"
+
+    @field_validator("sqlite_path")
+    @classmethod
+    def _validate_sqlite_path(cls, value: str) -> str:
+        # 空串让 aiosqlite.connect("") 打开一次性私有临时库，而
+        # Path("") == Path(".") 还能让可写预检通过——"重启可恢复"承诺
+        # 静默落空（账本 F5，2026-11-22）。空值启动期报错。
+        if not value.strip():
+            raise ValueError("CHECKPOINTER_SQLITE_PATH must not be empty")
+        return value
 
     # MySQL 后端连接参数（仅当 CHECKPOINTER_BACKEND=mysql 时生效）。
     # 要求 MySQL >= 8.0.19（或 MariaDB >= 10.7.1）。
@@ -224,8 +247,10 @@ class RedisSettings(BaseModel):
     @field_validator("socket_timeout_seconds", "lock_acquire_timeout_seconds")
     @classmethod
     def _validate_positive_seconds(cls, value: float, info: ValidationInfo) -> float:
-        if value <= 0:
-            raise ValueError(f"{(info.field_name or 'value').upper()} must be > 0, got {value}")
+        # inf 一并拒绝（账本 F4）：治理路径的 Redis 超时被配置成"永不超时"
+        # 等于预算门失效。
+        if value <= 0 or not math.isfinite(value):
+            raise ValueError(f"{(info.field_name or 'value').upper()} must be finite and > 0")
         return value
 
     @field_validator("pool_max_connections", "lock_ttl_seconds", "snapshot_ttl_seconds")
@@ -308,9 +333,10 @@ class ToolkitSettings(BaseModel):
     @classmethod
     def _validate_timeout(cls, value: float) -> float:
         # 非正数会让工具池立即超时，等于静默禁用所有工具；NaN 的所有
-        # 比较都是 False，必须用 not (value > 0) 一并拒绝。
-        if not (value > 0):
-            raise ValueError(f"TOOL_TIMEOUT_SECONDS must be > 0, got {value}")
+        # 比较都是 False，必须用 not (value > 0) 一并拒绝；inf 会把挂钟
+        # 预算配置成"永不超时"（账本 F4，2026-11-22）——同样拒绝。
+        if not (value > 0) or not math.isfinite(value):
+            raise ValueError(f"TOOL_TIMEOUT_SECONDS must be finite and > 0, got {value}")
         return value
 
     # -- 韧性层（ADR-009）-------------------------------------------------
@@ -436,8 +462,8 @@ class ToolkitSettings(BaseModel):
     )
     @classmethod
     def _validate_positive_duration(cls, value: float, info: ValidationInfo) -> float:
-        if not (value > 0):
-            raise ValueError(f"{info.field_name} must be > 0, got {value}")
+        if not (value > 0) or not math.isfinite(value):
+            raise ValueError(f"{info.field_name} must be finite and > 0, got {value}")
         return value
 
     @field_validator("fewshot_min_score")
@@ -501,10 +527,10 @@ class SearchSettings(BaseModel):
     @field_validator("timeout_seconds", "cache_ttl_seconds")
     @classmethod
     def _validate_durations(cls, value: float, info: ValidationInfo) -> float:
-        # 与 TOOL_TIMEOUT_SECONDS 同理：NaN 的所有比较都是 False，
-        # 必须用 not (value > 0) 一并拒绝。
-        if not (value > 0):
-            raise ValueError(f"{info.field_name} must be > 0, got {value}")
+        # 与 TOOL_TIMEOUT_SECONDS 同理：NaN 的所有比较都是 False，必须用
+        # not (value > 0) 一并拒绝；inf 同拒（账本 F4，2026-11-22）。
+        if not (value > 0) or not math.isfinite(value):
+            raise ValueError(f"{info.field_name} must be finite and > 0, got {value}")
         return value
 
     @field_validator("ddgs_backend")
@@ -698,8 +724,8 @@ class MemorySettings(BaseModel):
     )
     @classmethod
     def _validate_durations(cls, value: float, info: ValidationInfo) -> float:
-        if not (value > 0):
-            raise ValueError(f"{info.field_name} must be > 0, got {value}")
+        if not (value > 0) or not math.isfinite(value):
+            raise ValueError(f"{info.field_name} must be finite and > 0, got {value}")
         return value
 
     @field_validator("capture_every_turns", "summary_trigger_messages", "summary_min_new_messages")
@@ -920,7 +946,11 @@ class _FlatMappingSource(PydanticBaseSettingsSource):
         return self._mapping.get(field_name), field_name, False
 
     def __call__(self) -> dict[str, Any]:
-        return dict(self._mapping)
+        # 空字符串 = 未设置（账本 F10，2026-11-22）：docker compose 惯用的
+        # ``MEMORY_ENABLED=`` 空值形态对 bool/int/float 字段是裸类型错误
+        # ——统一按缺失处理落到字段默认值（LLM_API_KEY= 等空值语义本就
+        # 等同默认，行为不变）。
+        return {k: v for k, v in self._mapping.items() if v != ""}
 
 
 # 整键迁移映射：环境变量名（小写）→ 节内字段名（前缀本身即整键时）。
@@ -956,6 +986,33 @@ _SECTION_INNER: dict[str, str] = {
     # 靠这条还原全名；拆写以避免凭据扫描对 *api_key 键值对的误报。
     "tavily_api_key": "tavily" + "_api_key",
 }
+
+# 整键跨节迁移（账本 F2，2026-11-22）：契约文件曾声明 LLM_HEALTH_PROBE_MODEL
+# ——保留旧键生效（路由到 observability.health_probe_model）；新契约键
+# HEALTH_PROBE_MODEL 由前缀表覆盖。
+_EXACT_KEY_SECTIONS: dict[str, tuple[str, str]] = {
+    "llm_health_probe_model": ("observability", "health_probe_model"),
+}
+
+# 全部配置节名（精确节名与点号键归位的判定集，账本 F1/F7）。
+_SECTION_NAMES: frozenset[str] = frozenset(
+    {
+        "llm",
+        "llm_fast",
+        "mcp",
+        "checkpointer",
+        "redis",
+        "toolkit",
+        "search",
+        "doc_parse",
+        "scheduler",
+        "memory",
+        "planner",
+        "miner",
+        "task_routing",
+        "observability",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -1010,7 +1067,14 @@ class Settings(BaseSettings):
                 dotenv_data = {}
         return (
             init_settings,
-            _FlatMappingSource(settings_cls, dict(os.environ)),
+            _FlatMappingSource(
+                settings_cls,
+                # 宿主继承的 ENV（POSIX 登录 shell 惯例导出 ~/.bashrc）不得被
+                # 当作自身契约字段校验并拒绝启动（账本 F8，2026-11-22）：
+                # os.environ 中的裸 ENV 键剔除；.env 文件与显式 init 的 ENV
+                # 照常生效（走各自 source，不经此过滤）。
+                {k: v for k, v in os.environ.items() if k.lower() != "env"},
+            ),
             _FlatMappingSource(settings_cls, dotenv_data),
             file_secret_settings,
         )
@@ -1020,6 +1084,16 @@ class Settings(BaseSettings):
     # agent_base.modules.<name>；独立分发的模块包把包名加进
     # AGENT_MODULE_PACKAGES 即可被发现（同名时靠前的包优先）。
     agent_modules: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["chat"])
+
+    @field_validator("agent_modules")
+    @classmethod
+    def _validate_agent_modules(cls, value: list[str]) -> list[str]:
+        # 显式空清单（账本 F6，2026-11-22）：零模块服务启动"成功"但每个
+        # 请求必然失败——与 AGENT_MODULE_PACKAGES 的非空校验对齐，快速
+        # 失败。（env 空值已在 source 层按未设置处理，落默认值。）
+        if not value:
+            raise ValueError("AGENT_MODULES must not be empty")
+        return value
 
     # 模块包（导入前缀）搜索顺序；默认只有基座自带的样板模块包。
     agent_module_packages: Annotated[list[str], NoDecode] = Field(
@@ -1133,6 +1207,22 @@ class Settings(BaseSettings):
         }
         for key, value in data.items():
             lower = str(key).lower()
+            # 精确节名/点号键（账本 F1/F7，2026-11-22）：按节传参
+            # （``llm_fast={...}``）与点号形式（``"memory.enabled"``）是
+            # docstring 声明的写入契约——前缀匹配会把 "llm_fast" 塞进 llm
+            # 节被 ``extra="ignore"`` 静默吞掉、点号键落空。
+            if lower in _SECTION_NAMES:
+                out[lower] = value
+                continue
+            if "." in lower:
+                dotted_section, dotted_inner = lower.split(".", 1)
+                if dotted_section in _SECTION_NAMES:
+                    lifted.setdefault(dotted_section, {})[dotted_inner] = value
+                    continue
+            if lower in _EXACT_KEY_SECTIONS:
+                target, inner = _EXACT_KEY_SECTIONS[lower]
+                lifted.setdefault(target, {})[inner] = value
+                continue
             matched_prefix = ""
             for prefix, section in sections.items():
                 if lower.startswith(prefix):
@@ -1165,6 +1255,13 @@ class Settings(BaseSettings):
         for section, values in lifted.items():
             if section in out and isinstance(out[section], dict):
                 out[section] = {**values, **out[section]}
+            elif section in out and isinstance(out[section], BaseModel):
+                # 节实例作为 init 参数（账本 F3，2026-11-22）：env 只填充
+                # 实例未显式给值的字段（model_fields_set），显式字段必胜
+                # ——env 派生 dict 整体替换实例违反 "init > env > dotenv"
+                # 自述优先级。
+                explicit = {f: getattr(out[section], f) for f in out[section].model_fields_set}
+                out[section] = out[section].__class__(**{**values, **explicit})
             else:
                 out[section] = values
         return out

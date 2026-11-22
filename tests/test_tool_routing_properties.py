@@ -44,6 +44,7 @@ _COMPONENT = st.one_of(
     ),
 )
 
+
 # 结构性保证：维度由外层整数决定（配对等长）；全零向量重置末位为 1.0
 # （保证非零）。目的：性质测试里零 assume——等长/非零若靠 assume 过滤，
 # 会触发 Hypothesis 的 too-much-filtering 健康检查。
@@ -99,9 +100,7 @@ def test_cosine_tiny_magnitude_repro_value() -> None:
 @settings(max_examples=50)
 @given(
     a=st.lists(
-        st.floats(
-            min_value=1e-200, max_value=1e-180, allow_nan=False, allow_infinity=False
-        ),
+        st.floats(min_value=1e-200, max_value=1e-180, allow_nan=False, allow_infinity=False),
         min_size=1,
         max_size=4,
     )
@@ -174,9 +173,7 @@ def test_recent_tool_names_window_contract(
     """轮语义契约：只有带 tool_calls 的消息算轮；rounds≤0 → 空；
     输出顺序 = 新轮在前、同轮按 call 顺序（现有测试用 set 断言锁不住）。"""
     messages = _build_messages(names_per_round, noise_plan)
-    assert recent_tool_names(messages, rounds=rounds) == _expected_window(
-        names_per_round, rounds
-    )
+    assert recent_tool_names(messages, rounds=rounds) == _expected_window(names_per_round, rounds)
 
 
 def test_recent_tool_names_skips_empty_names() -> None:

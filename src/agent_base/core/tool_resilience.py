@@ -124,11 +124,12 @@ def _current_thread_id() -> str:
 
 def _format_field_errors(exc: Exception) -> str:
     """把校验错误压成 per-field 单行文本（模型可据此精确定位修复）。"""
-    errors: list[dict[str, Any]] = []
+    errors: list[Any] = []
     if isinstance(exc, ToolInvocationError):
         # filtered_errors 已剔除非模型控制的注入参数；退回全量防御缺失。
         source = getattr(exc, "source", None)
-        errors = list(getattr(exc, "filtered_errors", None) or getattr(source, "errors", lambda: [])())
+        fetch: Any = getattr(source, "errors", lambda: [])()
+        errors = list(getattr(exc, "filtered_errors", None) or fetch)
     elif isinstance(exc, ValidationError):
         errors = list(exc.errors())
     if not errors:
@@ -223,7 +224,8 @@ class ToolHealthRegistry:
                 ):
                     self._global_shed_until = now + self._global_window
                     logger.critical(
-                        "tool resilience: 全局失败预算耗尽（%d 次/%.0fs），熔断 %.0fs：暂停全部工具重试",
+                        "tool resilience: 全局失败预算耗尽（%d 次/%.0fs），"
+                        "熔断 %.0fs：暂停全部工具重试",
                         len(self._global_failures),
                         self._global_window,
                         self._global_window,
@@ -384,7 +386,7 @@ class ToolResilience:
     retry_on_timeout: bool = False
 
     @classmethod
-    def from_settings(cls, toolkit_settings: Any) -> "ToolResilience":
+    def from_settings(cls, toolkit_settings: Any) -> ToolResilience:
         s = toolkit_settings
         registry = ToolHealthRegistry(
             blacklist_threshold=s.blacklist_threshold,

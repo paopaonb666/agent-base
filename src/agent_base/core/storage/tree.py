@@ -28,7 +28,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -70,13 +70,21 @@ def _process_lock_for(full_thread_id: str) -> asyncio.Lock:
 
 
 @asynccontextmanager
-async def tree_write_lock(redis: Any, full_thread_id: str) -> AsyncIterator[None]:
+async def tree_write_lock(
+    redis: Any, full_thread_id: str, *, renew_interval: float | None = None
+) -> AsyncIterator[None]:
     """会话树写临界区：Redis 在场用分布式锁（多 worker 串行），缺席退化
     进程内锁（本地开发 / 测试语义）。
 
     两条路径行为等价（审查 P2-1）：同样 10s 等待超时抛
     ``TreeBusyError``（调用方映射 503）、临界区卡死不会让等待方无限
     排队——进程内路径经 ``asyncio.wait_for`` 包出相同的超时语义。
+
+    Redis 路径带后台续租（账本 T4，2026-11-22）：遗留线程迁移对每条
+    消息逐条 INSERT+commit、慢盘物化都可能把临界区拖过 TTL——过期后
+    第二个写方 ``SET NX`` 成功，两个写方同时进临界区（seq 竞态、半迁移
+    树）。续租失败（锁已被接管）即停：本临界区已失效，持锁方自行了断。
+    ``renew_interval`` 供测试注入短间隔；默认 TTL/3。
     """
     if redis is None:
         # 进程内兜底：每个 thread 一把锁，随进程生命周期驻留（Lock 对象
@@ -98,9 +106,22 @@ async def tree_write_lock(redis: Any, full_thread_id: str) -> AsyncIterator[None
     )
     if token is None:
         raise TreeBusyError("会话正忙（另一写方持锁），请稍后再试")
+
+    async def _renew() -> None:
+        interval = renew_interval if renew_interval is not None else _TREE_LOCK_TTL_SECONDS / 3
+        while True:
+            await asyncio.sleep(interval)
+            renewed = await redis.renew_lock(key, token, ttl_seconds=_TREE_LOCK_TTL_SECONDS)
+            if not renewed:
+                return
+
+    renewer = asyncio.create_task(_renew())
     try:
         yield
     finally:
+        renewer.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await renewer
         try:
             await redis.release_lock(key, token)
         except Exception:
@@ -137,7 +158,12 @@ def build_path(nodes: list[MessageNode], leaf_id: str) -> list[MessageNode]:
         if cursor in seen:
             raise TreeError(f"检测到环：{cursor}")
         seen.add(cursor)
-        node = by_id[cursor]
+        node = by_id.get(cursor)
+        if node is None:
+            # 断链（父节点不在节点集）按契约抛 TreeError——此前裸索引
+            # KeyError 会穿透全部 `except TreeError` 防御（jump/历史/树
+            # 回写）变成 500 或静默跳过（账本 T1，2026-11-22）。
+            raise TreeError(f"父链断裂：{cursor} 不在节点集中")
         chain.append(node)
         cursor = node.parent_id
     chain.reverse()
@@ -155,6 +181,10 @@ def subtree_ids(
     stack = [root_id]
     while stack:
         current = stack.pop()
+        if current in ids:
+            # 环守卫（T1 附带）：环无法经合法 API 构造（父写入先校验存在），
+            # 但直接改库可达——此前在这里死循环挂死。
+            continue
         ids.add(current)
         stack.extend(child.node_id for child in children.get(current, []))
     return ids
@@ -409,9 +439,7 @@ async def ensure_thread_tree(
     appended: list[str] = []
     try:
         for message in plain:
-            node = message_to_node(
-                message, thread_id=full_thread_id, parent_id=parent_id, seq=seq
-            )
+            node = message_to_node(message, thread_id=full_thread_id, parent_id=parent_id, seq=seq)
             if node is None:
                 continue
             await store.append_node(node)
@@ -423,12 +451,12 @@ async def ensure_thread_tree(
         # 节点会让下次调用的「有节点即认为已迁移」把截断根链当成事实源，
         # 尾巴轮次在活跃视图里永久丢失。best-effort 回滚本请求刚写的
         # 节点（按 node_id 精确删除），失败向上抛、下轮重试完整迁移。
-        logger.warning("tree: 遗留迁移中途失败，回滚半成品（%d 节点）", len(appended), exc_info=True)
+        logger.warning(
+            "tree: 遗留迁移中途失败，回滚半成品（%d 节点）", len(appended), exc_info=True
+        )
         for node_id in reversed(appended):
             try:
-                await store.set_nodes_deleted(
-                    full_thread_id, [node_id], True
-                )
+                await store.set_nodes_deleted(full_thread_id, [node_id], True)
             except Exception:
                 logger.warning("tree: 迁移回滚删除失败（node=%s）", node_id, exc_info=True)
         raise

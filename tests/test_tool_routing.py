@@ -8,6 +8,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import PrivateAttr
+from tests.fakes import HashEmbedding, ScriptedChatModel
 
 from agent_base.core.config import Settings
 from agent_base.core.contracts import ModuleContext
@@ -21,8 +22,6 @@ from agent_base.core.tool_routing import (
     recent_tool_names,
 )
 from agent_base.core.tools import build_tool_pool
-from tests.fakes import HashEmbedding, ScriptedChatModel
-
 
 # 工具描述用可区分的英文关键词：HashEmbedding 按 token 重叠算相似度，
 # 让"相关者得分更高"可以被确定性断言。

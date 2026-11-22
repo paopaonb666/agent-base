@@ -25,7 +25,7 @@ import contextlib
 import logging
 import secrets
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
@@ -160,7 +160,7 @@ class RedisService:
         """发布消息到频道（返回接收到的订阅者数）；频道同样拼接前缀。"""
         return int(await self._client.publish(self._k(channel), message))
 
-    async def pubsub_messages(self, channel: str) -> AsyncIterator[str]:
+    async def pubsub_messages(self, channel: str) -> AsyncGenerator[str, None]:
         """订阅频道并逐条产出消息文本；消费者取消时自动退订关闭。
 
         用带超时的 ``get_message`` 轮询而非阻塞 ``listen()``：连接级

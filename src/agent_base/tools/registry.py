@@ -77,11 +77,7 @@ def toolkit_tiers(settings: Settings) -> dict[str, str]:
     未登记名字（模块工具 / 记忆包工具）由池默认 ``basic``；MCP 工具在
     bootstrap 一律标记 ``advanced``（"几百个工具"的路由场景正是 MCP）。
     """
-    return {
-        name: spec.tier
-        for name, spec in TOOLKIT.items()
-        if name in settings.toolkit.enabled
-    }
+    return {name: spec.tier for name, spec in TOOLKIT.items() if name in settings.toolkit.enabled}
 
 
 def known_toolkit_names() -> list[str]:

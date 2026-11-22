@@ -28,8 +28,9 @@ from fakes import HashEmbedding, ScriptedChatModel
 
 
 def test_estimate_tokens_cjk_aware() -> None:
-    # 中文按 0.6 token/字。
-    assert estimate_tokens("四个汉字！") == int(4 * 0.6 + 1 * 0.25)
+    # 中文按 0.6 token/字；全角"！"属 CJK 区段（账本 C2 修复，2026-11-22：
+    # 原断言按实现反推把全角标点钉在 0.25，与"宁大勿小"矛盾）。
+    assert estimate_tokens("四个汉字！") == int(5 * 0.6)
     # ASCII 约 4 字符/token。
     assert estimate_tokens("abcdefgh") == int(8 * 0.25)
     assert estimate_tokens("") == 0

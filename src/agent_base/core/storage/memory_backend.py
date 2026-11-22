@@ -124,9 +124,7 @@ class CoreMemoryStore:
         self._nodes[thread_id][node_id] = updated
         return True
 
-    async def set_nodes_deleted(
-        self, thread_id: str, node_ids: list[str], *, deleted: bool
-    ) -> int:
+    async def set_nodes_deleted(self, thread_id: str, node_ids: list[str], *, deleted: bool) -> int:
         nodes = self._nodes.get(thread_id, {})
         changed = 0
         for node_id in node_ids:

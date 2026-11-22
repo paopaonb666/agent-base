@@ -12,7 +12,7 @@ import asyncio
 import base64
 import contextlib
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from dataclasses import replace
 from datetime import datetime
 from typing import Annotated, Any, Literal
@@ -353,6 +353,16 @@ def _nearest_human_above(nodes: list[Any], from_node: Any) -> Any:
     return None
 
 
+async def _rollback_fresh_claim(rt: Any, claimed_fresh: bool, full_thread_id: str) -> None:
+    """树写入失败时回滚本次新插的索引行（账本 C7）：失败请求不得留下
+    "幽灵线程"（GET /threads 立即可见）。刷新型认领（既有线程的属主行）
+    不回滚。回滚自身失败静默——索引行可在下次认领时被刷新自愈。"""
+    if not claimed_fresh or rt.thread_index is None:
+        return
+    with contextlib.suppress(Exception):
+        await rt.thread_index.delete_thread_index(full_thread_id)
+
+
 async def _thread_owner_or_404(rt: Any, module: str, thread_id: str, user_id: str) -> None:
     """线程属主校验（S1）：索引在位时，非属主一律 404 掩蔽。
 
@@ -378,18 +388,45 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
     # 规则（core/task_routing），miner 缺席或 TASK_ROUTING_ENABLED=false
     # 时静默回落原启发链；mode="chat" 显式绕过一切分流。
     routing_text = body.message
+    # regenerate 语义（账本 C9）：本轮消息与附件都取自树上的既有 human 节点
+    # ——请求携带的 message 已被忽略（ADR-013），attachments 同口径忽略，
+    # 否则新附件全文会被注入一个"重发旧轮"的上下文。去重（账本 C8）在
+    # 附件处理前完成：get_many 按请求序逐 id 取出，重复 id 会重复注入。
+    effective_attachments: list[str] = (
+        [] if body.regenerate else list(dict.fromkeys(body.attachments))
+    )
     if body.regenerate and not routing_text.strip():
         # 重发既有 human 节点（ADR-013）：消息为空，路由要看**原文**——
-        # 否则重发一个挖掘轮会掉回 chat 图、产出对话式回答而非管线重放。
+        # 否则重发一个挖掘轮会掉回 chat 图、产出对话式回答而非管线重放
+        # （账本 C5）。原文节点解析与 _resolve_tree_parent 同款：显式
+        # parent 优先（须是 human），缺省沿指针取叶再向上找最近 human；
+        # 多模态节点的 content 是 JSON dump，必须经 node_text 提取文本段
+        # ——直接把 JSON 串喂给路由正则会扫到 base64 blob（账本 C6）。
         store = rt.thread_index
-        if store is not None and body.parent_node_id:
+        if store is not None:
             try:
                 full = str(ThreadId(module=module, raw=body.thread_id or ""))
                 nodes = await store.list_nodes(full)
-                for node in nodes:
-                    if node.node_id == body.parent_node_id and node.role == "human":
-                        routing_text = node.content if isinstance(node.content, str) else ""
-                        break
+                target = None
+                if body.parent_node_id:
+                    target = next(
+                        (
+                            n
+                            for n in nodes
+                            if n.node_id == body.parent_node_id and n.role == "human"
+                        ),
+                        None,
+                    )
+                elif nodes:
+                    pointer = await store.get_current_node(full)
+                    leaf = (
+                        next((n for n in nodes if n.node_id == pointer and not n.deleted), None)
+                        if pointer
+                        else None
+                    ) or nodes[-1]
+                    target = leaf if leaf.role == "human" else _nearest_human_above(nodes, leaf)
+                if target is not None:
+                    routing_text = tree_mod.node_text(target)
             except Exception:
                 routing_text = ""
     use_mining = (
@@ -398,7 +435,7 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
     use_plan = body.mode == "plan" or (
         body.mode == "auto"
         and not use_mining
-        and (len(body.message) > 200 or bool(body.attachments))
+        and (len(routing_text) > 200 or bool(effective_attachments))
     )
     if use_plan and "planner" not in rt.modules:
         if body.mode == "plan":
@@ -452,12 +489,12 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
     # [attachment, recall] 连续段后停在 frozen，两块都保留，frozen 照常
     # 提升到输入头部。
     attachment_message: SystemMessage | None = None
-    if body.attachments:
+    if effective_attachments:
         file_store = rt.file_store
         if file_store is None:
             raise HTTPException(status_code=503, detail="附件存储未启用（存储后端不可用）")
-        attachment_infos = await file_store.get_many(body.attachments)
-        missing = set(body.attachments) - {info.file_id for info in attachment_infos}
+        attachment_infos = await file_store.get_many(effective_attachments)
+        missing = set(effective_attachments) - {info.file_id for info in attachment_infos}
         # 附件属主校验（S1）：他人的 file_id 不能注入自己的对话（IDOR
         # 组合链的入口）。缺失与越权同文案同状态码——不给第三方探测
         # file_id 存在性的通道。
@@ -470,7 +507,10 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
                 status_code=400,
                 detail=f"附件不存在或无权访问：{detail}；请重新上传",
             )
-        await file_store.bind_thread(body.attachments, full_thread_id)
+        # bind_thread 挪到认领成功之后（账本 C4）：绑定发生在 404 之前会
+        # 给失败请求留下跨线程副作用——bob 对 alice 线程 invoke 404 后文件
+        # 已被绑到 alice 线程，alice 删线程即级联删除 bob 的文件。
+        attachments_meta = [info.meta() for info in attachment_infos]
         blocks = []
         image_parts: list[UploadedFileInfo] = []
         for info in attachment_infos:
@@ -503,7 +543,6 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
                     }
                 )
             human_content = content
-        attachments_meta = [info.meta() for info in attachment_infos]
         human_message = HumanMessage(
             content=human_content,
             additional_kwargs={"attachments": attachments_meta},
@@ -523,6 +562,17 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
     if run_lock is None:
         raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
     try:
+        # 审批互斥（账本 C3）：pending interrupt 在席时普通 invoke 不得开新轮
+        # ——物化会覆盖丢弃审批、state 留下悬空 ai(tool_calls)（该分支此后
+        # 每轮 400）。与 resume 的 409 对称；放在 run lock 之后检查（同线程
+        # 互斥已成立，无并发窗口）。代价：每轮一次快照读（与捕获钩子的
+        # aget_state 同量级，可接受）。
+        snapshot = await graph.aget_state(config)
+        if any(getattr(task, "interrupts", None) for task in (snapshot.tasks if snapshot else [])):
+            raise HTTPException(
+                status_code=409,
+                detail="该线程有待审批请求，请先通过 /resume 提交决策",
+            )
         # 会话索引原子认领（S1）——先于树写入（审查 P1-1：认领在树落库之后
         # 的并发窗口里，跨用户首发的败方 404 时其 human 节点与指针已写进胜
         # 方线程，message_nodes 无 user_id 列事后无法鉴别）：缺席则按本用户
@@ -532,8 +582,13 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
         # 被并发改变（删除后被他人首发）由权威行在这里兜底——属主永不翻转。
         # （树分支的 existing/replace 式 upsert 由认领取代：树落节点前后没有
         # 其他索引写入方，认领一次性完成插入或刷新。）
+        claimed_fresh = False
         if rt.thread_index is not None:
             now = time.time()
+            # 新插 vs 刷新的区分（账本 C7）：run lock 已按线程串行化，认领前
+            # 读一次在席性即可判定——树写入失败时只回滚本次新插的行，不动
+            # 既有线程的属主行。
+            preexisting = await rt.thread_index.get_thread_index(full_thread_id)
             claimed = await rt.thread_index.claim_thread_index(
                 ThreadIndex(
                     thread_id=full_thread_id,
@@ -546,6 +601,11 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
             )
             if claimed.user_id != user_id:
                 raise HTTPException(status_code=404, detail=f"线程不存在：{user_thread_id}")
+            claimed_fresh = preexisting is None
+            # 附件绑定（账本 C4）：认领成功后才落到本线程——失败路径不留
+            # 跨线程副作用（bind_thread 无条件覆写 thread_id）。
+            if rt.file_store is not None and effective_attachments:
+                await rt.file_store.bind_thread(effective_attachments, full_thread_id)
         if store is not None:
             # 树写临界区（ADR-013）：落 human 节点 + 推指针。Redis 在场用
             # 分布式锁，缺席退化进程内锁（本地开发 / 测试语义）。
@@ -598,7 +658,14 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
                         ancestor_path = tree_mod.build_path(nodes, parent_node.node_id)[:-1]
                         await tree_mod.materialize_branch(graph, config, ancestor_path)
             except TreeBusyError as exc:
+                await _rollback_fresh_claim(rt, claimed_fresh, full_thread_id)
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except BaseException:
+                # 树写失败（400 空树 regenerate / 物化异常等）回滚本次新插的
+                # 索引行（账本 C7）：幽灵线程不得出现在 GET /threads 列表。
+                # 刷新型认领（既有线程）不回滚——属主行不动。
+                await _rollback_fresh_claim(rt, claimed_fresh, full_thread_id)
+                raise
             # 摘要候选（先近后远）：冻结段的会话摘要按"当前分支最近的祖先
             # 摘要"取——分支各自的摘要独立演进。
             summary_nodes = list(reversed([node.node_id for node in ancestor_path]))
@@ -690,7 +757,7 @@ async def observe_thread_events(
     if redis is None:
         raise HTTPException(status_code=503, detail="SSE 事件镜像未启用（REDIS_ENABLED=false）")
 
-    async def _mirror() -> AsyncIterator[str]:
+    async def _mirror() -> AsyncGenerator[str, None]:
         queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue(maxsize=SSE_QUEUE_MAXSIZE)
 
         async def _relay() -> None:

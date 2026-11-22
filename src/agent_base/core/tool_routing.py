@@ -70,13 +70,9 @@ def build_tool_embedder(settings: Settings) -> ToolEmbedder:
     key）。未启用/未配 key/记忆包缺席 → NullToolEmbedder，安静降级。
     """
     memory = settings.memory
-    if not (
-        memory.embedding_enabled and memory.embedding_api_key.get_secret_value().strip()
-    ):
+    if not (memory.embedding_enabled and memory.embedding_api_key.get_secret_value().strip()):
         return NullToolEmbedder()
-    matches = [
-        ep for ep in entry_points(group="agent_base.memory") if ep.name == "embedder"
-    ]
+    matches = [ep for ep in entry_points(group="agent_base.memory") if ep.name == "embedder"]
     if not matches:
         logger.info("tool routing: 无 embedder 入口点（记忆包未安装），降级为全量池")
         return NullToolEmbedder()
@@ -86,9 +82,7 @@ def build_tool_embedder(settings: Settings) -> ToolEmbedder:
     except Exception:
         # 「装了但坏了」（版本漂移/入口抛错）也在降级链内（审查 P2-5）：
         # 路由是优化不是依赖——记忆包损坏不该炸掉 create_runtime。
-        logger.warning(
-            "tool routing: embedder 入口点加载失败，降级为全量池", exc_info=True
-        )
+        logger.warning("tool routing: embedder 入口点加载失败，降级为全量池", exc_info=True)
         return NullToolEmbedder()
     # 工厂自带降级（无 key → NullEmbedding）；返回值满足 ToolEmbedder 协议。
     return embedder if embedder is not None else NullToolEmbedder()
@@ -191,7 +185,7 @@ class ToolRouter:
             if vectors is None or len(vectors) != len(self._pool):
                 logger.info("tool routing: 嵌入不可用（冷却/未配置），本轮降级为全量池")
                 return False
-            self._vectors = {t.name: list(v) for t, v in zip(self._pool, vectors)}
+            self._vectors = {t.name: list(v) for t, v in zip(self._pool, vectors, strict=True)}
             return True
         finally:
             self._index_task = None
@@ -200,11 +194,9 @@ class ToolRouter:
         if self._registry is None:
             return False
         blocked, _reason = self._registry.is_blocked(name)
-        return blocked
+        return bool(blocked)
 
-    async def select(
-        self, query: str, *, recent_tools: Iterable[str] = ()
-    ) -> list[BaseTool]:
+    async def select(self, query: str, *, recent_tools: Iterable[str] = ()) -> list[BaseTool]:
         """选择本轮绑定集：basic 全集 ∪ top-k advanced ∪ 近轮已用。
 
         任何降级条件命中都返回全量池（含 blocked 剔除——剔除黑名单是

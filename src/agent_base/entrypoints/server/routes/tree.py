@@ -217,6 +217,20 @@ async def restore_subtree(
             if target is None:
                 raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
             subtree = tree_mod.subtree_ids(every, node_id, include_deleted=True)
+            # 半活树守卫（账本 T2，2026-11-22）：父链上仍在删除状态的祖先
+            # 一并恢复——只恢复内层会留下"父已删、子存活"的半活树，jump/
+            # 历史/后续 invoke 全部 500（build_path 断链），且每次 invoke
+            # 重试再落一个孤儿 human 节点。前端对已删除分组的每个节点都
+            # 提供恢复入口，恢复到根的链是合法操作序列的必然语义。
+            by_id = {n.node_id: n for n in every}
+            cursor = target.parent_id
+            while cursor is not None:
+                ancestor = by_id.get(cursor)
+                if ancestor is None:
+                    break
+                if ancestor.deleted:
+                    subtree |= tree_mod.subtree_ids(every, ancestor.node_id, include_deleted=True)
+                cursor = ancestor.parent_id
             changed = await store.set_nodes_deleted(full_thread_id, sorted(subtree), deleted=False)
     except TreeBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

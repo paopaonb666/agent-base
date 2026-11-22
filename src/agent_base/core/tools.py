@@ -237,11 +237,18 @@ class _TimeoutTool(BaseTool):
                 error: list[Exception] = []
                 done = threading.Event()
 
-                def _target() -> None:
+                def _target(
+                    result: list[Any] = result,
+                    error: list[Exception] = error,
+                    done: threading.Event = done,
+                ) -> None:
+                    # 默认参数绑定本轮容器（ruff B023）：超时遗留的守护线程
+                    # 此后写入的是它自己那一轮的 result——晚绑定会让它污染
+                    # 下一轮重绑的新列表（账本 F11，2026-11-22）。
                     try:
                         result.append(self.inner.invoke(kwargs, config))
-                    except Exception as exc:
-                        error.append(exc)
+                    except Exception as target_exc:  # 局部绑定，与外层 exc 区名
+                        error.append(target_exc)
                     finally:
                         done.set()
 

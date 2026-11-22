@@ -61,4 +61,4 @@ class ToolSpec:
             )
 
 
-__all__ = ["KNOWN_TOOL_TIERS", "ToolkitError", "ToolSpec"]
+__all__ = ["KNOWN_TOOL_TIERS", "ToolSpec", "ToolkitError"]

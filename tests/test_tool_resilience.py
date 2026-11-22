@@ -11,6 +11,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, ValidationError
+from tests.fakes import ScriptedChatModel
 
 from agent_base.core.config import Settings
 from agent_base.core.graphs import build_single_agent_graph
@@ -22,8 +23,6 @@ from agent_base.core.tool_resilience import (
     classify_tool_error,
 )
 from agent_base.core.tools import ToolTimeoutError, build_tool_pool
-from tests.fakes import ScriptedChatModel
-
 
 # ── 异常分类 ────────────────────────────────────────────────────────────
 
@@ -233,7 +232,9 @@ async def test_tool_node_schema_error_gets_structured_feedback() -> None:
     ctx = _make_context(settings, model, pool, resilience)
     graph = build_single_agent_graph(ctx, name="strict-demo")
     result = await graph.ainvoke(
-        {"messages": [HumanMessage(content="调一下 strict")], },
+        {
+            "messages": [HumanMessage(content="调一下 strict")],
+        },
         config={"recursion_limit": 8},
     )
     tool_messages = [m for m in result["messages"] if m.type == "tool"]

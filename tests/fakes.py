@@ -7,7 +7,7 @@ import hashlib
 import json
 import secrets
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel, ChatResult
@@ -179,8 +179,12 @@ class FakeRedisService:
     需要真实 Redis；真连语义走 integration 标记（见 test_redis_service.py）。
     """
 
-    def __init__(self, *, key_prefix: str = "agent_base:") -> None:
+    def __init__(
+        self, *, key_prefix: str = "agent_base:", clock: Callable[[], float] | None = None
+    ) -> None:
         self._prefix = key_prefix
+        # 可注入时钟（TTL/续租类测试用它推演时间流逝，不打全局补丁）。
+        self._clock = clock or time.monotonic
         self._data: dict[str, str] = {}
         # 键 → 过期时刻（单调时钟）；无记录 = 永不过期。
         self._expiry: dict[str, float] = {}
@@ -195,7 +199,7 @@ class FakeRedisService:
 
     def _alive(self, full_key: str) -> bool:
         expire_at = self._expiry.get(full_key)
-        if expire_at is not None and expire_at <= time.monotonic():
+        if expire_at is not None and expire_at <= self._clock():
             self._data.pop(full_key, None)
             self._expiry.pop(full_key, None)
             return False
@@ -215,14 +219,14 @@ class FakeRedisService:
     async def set_ex(self, key: str, value: str, *, ttl_seconds: int) -> None:
         full = self._k(key)
         self._data[full] = value
-        self._expiry[full] = time.monotonic() + max(ttl_seconds, 0)
+        self._expiry[full] = self._clock() + max(ttl_seconds, 0)
 
     async def set_nx(self, key: str, value: str, *, ttl_seconds: int) -> bool:
         full = self._k(key)
         if self._alive(full):
             return False
         self._data[full] = value
-        self._expiry[full] = time.monotonic() + max(ttl_seconds, 0)
+        self._expiry[full] = self._clock() + max(ttl_seconds, 0)
         return True
 
     async def delete(self, *keys: str) -> int:
@@ -264,11 +268,11 @@ class FakeRedisService:
         self, key: str, *, ttl_seconds: int, acquire_timeout_seconds: float
     ) -> str | None:
         token = secrets.token_hex(16)
-        deadline = time.monotonic() + acquire_timeout_seconds
+        deadline = self._clock() + acquire_timeout_seconds
         while True:
             if await self.set_nx(key, token, ttl_seconds=ttl_seconds):
                 return token
-            if time.monotonic() >= deadline:
+            if self._clock() >= deadline:
                 return None
             await asyncio.sleep(0.001)
 
@@ -284,7 +288,7 @@ class FakeRedisService:
         """续租（compare-and-expire）：token 匹配才刷新 TTL（对齐真实现语义）。"""
         full = self._k(key)
         if self._alive(full) and self._data.get(full) == token:
-            self._expiry[full] = time.monotonic() + max(ttl_seconds, 0)
+            self._expiry[full] = self._clock() + max(ttl_seconds, 0)
             return True
         return False
 

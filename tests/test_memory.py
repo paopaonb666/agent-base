@@ -135,9 +135,7 @@ async def test_mysql_backend_builds_and_probes() -> None:
     db = "agent_base_checkpointer_test"
     async with conn.cursor() as cur:
         await cur.execute("DROP DATABASE IF EXISTS `agent_base_checkpointer_test`")
-        await cur.execute(
-            "CREATE DATABASE `agent_base_checkpointer_test` CHARACTER SET utf8mb4"
-        )
+        await cur.execute("CREATE DATABASE `agent_base_checkpointer_test` CHARACTER SET utf8mb4")
     conn.close()
 
     saver = None

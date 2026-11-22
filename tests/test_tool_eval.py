@@ -61,9 +61,7 @@ def test_load_rejects_empty_set(tmp_path: Path) -> None:
 def test_load_rejects_unknown_match_mode(tmp_path: Path) -> None:
     path = tmp_path / "mode.jsonl"
     path.write_text(
-        json.dumps(
-            {"id": "x", "query": "q", "expected_tools": [], "arg_match": "fuzzy"}
-        ),
+        json.dumps({"id": "x", "query": "q", "expected_tools": [], "arg_match": "fuzzy"}),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="arg_match"):
@@ -78,9 +76,7 @@ def _trace() -> list[object]:
         HumanMessage(content="算一下"),
         AIMessage(
             content="",
-            tool_calls=[
-                {"name": "calculator", "args": {"expression": "2 ** 10"}, "id": "c1"}
-            ],
+            tool_calls=[{"name": "calculator", "args": {"expression": "2 ** 10"}, "id": "c1"}],
         ),
         ToolMessage(content="1024", tool_call_id="c1", name="calculator"),
         AIMessage(content="结果是 1024。"),
@@ -120,7 +116,7 @@ def test_tool_args_match_semantics() -> None:
 def test_contains_pass_single_and_list() -> None:
     assert ev.contains_pass("答案是 6561", "6561")
     assert not ev.contains_pass("答案是 6561", "6562")
-    assert ev.contains_pass('春和夏都在', '["春", "夏"]')
+    assert ev.contains_pass("春和夏都在", '["春", "夏"]')
     assert not ev.contains_pass("只有春", '["春", "夏"]')
 
 
@@ -144,9 +140,7 @@ def test_score_and_aggregate_denominators() -> None:
     case_c = _case("c", [])  # 无工具期望：不进选择分母
 
     scores = [
-        ev.score_case(
-            case_a, [{"name": "calculator", "args": {"expression": "3 ** 8"}}]
-        ),  # 全对
+        ev.score_case(case_a, [{"name": "calculator", "args": {"expression": "3 ** 8"}}]),  # 全对
         ev.score_case(
             case_b, [{"name": "json_query", "args": {}}]
         ),  # 选错工具：选择 ✗；参数 None（calculator 没被调）

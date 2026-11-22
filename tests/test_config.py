@@ -23,8 +23,15 @@ def test_comma_separated_strips_whitespace() -> None:
     assert Settings(agent_modules=" chat , writer ").agent_modules == ["chat", "writer"]
 
 
-def test_empty_modules_string_yields_empty_list() -> None:
-    assert Settings(agent_modules="").agent_modules == []
+def test_empty_modules_string_and_list_rejected() -> None:
+    # 契约修订（账本 F6/F10，2026-11-22）：空串 env = 未设置（docker
+    # compose 惯例，落默认值）；显式空清单（零模块服务）启动期快速失败。
+    # 旧断言 `Settings(agent_modules="") == []` 系从实现反推，把零模块
+    # 服务钉成了合法状态。
+    with pytest.raises(ValidationError):
+        Settings(agent_modules="")
+    with pytest.raises(ValidationError):
+        Settings(agent_modules=[])
 
 
 def test_env_var_comma_separated_modules(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -283,8 +290,13 @@ def test_toolkit_enabled_csv_and_json(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Settings(_env_file=None).toolkit_enabled == ["current_time", "web_search"]
     monkeypatch.setenv("TOOLKIT_ENABLED", '["calculator"]')
     assert Settings(_env_file=None).toolkit_enabled == ["calculator"]
+    # 空串 = 未设置（账本 F10，2026-11-22）：落默认值，不再是空清单。
     monkeypatch.setenv("TOOLKIT_ENABLED", "")
-    assert Settings(_env_file=None).toolkit_enabled == []
+    assert Settings(_env_file=None).toolkit_enabled == [
+        "current_time",
+        "calculator",
+        "json_query",
+    ]
 
 
 def test_recursion_limit_default_and_validation() -> None:

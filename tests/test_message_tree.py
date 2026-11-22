@@ -176,13 +176,18 @@ def test_regenerate_at_root_human_materializes_empty_path() -> None:
         # 在根 human 上重新生成：物化目标 = 空路径（清空后由输入补齐）。
         events = _invoke(
             client,
-            {"message": "x", "thread_id": thread_id,
-             "parent_node_id": human_id, "regenerate": True},
+            {
+                "message": "x",
+                "thread_id": thread_id,
+                "parent_node_id": human_id,
+                "regenerate": True,
+            },
         )
         assert events["thread_id"] == thread_id
         tree = client.get(f"/v1/agents/chat/threads/{thread_id}/tree", headers=ALICE).json()
-        ai_siblings = [n for n in tree["nodes"]
-                       if n["parent_id"] == human_id and n["role"] == "assistant"]
+        ai_siblings = [
+            n for n in tree["nodes"] if n["parent_id"] == human_id and n["role"] == "assistant"
+        ]
         assert len(ai_siblings) == 2  # 原"回复一" + 重新生成的
         # 模型输入不含另一分支的残留：state 由物化清空 + 重建的父消息构成
         # （重生成语义 = 重发原问题，body.message 被忽略）。
@@ -379,14 +384,10 @@ def test_invoke_into_other_users_thread_rejected() -> None:
         )
         assert response.status_code == 404, response.text
         # A 的树未被污染（节点数不变、指针不变）。
-        tree = client.get(
-            f"/v1/agents/chat/threads/{thread_id}/tree", headers=ALICE
-        ).json()
+        tree = client.get(f"/v1/agents/chat/threads/{thread_id}/tree", headers=ALICE).json()
         assert len(tree["nodes"]) == 2
         # bob 自己的新会话不受影响（索引无行 = 新线程，放行）。
-        own = client.post(
-            "/v1/agents/chat/invoke", json={"message": "bob 的会话"}, headers=bob
-        )
+        own = client.post("/v1/agents/chat/invoke", json={"message": "bob 的会话"}, headers=bob)
         assert own.status_code == 200
 
 
@@ -434,9 +435,7 @@ def test_append_turn_tail_is_idempotent_by_msg_id() -> None:
             AIMessage(content="答", id="m2"),
         ]
         # 生产时序：invoke 的 upsert 先建索引行，钩子回写时行必在。
-        await store.upsert_thread_index(
-            ThreadIndex(thread_id="t", user_id="u", module="chat")
-        )
+        await store.upsert_thread_index(ThreadIndex(thread_id="t", user_id="u", module="chat"))
         # 第一批（invoke 落 human 后的完整快照回写——含 human，按 id 跳过）。
         human_node = tree_mod.message_to_node(messages[0], thread_id="t", parent_id=None)
         assert human_node is not None
@@ -475,9 +474,7 @@ def test_append_turn_tail_without_anchor_on_nonempty_tree_bails_out() -> None:
 
     async def _flow() -> None:
         store = CoreMemoryStore()
-        await store.upsert_thread_index(
-            ThreadIndex(thread_id="t", user_id="u", module="chat")
-        )
+        await store.upsert_thread_index(ThreadIndex(thread_id="t", user_id="u", module="chat"))
         root = tree_mod.message_to_node(
             HumanMessage(content="已有", id="m-root"), thread_id="t", parent_id=None
         )
@@ -522,9 +519,7 @@ def test_invoke_claim_guards_tree_write() -> None:
             headers=bob,
         )
         assert response.status_code == 404, response.text
-        tree = client.get(
-            f"/v1/agents/chat/threads/{thread_id}/tree", headers=ALICE
-        ).json()
+        tree = client.get(f"/v1/agents/chat/threads/{thread_id}/tree", headers=ALICE).json()
         assert len(tree["nodes"]) == 2, "bob 的 human 节点不得进入 alice 的树"
         assert tree["current_node_id"] == tree["nodes"][-1]["node_id"], "指针不被败方劫持"
 
@@ -535,18 +530,31 @@ def test_invoke_claim_guards_tree_write() -> None:
 
     async def _race() -> tuple[object, object]:
         first = await store.claim_thread_index(
-            ThreadIndex(thread_id=full_thread_id, user_id="alice", module="chat",
-                        title="a", created_at=1.0, updated_at=1.0)
+            ThreadIndex(
+                thread_id=full_thread_id,
+                user_id="alice",
+                module="chat",
+                title="a",
+                created_at=1.0,
+                updated_at=1.0,
+            )
         )
         second = await store.claim_thread_index(
-            ThreadIndex(thread_id=full_thread_id, user_id="bob", module="chat",
-                        title="b", created_at=2.0, updated_at=2.0)
+            ThreadIndex(
+                thread_id=full_thread_id,
+                user_id="bob",
+                module="chat",
+                title="b",
+                created_at=2.0,
+                updated_at=2.0,
+            )
         )
         return first, second
 
     first, second = asyncio.run(_race())
     assert first.user_id == "alice"
     assert second.user_id == "alice", "并发首发的输家必须读回赢家的权威行（属主不翻转）"
+
 
 def test_history_migration_holds_tree_write_lock() -> None:
     """get_thread_history 的遗留迁移（ensure_thread_tree）必须持树写锁——
@@ -559,6 +567,7 @@ def test_history_migration_holds_tree_write_lock() -> None:
         store = rt.thread_index
         assert store is not None
         full_thread_id = f"chat:{thread_id}"
+
         # 清空树 → 变回"遗留线程"（checkpointer 有消息、树为空）。
         async def _wipe() -> None:
             await store.delete_nodes_for_thread(full_thread_id)

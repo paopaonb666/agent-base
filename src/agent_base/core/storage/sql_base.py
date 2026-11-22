@@ -111,30 +111,37 @@ class _CoreSqlStoreBase:
         # 三条单语句各自原子（_execute/_fetch_all 每语句独立提交）：并发
         # 首发同一线程时 INSERT OR IGNORE 只有一家生效，输家的 UPDATE 匹配
         # 0 行、SELECT 读到赢家的行——属主永远不会被翻转。
-        await self._execute(
-            self._insert_ignore_into(
-                "thread_index",
-                ("thread_id", "user_id", "module", "title", "created_at", "updated_at"),
-            ),
-            (
-                entry.thread_id,
-                entry.user_id,
-                entry.module,
-                entry.title,
-                self._to_sql_ts(entry.created_at),
-                self._to_sql_ts(entry.updated_at),
-            ),
-        )
-        await self._execute(
-            "UPDATE thread_index SET updated_at = ? WHERE thread_id = ? AND user_id = ?",
-            (self._to_sql_ts(entry.updated_at), entry.thread_id, entry.user_id),
-        )
-        rows = await self._fetch_all(
-            f"SELECT {self._THREAD_COLUMNS} FROM thread_index WHERE thread_id = ?",
-            (entry.thread_id,),
-        )
-        # INSERT IGNORE 之后行必在席；防御性回退避免类型违约。
-        return self._thread_from_row(rows[0]) if rows else entry
+        for _attempt in range(2):
+            await self._execute(
+                self._insert_ignore_into(
+                    "thread_index",
+                    ("thread_id", "user_id", "module", "title", "created_at", "updated_at"),
+                ),
+                (
+                    entry.thread_id,
+                    entry.user_id,
+                    entry.module,
+                    entry.title,
+                    self._to_sql_ts(entry.created_at),
+                    self._to_sql_ts(entry.updated_at),
+                ),
+            )
+            await self._execute(
+                "UPDATE thread_index SET updated_at = ? WHERE thread_id = ? AND user_id = ?",
+                (self._to_sql_ts(entry.updated_at), entry.thread_id, entry.user_id),
+            )
+            rows = await self._fetch_all(
+                f"SELECT {self._THREAD_COLUMNS} FROM thread_index WHERE thread_id = ?",
+                (entry.thread_id,),
+            )
+            if rows:
+                return self._thread_from_row(rows[0])
+            # SELECT 读空（账本 T3，2026-11-22）：并发删除落在 INSERT 与
+            # SELECT 之间——此前防御性回退返回调用方 entry 冒充权威行，
+            # 属主校验（claimed.user_id != user_id）被穿透、已删线程被写入
+            # 孤儿行。重试一次：行已删则 INSERT OR IGNORE 重新插入（删除后
+            # 重发 = 新线程首发的既有语义）；仍空才报错（调用方以 5xx 收场）。
+        raise RuntimeError(f"thread_index 行在认领中消失（并发删除窗口）：{entry.thread_id}")
 
     async def list_thread_index(
         self, user_id: str, *, module: str | None = None, limit: int = 50
@@ -268,8 +275,7 @@ class _CoreSqlStoreBase:
 
     async def get_node(self, thread_id: str, node_id: str) -> MessageNode | None:
         rows = await self._fetch_all(
-            f"SELECT {self._NODE_COLUMNS} FROM message_nodes"
-            " WHERE thread_id = ? AND node_id = ?",
+            f"SELECT {self._NODE_COLUMNS} FROM message_nodes WHERE thread_id = ? AND node_id = ?",
             (thread_id, node_id),
         )
         return self._node_from_row(rows[0]) if rows else None
@@ -309,8 +315,7 @@ class _CoreSqlStoreBase:
             return await self.get_node(thread_id, node_id) is not None
         params.extend((thread_id, node_id))
         rowcount = await self._execute(
-            f"UPDATE message_nodes SET {', '.join(sets)}"
-            " WHERE thread_id = ? AND node_id = ?",
+            f"UPDATE message_nodes SET {', '.join(sets)} WHERE thread_id = ? AND node_id = ?",
             tuple(params),
         )
         return rowcount > 0
@@ -324,8 +329,7 @@ class _CoreSqlStoreBase:
         marks = ", ".join("?" for _ in node_ids)
         value = self._to_sql_ts(time.time()) if deleted else None
         return await self._execute(
-            f"UPDATE message_nodes SET deleted_at = ?"
-            f" WHERE thread_id = ? AND node_id IN ({marks})",
+            f"UPDATE message_nodes SET deleted_at = ? WHERE thread_id = ? AND node_id IN ({marks})",
             (value, thread_id, *node_ids),
         )
 

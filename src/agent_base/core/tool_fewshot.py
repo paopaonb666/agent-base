@@ -19,12 +19,13 @@
 
 from __future__ import annotations
 
-import json
 import asyncio
+import json
 import logging
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Sequence
+from typing import TYPE_CHECKING, Any
 
 from agent_base.core.tool_routing import (
     NullToolEmbedder,
@@ -146,16 +147,14 @@ class ToolFewShot:
         scored = sorted(
             (
                 (cosine_similarity(query_vectors[0], vector), example)
-                for vector, example in zip(self._vectors or [], self._examples)
+                for vector, example in zip(self._vectors or [], self._examples, strict=True)
             ),
             key=lambda item: item[0],
             reverse=True,
         )
         return scored[: self._top_n]
 
-    async def render_segment(
-        self, query: str, *, available: Iterable[str] | None = None
-    ) -> str:
+    async def render_segment(self, query: str, *, available: Iterable[str] | None = None) -> str:
         """渲染注入段；空串 = 本轮不注入（调用方据此零变更）。
 
         ``available`` 是当前绑定给模型的工具名集合：未绑定工具的样本被
