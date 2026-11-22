@@ -232,7 +232,24 @@ def make_approval_tool_executor(
                     content=handler(exc, tool_name), tool_call_id=call_id, name=tool_name
                 )
 
-        results = await asyncio.gather(*(_run_one(tc) for tc in calls))
+        # 兄弟任务治理（R3-1，2026-11-23）：gather 在首个异常（嵌套
+        # interrupt 的 GraphBubbleUp）时立即上抛但不取消兄弟——慢速副作用
+        # 工具在图暂停后继续跑完，resume 后节点重执行又是一遍（僵尸执行
+        # + 双份副作用）。手工编排：GraphBubbleUp 时取消其余兄弟再上抛；
+        # 其他异常保持 gather 原语义（并发执行，首异常上抛，兄弟自然
+        # 跑完——错误路径的 ToolMessage 不抛出，这里不触发）。
+        tasks = [asyncio.ensure_future(_run_one(tc)) for tc in calls]
+        if len(tasks) == 1:
+            results = [await tasks[0]]
+            return {"messages": results}
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return {"messages": list(results)}
 
     return execute_with_approval

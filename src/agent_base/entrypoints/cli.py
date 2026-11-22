@@ -43,6 +43,7 @@ from agent_base.core.bootstrap import (
     create_runtime,
 )
 from agent_base.core.config import SettingsError
+from agent_base.core.threads import ThreadId
 from agent_base.extensions.observability import (
     get_request_id,
     log_tracing_config,
@@ -141,10 +142,32 @@ async def _run(args: argparse.Namespace) -> int:
     except SettingsError as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        # ValidationError 等配置期错误同归一口径（R2-07）：pydantic 裸
+        # dump 是堆栈噪声，一行可行动文案 + exit 2 才是对齐的出口。
+        from pydantic import ValidationError
+
+        if isinstance(exc, ValidationError):
+            first: dict[str, Any] = dict(exc.errors()[0]) if exc.errors() else {}
+            print(
+                f"configuration error: {first.get('loc', ())} -> {first.get('msg', exc)}",
+                file=sys.stderr,
+            )
+            return 2
+        raise
 
     setup_logging(json_lines=runtime.settings.observability.log_json)
     log_tracing_config()
     thread_id = args.thread_id or uuid.uuid4().hex[:12]
+    # CLI 与 HTTP 同口径校验（R2-06）：含 ":" 等 Web 面非法字符的 id 会
+    # 造出 HTTP 面永远不可达的线程（422 拒收），列表/审计面也随之失真。
+    parsed_thread = ThreadId.try_parse(f"{args.module}:{thread_id}")
+    if args.thread_id and parsed_thread is None:
+        print(
+            f"configuration error: --thread-id {thread_id!r} 含非法字符（只允许字母数字 _ . -）",
+            file=sys.stderr,
+        )
+        return 2
     try:
         with request_id():
             logger.info("cli: start module=%s thread_id=%s", args.module, thread_id)

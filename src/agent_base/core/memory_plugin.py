@@ -113,11 +113,24 @@ async def build_memory_plugin(
 
 
 def load_memory_routers() -> list[APIRouter]:
-    """记忆管理 API 的路由（未启用时应由调用方跳过）。"""
+    """记忆管理 API 的路由（未启用时应由调用方跳过）。
+
+    entry.load() 的原始 ImportError 归一为 MemoryPluginError（R2-03）：
+    三方包注册了 routes 入口但模块坏掉时，基座 create_app 能以统一
+    降级路径处理（记忆面 503），而不是裸堆栈杀死整体启动。
+    """
     entry = _select(_ROUTES)
     if entry is None:
         raise _missing()
-    return list(entry.load()())
+    try:
+        return list(entry.load()())
+    except MemoryPluginError:
+        raise
+    except Exception as exc:
+        raise MemoryPluginError(
+            f"memory plugin routes entry point {entry.value!r} failed to import: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
 
 
 __all__ = [

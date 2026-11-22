@@ -59,6 +59,12 @@ def _normalize_url(url: str) -> str:
     保守归一：query 保留（分页/参数可能改变内容），只去掉确定不影响
     正文的 fragment 与尾斜杠——宁可多抓一次，不可错配内容。
     """
+    # scheme+host 小写（R5 探针，2026-11-23）：URL 主机大小写不敏感——
+    # 两种书写归成同键，抓取缓存与聚合去重不再重复；路径大小写保留
+    # （可能敏感）。
+    scheme, rest = url.split("://", 1) if "://" in url else ("", url)
+    head, sep, tail = rest.partition("/")
+    url = (scheme.lower() + "://" + head.lower() + sep + tail) if scheme else url
     base, _, fragment = url.partition("#")
     if fragment.startswith("/"):
         # hash 路由的 fragment 是页面路径（账本 解析-07，2026-11-23）：

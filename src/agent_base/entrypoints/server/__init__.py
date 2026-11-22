@@ -30,6 +30,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from agent_base import __version__
 from agent_base.core.bootstrap import AgentRuntime, create_runtime
@@ -124,6 +125,8 @@ def create_app(
             await rt.close()
 
     app = FastAPI(title="agent-base", version=__version__, lifespan=lifespan)
+    # 请求体上限（parity-11）：10MB 覆盖最大附件注入与合法 JSON 载荷。
+    _MAX_BODY_BYTES = 10 * 1024 * 1024
     metrics = Metrics()
     app.state.metrics = metrics
     app.state.auth_backend = auth_backend if auth_backend is not None else HmacHeaderAuth()
@@ -145,12 +148,39 @@ def create_app(
     )
 
     @app.middleware("http")
+    async def body_size_middleware(request: Request, call_next: Any) -> Any:
+        # JSON 请求体上限（parity-11，2026-11-23）：FastAPI/uvicorn 默认
+        # 无 body 大小限制——单请求物化 1-2GB 进堆后才轮到字段校验，
+        # 多租户/无鉴权部署是直 OOM 面。按 Content-Length 预检，覆盖
+        # 常规客户端；chunked 传输无该头，本预检不覆盖（R2-05 如实
+        # 声明：uvicorn/Starlette 无读取上限，网关层限流是完整防线），
+        # 上游字段校验（max_length）兜底典型载荷。
+        content_length = request.headers.get("content-length")
+        if (
+            content_length
+            and content_length.isdigit()
+            and int(content_length) > _MAX_BODY_BYTES
+        ):
+            return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"请求体过大：> {_MAX_BODY_BYTES} 字节"},
+                )
+        return await call_next(request)
+
+    @app.middleware("http")
     async def observability_middleware(request: Request, call_next: Any) -> Any:
         client_rid = request.headers.get("X-Request-ID") or ""
         rid = client_rid if REQUEST_ID_RE.fullmatch(client_rid) else new_request_id()
         started = time.perf_counter()
         with request_id(rid):
-            response = await call_next(request)
+            try:
+                response = await call_next(request)
+            except Exception:
+                # 失败路径同样要 trace 头与指标（R2-04）：未处理异常的 500
+                # 恰是排查价值最高的请求。
+                response = JSONResponse(
+                    status_code=500, content={"detail": "internal server error"}
+                )
         response.headers["X-Request-ID"] = rid
         # B4/B5 经验：用路由模板打 label，绝不用原始路径——
         # 原始路径（每个 thread id 一条）会让指标基数爆炸。404/405 没有

@@ -36,14 +36,23 @@ router = APIRouter(prefix="/v1", tags=["files"])
 _UPLOAD_CHUNK_BYTES = 1 << 20
 
 
-async def _owned_file(rt: Any, file_id: str, user_id: str) -> UploadedFileInfo:
-    """取附件并校验属主；404 掩蔽（filestore 缺席由调用方先判）。"""
+async def _owned_file(
+    rt: Any, file_id: str, user_id: str, *, allow_unowned: bool = False
+) -> UploadedFileInfo:
+    """取附件并校验属主；404 掩蔽（filestore 缺席由调用方先判）。
+
+    ``allow_unowned`` 仅撤销端点开启（R4-10，2026-11-23）：遗留无主行
+    （user_id=''）的声明语义是"允许任意已验身份用户**撤销**"——读面
+    （preview/chunks/raw）此前同样放行，任意用户可读他人线程遗留的正文
+    与原始字节，超出声明范围。allow_unowned 缺席时 '' 一律 404。
+    """
     file_store = rt.file_store
     if file_store is None:
         raise HTTPException(status_code=503, detail="附件存储未启用（存储后端不可用）")
     infos = await file_store.get_many([file_id])
     info = infos[0] if infos else None
-    if info is None or info.user_id not in ("", user_id):
+    owned = info is not None and (info.user_id == user_id or (allow_unowned and info.user_id == ""))
+    if not owned:
         # 404 而非 403：不向第三方泄露文件 id 的存在性。
         raise HTTPException(status_code=404, detail=f"文件不存在：{file_id}")
     return cast(UploadedFileInfo, info)
@@ -168,7 +177,9 @@ async def revoke_file(
     if not known_module(rt, module):
         raise HTTPException(status_code=404, detail=f"unknown module {module!r}")
     # 属主校验（不存在/非属主即 404）；返回值本身在撤销路径不需要。
-    await _owned_file(rt, file_id, user_id)
+    # 无主遗留行的"允许任意已验身份用户撤销"语义只在此端点开启
+    # （R4-10：读面不再放行 ''）。
+    await _owned_file(rt, file_id, user_id, allow_unowned=True)
     assert rt.file_store is not None
     deleted = await rt.file_store.delete_file(file_id)
     memory = memory_or_none(rt)
@@ -283,10 +294,14 @@ async def search_knowledge(
     if not query:
         raise HTTPException(status_code=422, detail="q 不能为空")
     scored = await memory.search_knowledge(
-        user_id=user_id, agent_id=None, query=query, top_k=max(1, min(limit, 20))
+        user_id=user_id,
+        agent_id=None,
+        query=query,
+        top_k=max(1, min(limit, 20)),
+        # file_id 下推（R4-4）：此前全体 top-k 截断后才过滤——目标文件的
+        # 最佳分块排在全体 top-k 之外即空返回。
+        file_id=file_id,
     )
-    if file_id is not None:
-        scored = [item for item in scored if item.chunk.file_id == file_id]
     # 文件名补全（尽力而为）：分块已按 user_id 隔离，名字只做展示。
     names: dict[str, str] = {}
     if rt.file_store is not None and scored:

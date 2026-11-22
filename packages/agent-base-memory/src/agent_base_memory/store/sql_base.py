@@ -290,7 +290,10 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
             else:
                 sql += " AND agent_id = ?"
             params.append(agent_id)
-        sql += " ORDER BY updated_at DESC LIMIT ?"
+        # 同秒/同微秒并列时以 memory_id 决稳（parity-23，2026-11-23）：
+        # INSERT OR REPLACE 重写会翻 rowid，无次序键的并列返回序可互换
+        # ——检索确定性与分页稳定性都依赖它。
+        sql += " ORDER BY updated_at DESC, memory_id DESC LIMIT ?"
         params.append(max(1, limit))
         rows = await self._fetch_all(sql, params)
         return [self._record_from_row(row) for row in rows]
@@ -317,7 +320,7 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
             f"SELECT {self._MEMORY_COLUMNS} FROM memories WHERE status = 'active'"
             " AND memory_id NOT LIKE 'profile:%'"
             " AND (embedding IS NULL OR embedding_dim IS NULL OR embedding_dim != ?)"
-            " ORDER BY updated_at DESC LIMIT ?",
+            " ORDER BY updated_at DESC, memory_id DESC LIMIT ?",
             (dims, max(1, limit)),
         )
         return [self._record_from_row(row) for row in rows]
@@ -508,54 +511,9 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
         await self._execute("DELETE FROM doc_chunks WHERE thread_id = ?", (thread_id,))
         await self._execute("DELETE FROM session_summaries WHERE thread_id = ?", (thread_id,))
 
-    # -- 计划快照（plan_snapshots；M10 跨轮延续） ------------------------------------
-    async def save_plan(
-        self,
-        *,
-        thread_id: str,
-        module: str,
-        tasks: list[dict[str, Any]],
-        cursor: int,
-        replans: int,
-    ) -> None:
-        await self._execute(
-            self._replace_into(
-                "plan_snapshots",
-                ("thread_id", "module", "tasks_json", "cursor", "replans", "updated_at"),
-            ),
-            (
-                thread_id,
-                module,
-                json.dumps(tasks, ensure_ascii=False),
-                int(cursor),
-                int(replans),
-                self._to_sql_ts(time.time()),
-            ),
-        )
-
-    async def get_plan(self, thread_id: str) -> dict[str, Any] | None:
-        rows = await self._fetch_all(
-            "SELECT module, tasks_json, cursor, replans FROM plan_snapshots WHERE thread_id = ?",
-            (thread_id,),
-        )
-        if not rows:
-            return None
-        module, tasks_json, cursor, replans = rows[0]
-        try:
-            tasks = json.loads(tasks_json or "[]")
-        except ValueError:
-            tasks = []
-        return {
-            "thread_id": thread_id,
-            "module": str(module or ""),
-            "tasks": tasks if isinstance(tasks, list) else [],
-            "cursor": int(cursor or 0),
-            "replans": int(replans or 0),
-        }
-
-    async def delete_plan(self, thread_id: str) -> None:
-        await self._execute("DELETE FROM plan_snapshots WHERE thread_id = ?", (thread_id,))
-
+    # 计划快照（plan_snapshots）归 core.storage 所有（0.3.0 拆分）——
+    # 记忆包不建该表，plan 三方法已摘除（R4-8）：documented 入口
+    # 调用即 OperationalError，属带雷遗留接口。
     # -- 操作审计 --------------------------------------------------------------------
     async def record_op(self, op: MemoryOp) -> None:
         await self._execute(

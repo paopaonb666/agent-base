@@ -331,7 +331,15 @@ class _TimeoutTool(BaseTool):
                         # （与同步路径不同），仍默认关闭、由配置显式打开。
                         delay = self.resilience.backoff_delay(attempt)
                         self._log_retry(attempt, attempts, delay, error_text)
-                        await asyncio.sleep(delay)
+                        try:
+                            await asyncio.sleep(delay)
+                        except asyncio.CancelledError:
+                            # 取消落在退避睡眠上（R3-4）：outcome 已是
+                            # timeout——不改判就会以 timeout 入注册表，
+                            # 违反 X3 的 cancelled 不入账不变量。
+                            outcome = "cancelled"
+                            error_text = f"tool {self.name!r} cancelled during retry backoff"
+                            raise
                         continue
                     raise ToolTimeoutError(error_text) from exc
                 except asyncio.CancelledError:
@@ -348,7 +356,13 @@ class _TimeoutTool(BaseTool):
                     if self._should_retry(attempt, attempts, exc=exc):
                         delay = self.resilience.backoff_delay(attempt)
                         self._log_retry(attempt, attempts, delay, error_text)
-                        await asyncio.sleep(delay)
+                        try:
+                            await asyncio.sleep(delay)
+                        except asyncio.CancelledError:
+                            # 同 R3-4：error 重试退避中的取消改判。
+                            outcome = "cancelled"
+                            error_text = f"tool {self.name!r} cancelled during retry backoff"
+                            raise
                         continue
                     raise
             raise RuntimeError(  # pragma: no cover - _should_retry 保证最后一轮不 continue

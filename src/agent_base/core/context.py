@@ -279,8 +279,37 @@ def build_model_input(messages: list[Any], *, max_tokens: int) -> list[Any]:
     # 旧工具结果折叠（目录 #32）：早轮工具输出换占位副本（配对完整，
     # 原对象不动）；最近 2 轮保持原样供模型衔接。
     body = _fold_old_tool_results(body)
+    # 悬挂剥除（parity-05）：非末尾的无结果 ai(tool_calls) 不进输入。
+    body = _strip_dangling_tool_calls(body)
     # 冻结段置顶：与本轮贴尾注入互不干扰，二者合计构成完整注入面。
     return ([frozen_message] if frozen_message is not None else []) + body
+
+
+def _strip_dangling_tool_calls(body: list[Any]) -> list[Any]:
+    """剥除非末尾的悬挂 AI(tool_calls)（parity-05，2026-11-23）。
+
+    取消/中断落在工具轮中途时，state 里留下无结果的 ``ai(tool_calls)``
+    ——后续新 invoke 的模型输入以「tool must follow tool_calls」被
+    provider 400 拒绝（该分支此后每轮必炸，java 镜像同病已修
+    stripDanglingToolCalls）。末尾悬挂形态保留：它是即将执行的在途
+    工具轮（graph 调度语义），剥掉反而破坏审批门/工具节点的续跑。
+    """
+    answered: set[str] = set()
+    for message in body:
+        if getattr(message, "type", "") == "tool":
+            answered.add(str(getattr(message, "tool_call_id", "")))
+    kept: list[Any] = []
+    for message in body:
+        calls = getattr(message, "tool_calls", None) or []
+        if (
+            getattr(message, "type", "") == "ai"
+            and calls
+            and message is not body[-1]
+            and not all(str(tc.get("id")) in answered for tc in calls)
+        ):
+            continue
+        kept.append(message)
+    return kept
 
 
 # 多段 content 的文本提取的公开别名（planner 等模块复用）。

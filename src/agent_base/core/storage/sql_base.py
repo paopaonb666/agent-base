@@ -151,7 +151,9 @@ class _CoreSqlStoreBase:
         if module is not None:
             sql += " AND module = ?"
             params.append(module)
-        sql += " ORDER BY updated_at DESC LIMIT ?"
+        # 决稳（R4-7）：MySQL TIMESTAMP(0) 旧库/同秒并列按 thread_id 次序
+        # 键，跨请求顺序不翻转（sqlite 微秒精度依赖同一设计前提）。
+        sql += " ORDER BY updated_at DESC, thread_id DESC LIMIT ?"
         params.append(max(1, limit))
         rows = await self._fetch_all(sql, params)
         return [self._thread_from_row(row) for row in rows]

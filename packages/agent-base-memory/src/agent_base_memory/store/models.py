@@ -32,8 +32,19 @@ def new_memory_id() -> str:
 
 
 def profile_memory_id(user_id: str) -> str:
-    """某用户画像记录的确定性 id。"""
-    return f"{PROFILE_ID_PREFIX}{user_id}"
+    """某用户画像记录的确定性 id。
+
+    user_id 超长（auth 允许 1-64 字符）时经 md5 折叠——memories.memory_id
+    是 VARCHAR(40)，拼接形态最长 8+64=72 字符，MySQL strict mode 下画像
+    读写直接 500（R4-3，2026-11-23）。折叠确定性：同一 user_id 恒映射
+    同一 id，画像语义不变；短 id 保持可读形态不迁移。
+    """
+    if len(user_id) <= 24:
+        return f"{PROFILE_ID_PREFIX}{user_id}"
+    import hashlib
+
+    digest = hashlib.md5(user_id.encode("utf-8")).hexdigest()[:20]
+    return f"{PROFILE_ID_PREFIX}{digest}"
 
 
 class MemoryStoreError(ValueError):

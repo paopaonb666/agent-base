@@ -106,7 +106,13 @@ class MemoryServicePort(MemoryPort, Protocol):
     async def revoke_document(self, *, file_id: str, user_id: str) -> int: ...
 
     async def search_knowledge(
-        self, *, user_id: str, agent_id: str | None, query: str, top_k: int | None = None
+        self,
+        *,
+        user_id: str,
+        agent_id: str | None,
+        query: str,
+        top_k: int | None = None,
+        file_id: str | None = None,
     ) -> list[Any]: ...
 
     async def list_file_chunks(

@@ -111,7 +111,15 @@ async def tree_write_lock(
         interval = renew_interval if renew_interval is not None else _TREE_LOCK_TTL_SECONDS / 3
         while True:
             await asyncio.sleep(interval)
-            renewed = await redis.renew_lock(key, token, ttl_seconds=_TREE_LOCK_TTL_SECONDS)
+            try:
+                renewed = await redis.renew_lock(key, token, ttl_seconds=_TREE_LOCK_TTL_SECONDS)
+            except Exception:
+                # 瞬时 Redis 异常不杀续租任务（R3-3）：任务带异常死亡后
+                # TTL 到期、第二写方进临界区——scheduler._renew_lock_heartbeat
+                # 对同一调用有 try/except + continue，这里对齐。只有锁已
+                # 易主（compare-and-expire 返回 False）才停手。
+                logger.warning("tree: 会话锁续租请求失败（下个心跳重试）", exc_info=True)
+                continue
             if not renewed:
                 return
 

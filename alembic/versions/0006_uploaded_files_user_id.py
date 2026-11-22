@@ -26,7 +26,15 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    """升级 schema：uploaded_files 补 user_id 列（幂等）。"""
+    """升级 schema：uploaded_files 补 user_id 列（幂等）。
+
+    幂等守卫（R4-1，2026-11-23）：项目声明"应用先跑、表已被惰性建出
+    后，alembic 再执行不能炸"——runtime-first 的 MySQL DDL 建表即含
+    user_id，裸 ALTER 会报 Duplicate column 断链。按 inspector 判存再改。
+    """
+    columns = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("uploaded_files")}
+    if "user_id" in columns:
+        return
     op.execute(
         sa.text(
             "ALTER TABLE `uploaded_files`"

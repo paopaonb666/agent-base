@@ -1104,6 +1104,11 @@ class Settings(BaseSettings):
         # 失败。（env 空值已在 source 层按未设置处理，落默认值。）
         if not value:
             raise ValueError("AGENT_MODULES must not be empty")
+        duplicates = sorted({name for name in value if value.count(name) > 1})
+        if duplicates:
+            # 契约（.env.example：未知名字或重复会导致启动失败）此前未兑现
+            # （R5 探针，2026-11-23）——重复清单静默接受，模块注册行为未定义。
+            raise ValueError(f"AGENT_MODULES contains duplicates: {duplicates}")
         return value
 
     # 模块包（导入前缀）搜索顺序；默认只有基座自带的样板模块包。

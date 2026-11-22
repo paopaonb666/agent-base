@@ -451,10 +451,16 @@ class MemoryService:
         query: str,
         top_k: int | None = None,
         use_rerank: bool = True,
+        file_id: str | None = None,
     ) -> list[ScoredChunk]:
         """知识库混合检索（向量 + BM25 + 时间衰减 [+ 精排，ADR-004]）。"""
         return await self.knowledge.search_knowledge(
-            user_id=user_id, agent_id=agent_id, query=query, top_k=top_k, use_rerank=use_rerank
+            user_id=user_id,
+            agent_id=agent_id,
+            query=query,
+            top_k=top_k,
+            use_rerank=use_rerank,
+            file_id=file_id,
         )
 
     def _hybrid_weights(self) -> dict[str, float]:

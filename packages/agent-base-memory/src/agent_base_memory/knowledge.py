@@ -138,9 +138,15 @@ class KnowledgeService:
         query: str,
         top_k: int | None = None,
         use_rerank: bool = True,
+        file_id: str | None = None,
     ) -> list[ScoredChunk]:
-        """知识库混合检索（向量 + BM25 + 时间衰减 [+ 精排，ADR-004]）。"""
-        chunks = await self._store.list_chunks(user_id, agent_id=agent_id)
+        """知识库混合检索（向量 + BM25 + 时间衰减 [+ 精排，ADR-004]）。
+
+        ``file_id`` 下推到候选层（R4-4，2026-11-23）：此前全体 top-k 截断
+        之后才由路由层过滤——目标文件的最佳分块排在全体 top-k 之外即空
+        返回。list_chunks 原生支持 file_id，直接下推。
+        """
+        chunks = await self._store.list_chunks(user_id, agent_id=agent_id, file_id=file_id)
         if len(chunks) >= 2000:
             # 容量契约（H2）：同召回候选——静默截断会让"检索质量莫名
             # 下降"，这里显式告警。

@@ -56,7 +56,7 @@ class SqliteMemoryStore(_SqlMemoryStoreBase):
     def _from_sql_ts(self, value: Any) -> float:
         try:
             return datetime.fromisoformat(str(value)).timestamp()
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OSError):  # Windows pre-1970（R4-6）
             # 坏时间戳静默伪装成"刚刚更新"会污染时间衰减排序：显式告警
             # 而不是无声兜底（L3）。
             logger.warning("sqlite memory store: 无法解析时间戳 %r，按当前时间兜底", value)

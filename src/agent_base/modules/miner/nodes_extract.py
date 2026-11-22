@@ -490,6 +490,15 @@ def make_extract_node(ctx: ModuleContext) -> NodeFn:
             for task in fetch_cache.values():
                 if not task.done():
                     task.cancel()
+            # 抽取任务一并取消（R3-6）：节点被取消（客户端断流）时只清
+            # fetch_cache 的话，停在模型调用/信号量上的 _guarded 任务照常
+            # 跑完、排队的候选抢占信号量**发起新的模型调用**——断开后
+            # token 消耗不停，与 sse 取消契约矛盾。
+            for future in futures:
+                if not future.done():
+                    future.cancel()
+            leftover = [task for task in fetch_cache.values() if not task.done()]
+            await asyncio.gather(*futures, *leftover, return_exceptions=True)
         return {"candidates": working, "records": records, "errors": errors}
 
     return extract_node

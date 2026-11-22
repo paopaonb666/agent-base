@@ -403,7 +403,13 @@ async def _event_stream(
         # 中止（token 消耗停止）。
         for task in (producer, heartbeat):
             task.cancel()
-        await asyncio.gather(producer, heartbeat, return_exceptions=True)
+        # 二次取消防护（R3-2）：uvicorn 关停/anyio 双重取消域会在本 await
+        # 上再投一次 CancelledError——裸 gather 被击穿后 release 永不执行，
+        # 线程 run lock 永久泄漏（此后一直 409）。shield + 抑制：任何取消
+        # 序都先走到 release。图执行已被取消，先释放是安全的（producer
+        # 残余只是有界哨兵自旋）。
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.shield(asyncio.gather(producer, heartbeat, return_exceptions=True))
         if run_lock is not None:
             run_lock.release()
             # 无主锁清理（账本 流式-9）：_RUN_LOCKS 条目随线程数无界累积。

@@ -134,7 +134,9 @@ class HmacHeaderAuth:
             expected = hmac.new(
                 secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256
             ).hexdigest()
-            if not hmac.compare_digest(sig, expected):
+            # 非 ASCII 签名头（代理/原始字节按 latin-1 解码）会让
+            # compare_digest 抛 TypeError——按 401 拒绝而非 500（R2-01）。
+            if not sig.isascii() or not hmac.compare_digest(sig, expected):
                 raise HTTPException(
                     status_code=401,
                     detail="X-User-Sig 缺失或不正确：该部署已启用记忆身份鉴权",

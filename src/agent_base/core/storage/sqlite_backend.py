@@ -48,7 +48,7 @@ class CoreSqliteStore(_CoreSqlStoreBase):
     def _from_sql_ts(self, value: Any) -> float:
         try:
             return datetime.fromisoformat(str(value)).timestamp()
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OSError):  # Windows pre-1970 → OSError 22（R4-6）
             logger.warning("sqlite core store: 无法解析时间戳 %r，按当前时间兜底", value)
             return time.time()
 

@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS uploaded_files (
   warning VARCHAR(500) NOT NULL DEFAULT '',
   extracted_text LONGTEXT,
   content LONGBLOB,
-  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_uf_thread (thread_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 """
 
@@ -216,7 +217,7 @@ class SqliteUploadedFileStore:
         # default_factory=time.time——"上传时间"漂移成本次查询时刻。
         created_at = time.time()
         if row[13] is not None:
-            with contextlib.suppress(ValueError):
+            with contextlib.suppress(ValueError, OSError):  # Windows pre-1970（R4-6）
                 created_at = datetime.fromisoformat(str(row[13])).timestamp()
         return UploadedFileInfo(
             file_id=row[0],

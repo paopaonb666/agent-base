@@ -295,3 +295,52 @@ def test_property_estimate_monotone_nonneg(a: str, b: str) -> None:
     assert estimate_tokens(a) >= 0
     assert estimate_tokens(a + b) >= estimate_tokens(a)
     assert estimate_tokens(a + b) >= estimate_tokens(b)
+
+
+def test_dangling_tool_calls_stripped_from_input() -> None:
+    """parity-05：非末尾的无结果 ai(tool_calls) 不进模型输入（provider
+    会以 tool must follow tool_calls 400 拒绝整轮）。取消/中断残留形态。"""
+    msgs: list[Any] = [
+        HumanMessage(content="第一问"),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "web_fetch", "args": {"url": "u"}, "id": "c1"}],
+        ),
+        HumanMessage(content="换个话题"),
+    ]
+    out = build_model_input(msgs, max_tokens=2000)
+    assert not any(
+        getattr(m, "type", "") == "ai" and getattr(m, "tool_calls", None) for m in out
+    ), "悬挂 ai(tool_calls) 进了模型输入（parity-05）"
+
+
+def test_inflight_tail_tool_calls_kept() -> None:
+    """末尾悬挂保留：在途工具轮（审批门/工具节点续跑）不被误剥。"""
+    msgs: list[Any] = [
+        HumanMessage(content="查一下"),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "web_fetch", "args": {"url": "u"}, "id": "c1"}],
+        ),
+    ]
+    out = build_model_input(msgs, max_tokens=10_000)
+    assert any(getattr(m, "type", "") == "ai" and getattr(m, "tool_calls", None) for m in out), (
+        "末尾在途工具轮被误剥"
+    )
+
+
+@settings(max_examples=50, deadline=None)
+@given(_message_lists())
+def test_property_no_unanswered_ai_calls_unless_tail(msgs: list[Any]) -> None:
+    """配对强化（parity-05）：除末尾外，结果中每个 ai(tool_calls) 的每个
+    调用都必须有对应 ToolMessage 应答。"""
+    out = build_model_input(msgs, max_tokens=3000)
+    answered = {
+        str(getattr(m, "tool_call_id", "")) for m in out if getattr(m, "type", "") == "tool"
+    }
+    for pos, m in enumerate(out):
+        calls = getattr(m, "tool_calls", None) or []
+        if getattr(m, "type", "") == "ai" and calls and pos < len(out) - 1:
+            assert all(str(tc["id"]) in answered for tc in calls), (
+                "非末尾悬挂 ai(tool_calls) 泄漏（parity-05）"
+            )
