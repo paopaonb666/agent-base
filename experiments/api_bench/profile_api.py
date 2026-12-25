@@ -1,7 +1,7 @@
 """热路径 profiling：invoke（SSE）/ continue / jump / DELETE thread。
 
-在基准环境（sqlite 后端 + 无限脚本化 LLM）下用 cProfile 采集热点，
-输出按 cumtime 排序的 top 函数。用法::
+在基准环境（mysql 后端 + 无限脚本化 LLM；环境变量与临时库由 bench_api
+统一管理）下用 cProfile 采集热点，输出按 cumtime 排序的 top 函数。用法::
 
     python experiments/api_bench/profile_api.py [invoke|continue|jump|delete] [iters]
 """
@@ -10,32 +10,26 @@ from __future__ import annotations
 
 import asyncio
 import cProfile
-import os
 import pstats
 import sys
 from pathlib import Path
 
-_BENCH_DIR = "D:/agent-base/.bench-profile-tmp"
-os.makedirs(_BENCH_DIR, exist_ok=True)
-os.environ["CHECKPOINTER_BACKEND"] = "sqlite"
-os.environ["CHECKPOINTER_SQLITE_PATH"] = str(Path(_BENCH_DIR) / "profile.db")
-os.environ["REDIS_ENABLED"] = "false"
-os.environ["LOG_QUEUE_ENABLED"] = "false"
-os.environ["SCHEDULER_ENABLED"] = "false"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
-sys.path.insert(0, "D:/agent-base/src")
-sys.path.insert(0, "D:/agent-base/tests")
+sys.path.insert(0, str(_REPO_ROOT / "experiments" / "api_bench"))
+sys.path.insert(0, str(_REPO_ROOT / "src"))
+sys.path.insert(0, str(_REPO_ROOT / "tests"))
 
 import httpx  # noqa: E402
 
+# bench_api 在导入时设定 MySQL 基准环境变量（随机后缀临时库）。
+from bench_api import _build_runtime, create_bench_database, drop_bench_database  # noqa: E402
+
+from agent_base.core.bootstrap import AgentRuntime  # noqa: E402
 from agent_base.entrypoints.server import create_app  # noqa: E402
 
-sys.path.insert(0, "D:/agent-base/experiments/api_bench")
-from bench_api import _build_runtime  # noqa: E402
 
-
-async def _run_profile(target: str, iters: int) -> None:
-    rt = await _build_runtime()
+async def _profile(target: str, iters: int, rt: AgentRuntime) -> None:
     app = create_app(runtime=rt)
     transport = httpx.ASGITransport(app=app)  # type: ignore[arg-type]
     async with (
@@ -105,6 +99,18 @@ async def _run_profile(target: str, iters: int) -> None:
         order = sys.argv[3] if len(sys.argv) > 3 else "cumulative"
         print(f"===== target={target} iters={iters} order={order} =====")
         stats.sort_stats(order).print_stats(60)
+
+
+async def _run_profile(target: str, iters: int) -> None:
+    create_bench_database()
+    try:
+        rt = await _build_runtime()
+        try:
+            await _profile(target, iters, rt)
+        finally:
+            await rt.close()
+    finally:
+        drop_bench_database()
 
 
 if __name__ == "__main__":

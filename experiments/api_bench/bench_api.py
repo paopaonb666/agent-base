@@ -1,18 +1,26 @@
 """全接口响应速度基准（api_bench）。
 
 方法论：
-- 生产形态装配：CHECKPOINTER_BACKEND=sqlite（对话持久化、线程索引、
-  附件存储全部落 sqlite），Redis/日志外送关闭（与默认部署一致）。
+- 生产形态装配：CHECKPOINTER_BACKEND=mysql（对话持久化、线程索引、附件
+  存储全部落 MySQL），Redis/日志外送关闭。库是 bench **自建自删**的随机
+  后缀临时库，表结构经两条 alembic 链生成——与 docker-compose 的部署路径
+  同构（``--schema runtime`` 改为运行时自举，用于 MySQL 5.7 兼容路径）。
 - LLM 用无限脚本化替身（零网络），使测得的是**框架/存储/序列化开销**
   而非外部模型时延。
 - 经 httpx ASGITransport 直连 ASGI 栈（含全部中间件：CORS、body 上限、
   可观测性、路由、依赖注入、序列化），排除 TCP/网络噪声。
 - 每端点先预热（5 次）再计时；流式端点计时到流完整消费完毕。
-- 输出 min/p50/mean/p95/max（毫秒）与状态码，存 JSON 供前后对比。
+- 输出 min/p50/mean/p95/max（毫秒）与状态码，存 JSON 供前后对比。结果
+  里记录 MySQL 服务端版本与表结构来源——不同版本之间数字不可直接比。
 
 用法::
 
     python experiments/api_bench/bench_api.py [--iters-light 200] [--tag base]
+
+连接参数取进程环境里的 ``CHECKPOINTER_MYSQL_{HOST,PORT,USER,PASSWORD}``
+（默认 127.0.0.1:3306 / root / 空密码）；库名恒为随机后缀，环境里的
+``CHECKPOINTER_MYSQL_DATABASE`` 被覆盖——bench 永远不会写进既有库。建库
+账号需要 CREATE DATABASE 权限。
 """
 
 from __future__ import annotations
@@ -24,21 +32,27 @@ import json
 import os
 import statistics
 import sys
-import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# 随机后缀的临时库：bench 自建自删，绝不触碰连接参数指向的既有库。
+_BENCH_DATABASE = f"agent_base_bench_{uuid.uuid4().hex[:8]}"
+
 # 环境变量必须在导入本项目的任何模块之前设定。
-_BENCH_DIR = tempfile.mkdtemp(prefix="agent-base-bench-")
-os.environ["CHECKPOINTER_BACKEND"] = "sqlite"
-os.environ["CHECKPOINTER_SQLITE_PATH"] = str(Path(_BENCH_DIR) / "bench.db")
+os.environ["CHECKPOINTER_BACKEND"] = "mysql"
+for _key, _default in (("HOST", "127.0.0.1"), ("PORT", "3306"), ("USER", "root"), ("PASSWORD", "")):
+    os.environ.setdefault(f"CHECKPOINTER_MYSQL_{_key}", _default)
+os.environ["CHECKPOINTER_MYSQL_DATABASE"] = _BENCH_DATABASE
 os.environ["REDIS_ENABLED"] = "false"
 os.environ["LOG_QUEUE_ENABLED"] = "false"
 os.environ["SCHEDULER_ENABLED"] = "false"
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
+sys.path.insert(0, str(_REPO_ROOT / "src"))
+sys.path.insert(0, str(_REPO_ROOT / "tests"))
 
 import httpx  # noqa: E402
 from langchain_core.messages import AIMessage  # noqa: E402
@@ -52,6 +66,52 @@ from agent_base.extensions.memory import build_checkpointer  # noqa: E402
 from agent_base.modules.chat.module import ChatModule  # noqa: E402
 from agent_base.modules.writer.module import WriterModule  # noqa: E402
 from fakes import ScriptedChatModel  # noqa: E402
+
+
+def _admin_connect() -> Any:
+    """不选库的管理连接（建库 / 删库 / 探版本）。"""
+    import pymysql  # type: ignore[import-untyped]
+
+    return pymysql.connect(
+        host=os.environ["CHECKPOINTER_MYSQL_HOST"],
+        port=int(os.environ["CHECKPOINTER_MYSQL_PORT"]),
+        user=os.environ["CHECKPOINTER_MYSQL_USER"],
+        password=os.environ["CHECKPOINTER_MYSQL_PASSWORD"],
+        autocommit=True,
+    )
+
+
+def create_bench_database(schema: str = "alembic") -> None:
+    """建随机后缀的临时库；``schema="alembic"`` 时再跑两条迁移链建表。
+
+    alembic env 的连接参数**显式给全**（``AGENT_BASE_DB_*``）：它读不到
+    有效配置时会静默回退到默认 DSN（root@127.0.0.1:3306/agent_base）——
+    那可能是一个真实库。
+    """
+    with _admin_connect() as conn, conn.cursor() as cur:
+        cur.execute(f"CREATE DATABASE `{_BENCH_DATABASE}` CHARACTER SET utf8mb4")
+    if schema == "runtime":
+        return
+    for key in ("HOST", "PORT", "USER", "PASSWORD"):
+        os.environ[f"AGENT_BASE_DB_{key}"] = os.environ[f"CHECKPOINTER_MYSQL_{key}"]
+    os.environ["AGENT_BASE_DB_NAME"] = _BENCH_DATABASE
+    from alembic import command
+    from alembic.config import Config
+
+    for ini in (_REPO_ROOT / "alembic.ini", _REPO_ROOT / "packages/agent-base-memory/alembic.ini"):
+        command.upgrade(Config(str(ini)), "head")
+
+
+def drop_bench_database() -> None:
+    with _admin_connect() as conn, conn.cursor() as cur:
+        cur.execute(f"DROP DATABASE IF EXISTS `{_BENCH_DATABASE}`")
+
+
+def mysql_version() -> str:
+    with _admin_connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT VERSION()")
+        row = cur.fetchone()
+    return str(row[0]) if row else ""
 
 
 class EndlessChatModel(ScriptedChatModel):
@@ -177,9 +237,31 @@ async def main() -> None:
     parser.add_argument("--iters-mut", type=int, default=15)
     parser.add_argument("--tag", type=str, default="run")
     parser.add_argument("--out", type=str, default="")
+    parser.add_argument(
+        "--schema",
+        choices=("alembic", "runtime"),
+        default="alembic",
+        help="表结构来源：alembic=两条迁移链（与部署同构，默认）；runtime=运行时自举",
+    )
     args = parser.parse_args()
 
+    create_bench_database(args.schema)
+    try:
+        await _run(args, mysql_version())
+    finally:
+        drop_bench_database()
+
+
+async def _run(args: argparse.Namespace, version: str) -> None:
     rt = await _build_runtime()
+    try:
+        await _bench(args, version, rt)
+    finally:
+        # 先关连接池与 checkpointer 连接，再由调用方删库。
+        await rt.close()
+
+
+async def _bench(args: argparse.Namespace, version: str, rt: AgentRuntime) -> None:
     app = create_app(runtime=rt)
     transport = httpx.ASGITransport(app=app)  # type: ignore[arg-type]
     async with (
@@ -463,7 +545,13 @@ async def main() -> None:
                 }
             )
 
-        payload = {"tag": args.tag, "generated_at": time.time(), "results": results}
+        payload = {
+            "tag": args.tag,
+            "generated_at": time.time(),
+            "mysql_version": version,
+            "schema": args.schema,
+            "results": results,
+        }
         out_path = args.out or str(Path(__file__).parent / f"results-{args.tag}.json")
         Path(out_path).write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -478,9 +566,12 @@ async def main() -> None:
             f"| {r['mean']} | {r['p95']} | {r['max']} |\n"
             for r in results
         )
-        report = header + rows
+        # 元数据以 HTML 注释落在表格前：渲染不可见，又与数字同行同文件。
+        meta = f"<!-- mysql={version} schema={args.schema} tag={args.tag} -->\n"
+        report = meta + header + rows
         Path(out_path).with_suffix(".md").write_text(report, encoding="utf-8")
-        print(report)
+        print(meta.strip())
+        print(report[len(meta) :])
         print(f"saved: {out_path}")
 
 
