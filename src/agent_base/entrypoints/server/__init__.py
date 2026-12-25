@@ -24,11 +24,11 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -147,50 +147,107 @@ def create_app(
         allow_credentials=False,
     )
 
-    @app.middleware("http")
-    async def body_size_middleware(request: Request, call_next: Any) -> Any:
-        # JSON 请求体上限（parity-11，2026-11-23）：FastAPI/uvicorn 默认
-        # 无 body 大小限制——单请求物化 1-2GB 进堆后才轮到字段校验，
-        # 多租户/无鉴权部署是直 OOM 面。按 Content-Length 预检，覆盖
-        # 常规客户端；chunked 传输无该头，本预检不覆盖（R2-05 如实
-        # 声明：uvicorn/Starlette 无读取上限，网关层限流是完整防线），
-        # 上游字段校验（max_length）兜底典型载荷。
-        content_length = request.headers.get("content-length")
-        if (
-            content_length
-            and content_length.isdigit()
-            and int(content_length) > _MAX_BODY_BYTES
-        ):
-            return JSONResponse(
+    # 请求体上限 + 可观测性（perf，2026-12-25）：两个横切面此前都是
+    # ``@app.middleware("http")`` 形态——每个请求孵化两层 BaseHTTPMiddleware
+    # 任务 + anyio memory stream 往返（profile 实测每请求 ~0.25ms 的纯框架
+    # 开销，全部端点买单）。改为纯 ASGI 中间件类：行为逐点对齐旧实现
+    # （413 预检、request-id 分配/回显、500 兜底、路由模板指标 label），
+    # 栈序不变：observability（外）→ body_limit → CORS（内）。
+
+    class _BodySizeLimitMiddleware:
+        """JSON 请求体上限（parity-11）：按 Content-Length 预检 413。
+
+        FastAPI/uvicorn 默认无 body 大小限制——单请求物化 1-2GB 进堆后才
+        轮到字段校验，多租户/无鉴权部署是直 OOM 面。chunked 传输无该头，
+        本预检不覆盖（R2-05 如实声明：uvicorn/Starlette 无读取上限，网关层
+        限流是完整防线），上游字段校验（max_length）兜底典型载荷。
+        """
+
+        def __init__(self, app: Any) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            if scope["type"] != "http":
+                await self.app(scope, receive, send)
+                return
+            content_length: str | None = None
+            for key, value in scope.get("headers") or ():
+                if key == b"content-length":
+                    content_length = value.decode("latin-1")
+                    break
+            if (
+                content_length
+                and content_length.isdigit()
+                and int(content_length) > _MAX_BODY_BYTES
+            ):
+                response = JSONResponse(
                     status_code=413,
                     content={"detail": f"请求体过大：> {_MAX_BODY_BYTES} 字节"},
                 )
-        return await call_next(request)
+                await response(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
 
-    @app.middleware("http")
-    async def observability_middleware(request: Request, call_next: Any) -> Any:
-        client_rid = request.headers.get("X-Request-ID") or ""
-        rid = client_rid if REQUEST_ID_RE.fullmatch(client_rid) else new_request_id()
-        started = time.perf_counter()
-        with request_id(rid):
-            try:
-                response = await call_next(request)
-            except Exception:
-                # 失败路径同样要 trace 头与指标（R2-04）：未处理异常的 500
-                # 恰是排查价值最高的请求。
-                response = JSONResponse(
-                    status_code=500, content={"detail": "internal server error"}
-                )
-        response.headers["X-Request-ID"] = rid
-        # B4/B5 经验：用路由模板打 label，绝不用原始路径——
-        # 原始路径（每个 thread id 一条）会让指标基数爆炸。404/405 没有
-        # 匹配路由，用常量兜底而不是原始路径。
-        route = request.scope.get("route")
-        template = getattr(route, "path", None) or "unmatched"
-        metrics.observe(
-            request.method, str(template), response.status_code, time.perf_counter() - started
-        )
-        return response
+    class _ObservabilityMiddleware:
+        """request-id 传播 + 失败兜底 + 路由模板指标（R2-04 / B4-B5）。"""
+
+        def __init__(self, app: Any) -> None:
+            self.app = app
+            self._metrics = metrics
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            if scope["type"] != "http":
+                await self.app(scope, receive, send)
+                return
+            client_rid = ""
+            for key, value in scope.get("headers") or ():
+                if key == b"x-request-id":
+                    client_rid = value.decode("latin-1")
+                    break
+            rid = client_rid if REQUEST_ID_RE.fullmatch(client_rid) else new_request_id()
+            started = time.perf_counter()
+            status = 0
+            response_started = False
+
+            async def send_wrapper(message: MutableMapping[str, Any]) -> None:
+                nonlocal status, response_started
+                if message["type"] == "http.response.start":
+                    response_started = True
+                    status = message["status"]
+                    headers = [
+                        (k, v) for k, v in message.get("headers") or [] if k != b"x-request-id"
+                    ]
+                    headers.append((b"x-request-id", rid.encode("ascii")))
+                    message = {**message, "headers": headers}
+                await send(message)
+
+            with request_id(rid):
+                try:
+                    await self.app(scope, receive, send_wrapper)
+                except Exception:
+                    if response_started:
+                        # 响应已开流（SSE/流式正文途中）：契约上不能再发
+                        # 第二个 response.start，向上抛给 ServerErrorMiddleware
+                        # 记日志收尾——与旧实现的"中途异常二次 500 必然
+                        # RuntimeError"相比是更诚实的语义。
+                        raise
+                    # 失败路径同样要 trace 头与指标（R2-04）：未处理异常的
+                    # 500 恰是排查价值最高的请求。
+                    response = JSONResponse(
+                        status_code=500, content={"detail": "internal server error"}
+                    )
+                    await response(scope, receive, send_wrapper)
+            # B4/B5 经验：用路由模板打 label，绝不用原始路径——
+            # 原始路径（每个 thread id 一条）会让指标基数爆炸。404/405/
+            # 413 没有匹配路由，用常量兜底而不是原始路径。
+            route = scope.get("route")
+            template = getattr(route, "path", None) or "unmatched"
+            self._metrics.observe(
+                scope.get("method", ""), template, status, time.perf_counter() - started
+            )
+
+    app.add_middleware(_BodySizeLimitMiddleware)
+    app.add_middleware(_ObservabilityMiddleware)
 
     app.include_router(agents_routes.router)
     from agent_base.entrypoints.server.routes import tree as tree_routes

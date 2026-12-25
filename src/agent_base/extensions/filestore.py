@@ -198,7 +198,12 @@ class SqliteUploadedFileStore:
     async def create(cls, path: str) -> SqliteUploadedFileStore:
         import aiosqlite
 
+        from agent_base.extensions.memory import _apply_sqlite_pragmas
+
         conn = await aiosqlite.connect(path)
+        # WAL + NORMAL + busy_timeout（perf，2026-12-25）：附件写（上传
+        # 整字节入库）走同一套 fsync 权衡；见 _apply_sqlite_pragmas。
+        await _apply_sqlite_pragmas(conn)
         await conn.execute(_SQLITE_DDL)
         # 旧库补列（sqlite 无 alembic，运行时自迁移）：user_id 是后加的。
         cursor = await conn.execute("PRAGMA table_info(uploaded_files)")

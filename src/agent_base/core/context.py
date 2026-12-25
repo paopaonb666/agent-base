@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from langchain_core.messages import ToolMessage
@@ -63,6 +64,12 @@ _CJK_RANGES: tuple[tuple[int, int], ...] = (
 def _is_cjk_char(ch: str) -> bool:
     code = ord(ch)
     return any(lo <= code <= hi for lo, hi in _CJK_RANGES)
+
+
+# 与 _is_cjk_char 同一区段表的预编译正则（perf，2026-12-25）：逐字符
+# Python 循环在每次 build_model_input 对全部历史消息扫一遍（千字符级
+# 文本 ≈ 上万次 _is_cjk_char 调用），一次 C 速 findall 快 1-2 个数量级。
+_CJK_CHAR_RE = re.compile("[" + "".join(f"\\U{lo:08X}-\\U{hi:08X}" for lo, hi in _CJK_RANGES) + "]")
 
 
 # 旧工具结果折叠（目录 #32）：最近 N 个工具轮的结果保持原样，更早的
@@ -111,7 +118,10 @@ def estimate_tokens(text: str, *, ascii_per_char: float = _ASCII_TOKEN_PER_CHAR)
     """
     if not text:
         return 0
-    cjk = sum(1 for ch in text if _is_cjk_char(ch))
+    if text.isascii():
+        # 快路径：纯 ASCII 文本（工具 JSON/代码的主流形态）零扫描。
+        return int(len(text) * ascii_per_char)
+    cjk = len(_CJK_CHAR_RE.findall(text))
     return int(cjk * _CJK_TOKEN_PER_CHAR + (len(text) - cjk) * ascii_per_char)
 
 

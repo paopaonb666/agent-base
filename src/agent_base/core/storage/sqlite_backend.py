@@ -24,7 +24,12 @@ class CoreSqliteStore(_CoreSqlStoreBase):
     async def create(cls, path: str) -> CoreSqliteStore:
         import aiosqlite
 
+        from agent_base.extensions.memory import _apply_sqlite_pragmas
+
         conn = await aiosqlite.connect(path)
+        # WAL + NORMAL + busy_timeout（perf，2026-12-25）：写端点的最大
+        # 单项延迟是逐事务 fsync；见 _apply_sqlite_pragmas 的完整论证。
+        await _apply_sqlite_pragmas(conn)
         for ddl in _SQLITE_DDLS:
             await conn.execute(ddl)
         for index in _SQLITE_INDEXES:

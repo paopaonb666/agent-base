@@ -12,6 +12,11 @@ from fastapi.responses import PlainTextResponse
 
 from agent_base.core.bootstrap import SUPERVISOR_MODULE
 from agent_base.entrypoints.server.deps import get_runtime, memory_or_none
+from agent_base.extensions.metrics import (
+    LLM_METRICS,
+    MEMORY_METRICS,
+    TOOL_METRICS,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.core.config import Settings
@@ -126,14 +131,7 @@ async def health(request: Request) -> dict[str, Any]:
 
 @router.get("/metrics")
 async def metrics_endpoint(request: Request) -> PlainTextResponse:
-    from agent_base.extensions.metrics import (
-        LLM_METRICS,
-        MEMORY_METRICS,
-        TOOL_METRICS,
-    )
-    from agent_base.extensions.metrics import Metrics as MetricsCls
-
-    metrics: MetricsCls = request.app.state.metrics
+    metrics: Any = request.app.state.metrics
     body = (
         metrics.render()
         + TOOL_METRICS.render_tool_metrics()

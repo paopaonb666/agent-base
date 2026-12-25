@@ -69,9 +69,31 @@ async def _build_sqlite_checkpointer(settings: Settings) -> BaseCheckpointSaver[
     # 杀死 saver。一个直接 await 的连接会一直存活到
     # close_checkpointer()（或进程退出）。
     conn = await aiosqlite.connect(settings.checkpointer.sqlite_path)
+    await _apply_sqlite_pragmas(conn)
     saver = AsyncSqliteSaver(conn)
     await saver.setup()
     return saver
+
+
+async def _apply_sqlite_pragmas(conn: Any) -> None:
+    """sqlite 连接的负载调优（perf，2026-12-25）。
+
+    默认 journal_mode=DELETE + synchronous=FULL：每次写事务都滚动
+    journal 并 fsync——invoke 一轮要写多次 checkpoint（图状态）加树节点
+    与索引行，fsync 在本地盘上单次 1-5ms，是写端点的最大单项延迟。
+    改为 WAL + synchronous=NORMAL（SQLite 官方对服务负载的推荐组合）：
+
+    - WAL：写不阻塞读、读不阻塞写（三个后端同文件多连接的并发面直接
+      受益）；已确认事务跨应用崩溃持久（WAL 在首次设置时持久化进库文件）。
+    - synchronous=NORMAL：WAL 下提交不再逐事务 fsync；只有 OS 断电才
+      可能丢最近提交（绝不损坏库）——对话 checkpoint 的持久性等级与此
+      匹配（MySQL 侧同样不逐事务 fsync）。
+    - busy_timeout=5000：同文件三个连接（checkpointer/core store/
+      filestore），写锁偶发争用时等 5s 而不是立即 SQLITE_BUSY 炸 500。
+    """
+    await conn.execute("PRAGMA journal_mode=WAL")
+    await conn.execute("PRAGMA synchronous=NORMAL")
+    await conn.execute("PRAGMA busy_timeout=5000")
 
 
 # MySQL 保活间隔：默认 wait_timeout 是 8 小时，30 分钟一次 ping 远在

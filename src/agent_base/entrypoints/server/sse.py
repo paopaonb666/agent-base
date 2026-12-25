@@ -19,6 +19,8 @@ from langchain_core.runnables import RunnableConfig
 from agent_base.core.context import is_injected_system
 from agent_base.core.contracts import MemoryServicePort
 from agent_base.core.memory_scope import set_memory_scope
+from agent_base.core.storage import tree as tree_mod
+from agent_base.core.storage.tree import TreeBusyError
 from agent_base.core.threads import ThreadId
 from agent_base.entrypoints.server.background import spawn_background
 from agent_base.entrypoints.server.serializers import _extract_text
@@ -218,15 +220,15 @@ def _build_capture_hook(
             prior_nodes: list[str] = []
             covered: int | None = None
             if tree_store is not None:
-                from agent_base.core.storage import tree as tree_mod
-                from agent_base.core.storage.tree import TreeBusyError
-
                 try:
                     async with tree_mod.tree_write_lock(redis, full_thread_id):
                         leaf_node_id = await tree_mod.append_turn_tail(
                             tree_store, full_thread_id, messages, after_node_id=turn_node_id
                         )
-                        if leaf_node_id is not None:
+                        # 树上下文（叶子祖先链）只服务记忆摘要的"先近后远"
+                        # 查找序——记忆管线缺席时整段是纯浪费（perf，2026-12-25）：
+                        # 每轮多一次全量节点读 + build_path，全部结果无人消费。
+                        if leaf_node_id is not None and memory is not None and memory_ready:
                             context = await tree_mod.tree_turn_context(
                                 tree_store, full_thread_id, leaf_node_id
                             )

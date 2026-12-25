@@ -31,7 +31,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
+from langgraph.graph import START
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from agent_base.core.context import content_text, is_injected_system
 from agent_base.core.storage.models import MessageNode
@@ -487,9 +489,6 @@ async def materialize_branch(graph: Any, config: Any, path_nodes: list[MessageNo
     path_ids = [node.msg_id for node in path_nodes]
     if state_ids == path_ids:
         return
-    from langchain_core.messages import RemoveMessage
-    from langgraph.graph import START
-    from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
     if not path_nodes:
         # 目标路径为空（挂载点是根 human：path[:-1] == []）——只需要清空
