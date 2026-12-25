@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import httpx
@@ -31,21 +32,37 @@ def _settings(**overrides: object) -> Settings:
 
 
 class ScriptedReranker:
-    """可录制的精排替身：按预设分数返回（None 模拟降级）。"""
+    """可录制的精排替身：按预设分数返回（None 模拟降级）。
 
-    def __init__(self, scores: list[float] | None) -> None:
+    ``by_doc`` 提供按文档文本的分数映射：候选顺序是存储层的排序口径
+    （决稳键 memory_id/seq，而非 seed 插入序），按位置给分会让测试意图
+    与排序口径耦合——按内容给分则完全解耦。
+    """
+
+    def __init__(
+        self, scores: list[float] | None = None, *, by_doc: dict[str, float] | None = None
+    ) -> None:
         self.scores = scores
+        self.by_doc = by_doc or {}
         self.calls: list[tuple[str, list[str]]] = []
 
     async def rerank(self, query: str, documents: list[str]) -> list[float] | None:
         self.calls.append((query, list(documents)))
-        if self.scores is None:
+        if self.scores is None and not self.by_doc:
             return None
+        if self.by_doc:
+            return [self.by_doc.get(doc, 0.0) for doc in documents]
         return self.scores[: len(documents)] + [0.0] * max(0, len(documents) - len(self.scores))
 
 
 async def _seed(store: MemoryMemoryStore, contents: list[str]) -> None:
-    """写入 keyword 命中有保证的一组记忆（全部含查询关键词）。"""
+    """写入 keyword 命中有保证的一组记忆（全部含查询关键词）。
+
+    ``updated_at`` 显式递增：候选顺序（宽召回送精排的次序）由 seed 顺序
+    决定，不依赖后端的并列决稳键（memory_id DESC / seq DESC）——
+    ScriptedReranker 的分数按候选顺序给，两者必须解耦。
+    """
+    base = time.time() - len(contents) - 1.0
     for i, content in enumerate(contents):
         await store.upsert_memory(
             MemoryRecord(
@@ -54,6 +71,7 @@ async def _seed(store: MemoryMemoryStore, contents: list[str]) -> None:
                 agent_id="chat",
                 kind="semantic",
                 content=content,
+                updated_at=base + i,
             )
         )
 
@@ -197,14 +215,17 @@ async def _service(reranker: Any, **overrides: object) -> MemoryService:
 
 async def test_search_rerank_reorders_and_truncates() -> None:
     """宽召回 → 精排重排（rerank 为主键、混合分为次键）→ 截回 top_k。"""
-    rr = ScriptedReranker([0.1, 0.9, 0.3, 0.7])
+    rr = ScriptedReranker(
+        by_doc={"记忆系统 甲": 0.1, "记忆系统 乙": 0.9, "记忆系统 丙": 0.3, "记忆系统 丁": 0.7}
+    )
     service = await _service(rr, memory_rerank_enabled=True)
     await _seed(
         service.store,
         ["记忆系统 甲", "记忆系统 乙", "记忆系统 丙", "记忆系统 丁"],
     )
     results = await service.search(user_id="alice", agent_id="chat", query="记忆系统", top_k=2)
-    # 只保留 rerank 分最高的两条：乙(0.9) 与 丁(0.7)。
+    # 只保留 rerank 分最高的两条：乙(0.9) 与 丁(0.7)。分数按内容映射，
+    # 不依赖宽召回送精排的候选顺序（那是存储层决稳键的口径）。
     assert [r.record.content for r in results] == ["记忆系统 乙", "记忆系统 丁"]
     # rerank 分成为 score；混合分降级为次级键留档。
     assert results[0].score == pytest.approx(0.9)
@@ -311,7 +332,7 @@ async def test_knowledge_search_rerank_applied() -> None:
 
 async def test_search_rerank_relaxes_min_score() -> None:
     """精排宽召回阶段门槛减半：混合分偏低但 rerank 能救回的候选可进入精排。"""
-    rr = ScriptedReranker([0.99, 0.1])
+    rr = ScriptedReranker(by_doc={"记忆系统 甲": 0.99, "记忆系统 乙": 0.1, "记忆系统 丙": 0.1})
     service = await _service(
         rr, memory_rerank_enabled=True, memory_recall_min_score=0.9, memory_recall_top_k=2
     )

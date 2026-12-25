@@ -48,12 +48,8 @@ dependencies = [
     # 下限 2.2：NoDecode（用于接受列表类型 env 字段如 AGENT_MODULES 的
     # 普通逗号分隔值）是在 2.2 加入的。
     "pydantic-settings>=2.2",
-    # 阶段 3：sqlite checkpointer 后端（memory 后端无需任何依赖）。
-    # aiosqlite：运行时是异步优先的；同步的 SqliteSaver 无法服务
-    # astream（NotImplementedError），因此我们使用 AsyncSqliteSaver。
-    "langgraph-checkpoint-sqlite>=2.0",
-    "aiosqlite>=0.20",
-    # 阶段 3（扩展）：MySQL 对话状态后端（CHECKPOINTER_BACKEND=mysql）。
+    # 对话状态 MySQL 后端（CHECKPOINTER_BACKEND=mysql；ADR-016 起 sqlite
+    # 后端已移除，memory 后端无需任何依赖）。
     # 使用 aiomysql 驱动的异步 AIOMySQLSaver；要求 MySQL >= 8.0.19。
     "langgraph-checkpoint-mysql[aiomysql]>=2.0",
     # PyMySQL 1.2.1 起删除了 escape_bytes_prefixed（PyMySQL#1274），1.2.3 又把它

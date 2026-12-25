@@ -1,5 +1,5 @@
 """运行质量报告（ADR-008，Loop 4 分析半环）的测试：聚合、检测规则、
-经协议取数的端到端（sqlite 临时库）。"""
+经协议取数的端到端（memory 记录器 + 进程内 CoreStore）。"""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ _spec.loader.exec_module(qr)
 
 from agent_base.extensions.toollog import (  # noqa: E402
     MemoryToolCallRecorder,
-    SqliteToolCallRecorder,
     ToolCallRecord,
 )
 
@@ -138,59 +137,36 @@ async def test_memory_recorder_list_recent_window() -> None:
     assert rows[0]["created_at"] >= time.time() - 60
 
 
-async def test_sqlite_recorder_list_recent(tmp_path: Path) -> None:
-    recorder = SqliteToolCallRecorder(str(tmp_path / "tcr.db"))
-    try:
-        recorder.record(ToolCallRecord(call_id="a", tool="search", status="ok", duration_ms=10))
-        recorder.record(
-            ToolCallRecord(call_id="b", tool="repl", status="error", error_text="kaboom")
-        )
-        await _drain(recorder)
-        rows = await recorder.list_recent(since_ts=time.time() - 60)
-        assert {r["tool"] for r in rows} == {"search", "repl"}
-        error_row = next(r for r in rows if r["tool"] == "repl")
-        assert error_row["error_text"] == "kaboom"
-        assert error_row["created_at"] >= time.time() - 60
-    finally:
-        await recorder.aclose()
+# ─────────────────────────── 端到端 ───────────────────────────
 
 
-async def _drain(recorder: SqliteToolCallRecorder) -> None:
-    """写线程是异步消化的：等队列清空（简单轮询）。"""
-    for _ in range(50):
-        if recorder._queue.empty():
-            await _sleep(0.02)
-            return
-        await _sleep(0.02)
+async def test_collect_rows_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """经 Settings 装配 → 协议取数 → 报告：工具节可端到端验证。
 
+    sqlite 后端移除（ADR-016）后改用 memory 记录器：``collect_rows``
+    自行按 Settings 装配只读组件，memory 后端是进程内环形缓冲——经
+    monkeypatch 让脚本拿到同一实例灌数据。端到端验证的是「装配 → 取数
+    → 聚合 → 报告」的管线，不是持久化语义。
+    """
+    monkeypatch.setenv("TOOL_CALL_LOG_ENABLED", "true")
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "memory")
+    # collect_rows 在函数体内 `from … import build_tool_call_recorder`：
+    # 打桩源模块属性，让两次调用拿到同一个进程内记录器。
+    recorder = MemoryToolCallRecorder()
+    monkeypatch.setattr(
+        "agent_base.extensions.toollog.build_tool_call_recorder", lambda settings: recorder
+    )
 
-async def _sleep(seconds: float) -> None:
-    import asyncio
+    rows = await qr.collect_rows(time.time() - 60, limit=100)
+    assert rows["tools"] == []  # 空库起点
 
-    await asyncio.sleep(seconds)
-
-
-# ─────────────────────────── 端到端（sqlite 后端） ───────────────────────────
-
-
-async def test_collect_rows_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """经协议取数 → 报告：工具节可端到端验证。"""
-    db = tmp_path / "state.db"
-    monkeypatch.setenv("CHECKPOINTER_BACKEND", "sqlite")
-    monkeypatch.setenv("CHECKPOINTER_SQLITE_PATH", str(db))
-    recorder = SqliteToolCallRecorder(str(db))
-    try:
-        recorder.record(ToolCallRecord(call_id="a", tool="search", status="ok", duration_ms=50))
-        recorder.record(
-            ToolCallRecord(call_id="b", tool="search", status="error", error_text="rate limit")
-        )
-        await _drain(recorder)
-    finally:
-        await recorder.aclose()
-
+    recorder.record(ToolCallRecord(call_id="a", tool="search", status="ok", duration_ms=50))
+    recorder.record(
+        ToolCallRecord(call_id="b", tool="search", status="error", error_text="rate limit")
+    )
     rows = await qr.collect_rows(time.time() - 60, limit=100)
     assert {r["tool"] for r in rows["tools"]} == {"search"}
     report = qr.build_report(rows["tools"], rows["memory"], since_ts=time.time() - 60)
     assert report["tools"]["total"] == 2
-    # 记忆节缺席（未装记忆包的形态）不炸、如实标注。
+    # 记忆节：memory 后端的 list_ops 可用（空表），不再是「缺席」形态。
     assert report["memory_pipeline"]["total"] == 0

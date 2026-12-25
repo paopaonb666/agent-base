@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
 
 import httpx
 import pytest
@@ -15,7 +14,7 @@ from agent_base.core.config import Settings
 from agent_base.entrypoints.server import create_app
 from agent_base_memory.embeddings import NullEmbedding
 from agent_base_memory.service import MemoryService, build_memory_service
-from agent_base_memory.store import MemoryStoreError, SqliteMemoryStore
+from agent_base_memory.store import MemoryMemoryStore, MemoryStoreError
 from fakes import HashEmbedding, ScriptedChatModel
 
 
@@ -25,14 +24,14 @@ def _settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, **defaults)
 
 
-async def _sqlite_service(tmp_path: Path, **overrides: object) -> MemoryService:
-    store = await SqliteMemoryStore.create(str(tmp_path / "memory.db"))
+async def _memory_service(**overrides: object) -> MemoryService:
+    store = MemoryMemoryStore()
     settings = _settings(**overrides)
     return MemoryService(store=store, embedder=HashEmbedding(), settings=settings)
 
 
-async def test_add_memory_embeds_content(tmp_path: Path) -> None:
-    service = await _sqlite_service(tmp_path)
+async def test_add_memory_embeds_content() -> None:
+    service = await _memory_service()
     record = await service.add_memory(user_id="alice", agent_id="chat", content="用户偏好简洁回答")
     assert record.embedding is not None
     assert record.embedding_dim == HashEmbedding().dims
@@ -41,15 +40,15 @@ async def test_add_memory_embeds_content(tmp_path: Path) -> None:
     await service.aclose()
 
 
-async def test_add_memory_rejects_unknown_kind(tmp_path: Path) -> None:
-    service = await _sqlite_service(tmp_path)
+async def test_add_memory_rejects_unknown_kind() -> None:
+    service = await _memory_service()
     with pytest.raises(MemoryStoreError):
         await service.add_memory(user_id="u", agent_id="chat", content="x", kind="gossip")
     await service.aclose()
 
 
-async def test_update_memory_reembeds_on_content_change(tmp_path: Path) -> None:
-    service = await _sqlite_service(tmp_path)
+async def test_update_memory_reembeds_on_content_change() -> None:
+    service = await _memory_service()
     record = await service.add_memory(user_id="u", agent_id="chat", content="旧内容")
     updated = await service.update_memory(record.memory_id, content="全新的内容")
     assert updated is not None
@@ -63,8 +62,8 @@ async def test_update_memory_reembeds_on_content_change(tmp_path: Path) -> None:
     await service.aclose()
 
 
-async def test_search_and_user_isolation(tmp_path: Path) -> None:
-    service = await _sqlite_service(tmp_path)
+async def test_search_and_user_isolation() -> None:
+    service = await _memory_service()
     await service.add_memory(user_id="alice", agent_id="chat", content="用户使用 LangGraph")
     await service.add_memory(user_id="bob", agent_id="chat", content="Bob 使用 TensorFlow")
     results = await service.search(user_id="alice", agent_id="chat", query="LangGraph")
@@ -74,9 +73,9 @@ async def test_search_and_user_isolation(tmp_path: Path) -> None:
     await service.aclose()
 
 
-async def test_search_min_score_filters_noise(tmp_path: Path) -> None:
+async def test_search_min_score_filters_noise() -> None:
     """默认阈值 0.5：无关查询不靠 recency/salience 凑数，相关查询照常召回。"""
-    service = await _sqlite_service(tmp_path)
+    service = await _memory_service()
     await service.add_memory(user_id="alice", agent_id="chat", content="用户的项目代号是雨燕")
     related = await service.search(user_id="alice", agent_id=None, query="项目代号")
     assert [item.record.content for item in related] == ["用户的项目代号是雨燕"]
@@ -86,10 +85,10 @@ async def test_search_min_score_filters_noise(tmp_path: Path) -> None:
     await service.aclose()
 
 
-async def test_search_degraded_path_relaxes_threshold(tmp_path: Path) -> None:
+async def test_search_degraded_path_relaxes_threshold() -> None:
     """embedding 不可用时阈值放宽一半：老而准的关键词命中不被硬门槛误杀。"""
     service = MemoryService(
-        store=await SqliteMemoryStore.create(str(tmp_path / "memory.db")),
+        store=MemoryMemoryStore(),
         embedder=NullEmbedding(),
         settings=_settings(),
     )
@@ -365,8 +364,8 @@ def test_memory_user_sig_not_required_without_secret() -> None:
 # ─────────────────────── P1/P2/P3 加固 ───────────────────────
 
 
-async def test_backfill_embeddings_skips_profile_and_archived(tmp_path: Path) -> None:
-    service = await _sqlite_service(tmp_path)
+async def test_backfill_embeddings_skips_profile_and_archived() -> None:
+    service = await _memory_service()
     await service.add_memory(user_id="u", agent_id="chat", content="旧维度记忆")
     # 人造旧维度 + 无向量 + 画像 + 归档四种形态。
     from dataclasses import replace
@@ -415,11 +414,11 @@ async def test_backfill_embeddings_skips_profile_and_archived(tmp_path: Path) ->
     await service.aclose()
 
 
-async def test_capture_lock_serializes_same_user(tmp_path: Path) -> None:
+async def test_capture_lock_serializes_same_user() -> None:
     """同一用户的并发 capture 串行执行（锐评 #10），不同用户互不阻塞。"""
     import asyncio
 
-    service = await _sqlite_service(tmp_path)
+    service = await _memory_service()
 
     class SlowPipeline:
         def __init__(self) -> None:
@@ -448,10 +447,9 @@ async def test_capture_lock_serializes_same_user(tmp_path: Path) -> None:
     await service.aclose()
 
 
-async def test_hybrid_weights_configurable(tmp_path: Path) -> None:
+async def test_hybrid_weights_configurable() -> None:
     """权重从 settings 透传：向量权重置 0 后向量分量不再影响排序。"""
-    service = await _sqlite_service(
-        tmp_path,
+    service = await _memory_service(
         memory_weight_vector=0.0,
         memory_weight_keyword=0.6,
         memory_weight_recency=0.2,
@@ -466,11 +464,11 @@ async def test_hybrid_weights_configurable(tmp_path: Path) -> None:
     await service.aclose()
 
 
-async def test_profile_hard_trim(tmp_path: Path) -> None:
+async def test_profile_hard_trim() -> None:
     """超长画像在保存时被结构级截断，且始终是合法 JSON。"""
     import json
 
-    service = await _sqlite_service(tmp_path, memory_profile_max_chars=300)
+    service = await _memory_service(memory_profile_max_chars=300)
     big = {"偏好": [f"偏好条目{i}" * 5 for i in range(30)]}
     await service.save_profile("u", big)
     profile = await service.get_profile("u")
@@ -485,14 +483,14 @@ def _raise_connect(request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectError("down")
 
 
-async def test_health_probe_degraded_when_embedding_down(tmp_path: Path) -> None:
+async def test_health_probe_degraded_when_embedding_down() -> None:
     """embedding 端点不可达 → health degraded（存储正常），而非 error。"""
     import httpx
 
     from agent_base_memory.embeddings import OpenAICompatibleEmbedding
 
     settings = _settings()
-    store = await SqliteMemoryStore.create(str(tmp_path / "h.db"))
+    store = MemoryMemoryStore()
     embedder = OpenAICompatibleEmbedding(
         base_url="https://embed.example.com/v1",
         api_key="sk-x",
@@ -508,9 +506,9 @@ async def test_health_probe_degraded_when_embedding_down(tmp_path: Path) -> None
 # ─────────────────────── 版本史（锐评 #7） ───────────────────────
 
 
-async def test_memory_version_history_full_lifecycle(tmp_path: Path) -> None:
+async def test_memory_version_history_full_lifecycle() -> None:
     """add→update→restore→delete 全链路版本记录与恢复。"""
-    service = await _sqlite_service(tmp_path)
+    service = await _memory_service()
     record = await service.add_memory(user_id="alice", agent_id="chat", content="第一版内容")
     await service.update_memory(record.memory_id, content="第二版内容")
 
@@ -535,8 +533,8 @@ async def test_memory_version_history_full_lifecycle(tmp_path: Path) -> None:
     await service.aclose()
 
 
-async def test_version_restore_validates_version(tmp_path: Path) -> None:
-    service = await _sqlite_service(tmp_path)
+async def test_version_restore_validates_version() -> None:
+    service = await _memory_service()
     record = await service.add_memory(user_id="u", agent_id="chat", content="内容")
     assert await service.restore_version(record.memory_id, "ghost-version") is None
     # 别的记忆的版本不能用于恢复（memory_id 绑定校验）。
@@ -545,11 +543,11 @@ async def test_version_restore_validates_version(tmp_path: Path) -> None:
     await service.aclose()
 
 
-async def test_profile_changes_are_versioned(tmp_path: Path) -> None:
+async def test_profile_changes_are_versioned() -> None:
     """画像演化也有版本史（save_profile 记 create/update）。"""
     from agent_base_memory.store import profile_memory_id
 
-    service = await _sqlite_service(tmp_path)
+    service = await _memory_service()
     await service.save_profile("u", {"偏好": ["深色"]})
     await service.save_profile("u", {"偏好": ["浅色"]})
     versions = await service.list_versions(profile_memory_id("u"))
@@ -609,9 +607,9 @@ def test_memory_version_endpoints_and_ownership() -> None:
         assert bad.status_code == 400
 
 
-async def test_browse_list_excludes_profile_records(tmp_path: Path) -> None:
+async def test_browse_list_excludes_profile_records() -> None:
     """浏览/检索列表不泄漏画像记录（JSON dump 有专属页签呈现）。"""
-    service = await _sqlite_service(tmp_path)
+    service = await _memory_service()
     await service.add_memory(user_id="u", agent_id="chat", content="普通记忆")
     await service.save_profile("u", {"偏好": ["简洁回答"]})
     from agent_base_memory.store import profile_memory_id
@@ -650,7 +648,7 @@ async def test_browse_list_excludes_profile_records(tmp_path: Path) -> None:
     await service.aclose()
 
 
-async def test_browse_lists_all_statuses_with_expired_flag(tmp_path: Path) -> None:
+async def test_browse_lists_all_statuses_with_expired_flag() -> None:
     """人工复核（M8 扩展）：浏览返回全部状态 + episodic 过期标志。"""
     import time
 
@@ -718,13 +716,13 @@ async def test_browse_lists_all_statuses_with_expired_flag(tmp_path: Path) -> No
         assert all(m["status"] == "active" for m in found["memories"])
 
 
-async def test_search_knowledge_degraded_relaxes_min_score(tmp_path: Path) -> None:
+async def test_search_knowledge_degraded_relaxes_min_score() -> None:
     """降级关键词路径（无 embedding）：门槛放宽一半，关键词命中不被清零。
 
     回归（T3.1 验收发现）：知识库检索未随 search 一起放宽门槛，无
     embedding 时混合分天花板 ~0.45 < 0.5，Tier 0 端点静默返回空。
     """
-    store = await SqliteMemoryStore.create(str(tmp_path / "kb_degraded.db"))
+    store = MemoryMemoryStore()
     service = MemoryService(store=store, embedder=NullEmbedding(), settings=_settings())
     try:
         count = await service.ingest_document(

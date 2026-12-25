@@ -54,15 +54,15 @@ def _runtime_settings(state_dir: Path) -> Any:
     """启动用例用的最小 Settings：不读 .env，也不要求真实 API key。
 
     CI 里没有 .env，``Settings()`` 会因为 ``LLM_API_KEY`` 缺失在组合根之前
-    就报错——那样测到的就不是记忆插件的装配语义了。sqlite 状态库落到
-    tmp_path，避免用例在工作区里留文件。
+    就报错——那样测到的就不是记忆插件的装配语义了。后端显式选 memory
+    （这些用例测装配语义而非持久化；sqlite 已随 ADR-016 移除，无状态文件）。
     """
     from agent_base.core.config import Settings
 
     return Settings(
         _env_file=None,
         llm={"api_key": "sk-test"},
-        checkpointer={"sqlite_path": str(state_dir / "state.db")},
+        checkpointer={"backend": "memory"},
     )
 
 

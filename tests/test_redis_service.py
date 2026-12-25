@@ -24,12 +24,11 @@ def _startup_settings(tmp_path: object, **redis_flat: object) -> Settings:
     """启动用例的最小 Settings：不读 .env、不要求真实 key、状态落 tmp_path
     （与 test_memory_plugin 的启动用例同款形态）；redis 默认关闭，覆盖项
     以平铺 REDIS_* 字段名传入。"""
-    from pathlib import Path
 
     kwargs: dict[str, object] = {
         "_env_file": None,
         "llm": {"api_key": "sk-test"},
-        "checkpointer": {"sqlite_path": str(Path(str(tmp_path)) / "state.db")},
+        "checkpointer": {"backend": "memory"},
         "redis_enabled": False,
     }
     kwargs.update(redis_flat)
@@ -358,14 +357,13 @@ async def test_memory_snapshot_cache_degrades_on_redis_error(
 
 async def test_memory_plugin_wires_redis_shared_state(tmp_path: object) -> None:
     """插件装配：redis 在场 → 快照进共享缓存（跨 worker 逐字节一致）。"""
-    from pathlib import Path
 
     from agent_base.core.memory_plugin import build_memory_plugin
 
     settings = Settings(
         _env_file=None,
         llm={"api_key": "sk-test"},
-        checkpointer={"sqlite_path": str(Path(str(tmp_path)) / "memory.db")},
+        checkpointer={"backend": "memory"},
     )
     fake = FakeRedisService()
     plugin = await build_memory_plugin(settings=settings, llm=None, fast_llm=None, redis=fake)

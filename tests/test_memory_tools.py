@@ -243,8 +243,7 @@ async def test_knowledge_search_is_user_level_across_modules() -> None:
 
 async def test_create_runtime_includes_memory_tools(tmp_path) -> None:
     settings = _settings(
-        checkpointer_backend="sqlite",
-        checkpointer_sqlite_path=str(tmp_path / "state.db"),
+        checkpointer_backend="memory",
         memory_doc_chunk_chars=50,
         memory_doc_chunk_overlap=10,
     )

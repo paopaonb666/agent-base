@@ -27,7 +27,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from agent_base.core.bootstrap import AgentRuntime
 from agent_base.core.config import Settings
-from agent_base.core.storage import CoreMemoryStore, CoreSqliteStore
+from agent_base.core.storage import CoreMemoryStore
 from agent_base.core.storage import tree as tree_mod
 from agent_base.core.storage.models import MessageNode, ThreadIndex
 from agent_base.entrypoints.server import create_app
@@ -162,14 +162,59 @@ def test_restore_half_alive_tree_allows_jump_and_history() -> None:
 # ─────────────────────────── T3：claim 并发删除窗口 ───────────────────────────
 
 
-async def test_claim_retries_when_row_vanishes_mid_claim(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _mysql_env() -> tuple[str, int, str, str]:
+    import os
+
+    return (
+        os.environ.get("MYSQL_HOST", "127.0.0.1"),
+        int(os.environ.get("MYSQL_PORT", "3306")),
+        os.environ.get("MYSQL_USER", "root"),
+        os.environ.get("MYSQL_PASSWORD", ""),
+    )
+
+
+async def _mysql_core_store(db: str) -> Any:
+    import aiomysql
+
+    from agent_base.core.config import Settings
+    from agent_base.core.storage import CoreMysqlStore
+
+    host, port, user, password = _mysql_env()
+    conn = await aiomysql.connect(
+        host=host, port=port, user=user, password=password, autocommit=True
+    )
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
+            await cur.execute(f"CREATE DATABASE `{db}` CHARACTER SET utf8mb4")
+    finally:
+        conn.close()
+    return CoreMysqlStore(
+        Settings(
+            _env_file=None,
+            llm_api_key="sk-test",
+            checkpointer_backend="mysql",
+            checkpointer_mysql_host=host,
+            checkpointer_mysql_port=port,
+            checkpointer_mysql_user=user,
+            checkpointer_mysql_password=password,
+            checkpointer_mysql_database=db,
+        )
+    )
+
+
+@pytest.mark.integration
+async def test_claim_retries_when_row_vanishes_mid_claim() -> None:
     """T3：认领的 SELECT 读空（并发删除落进 INSERT 与 SELECT 之间）时重试。
 
     修复前：防御性回退返回调用方 entry 冒充权威行——重试后行应真实在库。
+    （原 sqlite 版改写为 MySQL integration，ADR-016。）
     """
-    store = await CoreSqliteStore.create(str(tmp_path / "t.db"))
+    pytest.importorskip("aiomysql")
+    try:
+        store = await _mysql_core_store("agent_base_tree_t3a_test")
+    except Exception as exc:
+        pytest.skip(f"MySQL 不可用：{exc}")
     try:
         entry = ThreadIndex(
             thread_id="chat:t1",
@@ -192,21 +237,28 @@ async def test_claim_retries_when_row_vanishes_mid_claim(
                 return await original(sql, params)
             return await original(sql, params)
 
-        monkeypatch.setattr(store, "_fetch_all", flaky)
+        store._fetch_all = flaky  # type: ignore[method-assign]
         claimed = await store.claim_thread_index(entry)
         assert claimed.user_id == "alice"
         # 修复后重试的 INSERT 真实生效：行在库（修复前回退 entry，行已不在）。
         assert await store.get_thread_index("chat:t1") is not None
     finally:
-        # aiosqlite 连接线程是非守护线程：不 aclose 会在会话收尾时挂死。
         await store.aclose()
+        cleanup = await _mysql_admin()
+        try:
+            await cleanup_drop(cleanup, "agent_base_tree_t3a_test")
+        finally:
+            cleanup.close()
 
 
-async def test_claim_raises_when_row_repeatedly_vanishes(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.integration
+async def test_claim_raises_when_row_repeatedly_vanishes() -> None:
     """T3：重试后仍读空必须报错，不得静默返回调用方 entry。"""
-    store = await CoreSqliteStore.create(str(tmp_path / "t2.db"))
+    pytest.importorskip("aiomysql")
+    try:
+        store = await _mysql_core_store("agent_base_tree_t3b_test")
+    except Exception as exc:
+        pytest.skip(f"MySQL 不可用：{exc}")
     try:
         entry = ThreadIndex(
             thread_id="chat:t2",
@@ -224,11 +276,30 @@ async def test_claim_raises_when_row_repeatedly_vanishes(
                 return []
             return await original(sql, params)
 
-        monkeypatch.setattr(store, "_fetch_all", flaky)
+        store._fetch_all = flaky  # type: ignore[method-assign]
         with pytest.raises(RuntimeError):
             await store.claim_thread_index(entry)
     finally:
         await store.aclose()
+        cleanup = await _mysql_admin()
+        try:
+            await cleanup_drop(cleanup, "agent_base_tree_t3b_test")
+        finally:
+            cleanup.close()
+
+
+async def _mysql_admin() -> Any:
+    import aiomysql
+
+    host, port, user, password = _mysql_env()
+    return await aiomysql.connect(
+        host=host, port=port, user=user, password=password, autocommit=True
+    )
+
+
+async def cleanup_drop(conn: Any, db: str) -> None:
+    async with conn.cursor() as cur:
+        await cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
 
 
 # ─────────────────────────── T4：树锁续租 ───────────────────────────

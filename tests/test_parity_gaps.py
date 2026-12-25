@@ -45,17 +45,14 @@ def test_body_size_limit_returns_413() -> None:
         assert ok.status_code == 200, ok.text
 
 
-async def test_list_memories_tiebreak_is_deterministic(tmp_path: Any) -> None:
+async def test_list_memories_tiebreak_is_deterministic() -> None:
     """parity-23：同 updated_at 并列时以 memory_id 决稳——DELETE+重插翻
-    rowid 后两次查询返回序一致。"""
-    from agent_base_memory.store import SqliteMemoryStore
+    底层次序键后两次查询返回序一致（sqlite 版改 memory 后端，ADR-016；
+    MySQL 次序键 seq 的等价锁见 test_memory_store.py 的 integration 段）。"""
+    from agent_base_memory.store import MemoryMemoryStore
 
-    store = await SqliteMemoryStore.create(str(tmp_path / "tie.db"))
-    try:
-        return await _tiebreak_body(store)
-    finally:
-        # aiosqlite 连接线程是非守护线程：不 aclose 会在会话收尾挂死。
-        await store.aclose()
+    store = MemoryMemoryStore()
+    return await _tiebreak_body(store)
 
 
 async def _tiebreak_body(store: Any) -> None:
@@ -78,8 +75,8 @@ async def _tiebreak_body(store: Any) -> None:
     for record in records:
         await store.upsert_memory(record)
     first = [r.memory_id for r in await store.list_memories("alice", agent_id=None, limit=10)]
-    # DELETE + 重插同一记录：rowid 翻转，无次序键时并列返回序可互换。
-    await store._execute("DELETE FROM memories WHERE memory_id = 'm1'", ())
+    # 删除 + 重插同一记录：底层存储次序键翻转，无决稳键时并列返回序可互换。
+    assert await store.delete_memory("m1") is True
     record_m1 = next(r for r in records if r.memory_id == "m1")
     await store.upsert_memory(record_m1)
     second = [r.memory_id for r in await store.list_memories("alice", agent_id=None, limit=10)]

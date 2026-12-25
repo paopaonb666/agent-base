@@ -1,8 +1,8 @@
-"""记忆存储层（M6a）的测试：三种后端的数据语义一致性。
+"""记忆存储层（M6a）的测试：各后端的数据语义一致性。
 
-核心断言集中在 ``_check_store_semantics``——in-memory 与 sqlite（以及
-可用的 MySQL）跑同一组用例，保证跨后端行为一致；MySQL 测试在缺库时
-自动跳过（与 test_memory.py 的既有约定一致）。
+核心断言集中在 ``_check_store_semantics``——in-memory 与（可用的）
+MySQL 跑同一组用例，保证跨后端行为一致；MySQL 测试在缺库时自动跳过
+（与 test_memory.py 的既有约定一致）。sqlite 后端已随 ADR-016 移除。
 """
 
 from __future__ import annotations
@@ -10,12 +10,11 @@ from __future__ import annotations
 import os
 import uuid
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
 from agent_base.core.config import Settings
-from agent_base.core.storage import CoreMemoryStore, CoreSqliteStore, CoreStore
+from agent_base.core.storage import CoreMemoryStore, CoreStore
 from agent_base_memory import (
     DocChunk,
     MemoryBlock,
@@ -24,12 +23,102 @@ from agent_base_memory import (
     MemoryRecord,
     MemoryStoreError,
     SessionSummary,
-    SqliteMemoryStore,
     build_memory_store,
     decode_embedding,
     encode_embedding,
 )
 from agent_base_memory.store import MysqlMemoryStore
+
+
+def _mysql_env() -> tuple[str, int, str, str]:
+    return (
+        os.environ.get("MYSQL_HOST", "127.0.0.1"),
+        int(os.environ.get("MYSQL_PORT", "3306")),
+        os.environ.get("MYSQL_USER", "root"),
+        os.environ.get("MYSQL_PASSWORD", ""),
+    )
+
+
+async def _mysql_store(db: str) -> MysqlMemoryStore:
+    """建一个连临时库的 MysqlMemoryStore（integration 用例公用）。"""
+    import aiomysql
+
+    host, port, user, password = _mysql_env()
+    conn = await aiomysql.connect(
+        host=host, port=port, user=user, password=password, autocommit=True
+    )
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
+            await cur.execute(f"CREATE DATABASE `{db}` CHARACTER SET utf8mb4")
+    finally:
+        conn.close()
+    return MysqlMemoryStore(
+        _settings(
+            checkpointer_backend="mysql",
+            checkpointer_mysql_host=host,
+            checkpointer_mysql_port=port,
+            checkpointer_mysql_user=user,
+            checkpointer_mysql_password=password,
+            checkpointer_mysql_database=db,
+        )
+    )
+
+
+async def _drop_store_db(store: MysqlMemoryStore, db: str) -> None:
+    import aiomysql
+
+    await store.aclose()
+    host, port, user, password = _mysql_env()
+    conn = await aiomysql.connect(
+        host=host, port=port, user=user, password=password, autocommit=True
+    )
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
+    finally:
+        conn.close()
+
+
+async def _mysql_core_store(db: str) -> CoreStore:
+    import aiomysql
+
+    from agent_base.core.storage.mysql_backend import CoreMysqlStore
+
+    host, port, user, password = _mysql_env()
+    conn = await aiomysql.connect(
+        host=host, port=port, user=user, password=password, autocommit=True
+    )
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
+            await cur.execute(f"CREATE DATABASE `{db}` CHARACTER SET utf8mb4")
+    finally:
+        conn.close()
+    return CoreMysqlStore(
+        _settings(
+            checkpointer_backend="mysql",
+            checkpointer_mysql_host=host,
+            checkpointer_mysql_port=port,
+            checkpointer_mysql_user=user,
+            checkpointer_mysql_password=password,
+            checkpointer_mysql_database=db,
+        )
+    )
+
+
+async def _drop_core_db(db: str) -> None:
+    import aiomysql
+
+    host, port, user, password = _mysql_env()
+    conn = await aiomysql.connect(
+        host=host, port=port, user=user, password=password, autocommit=True
+    )
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
+    finally:
+        conn.close()
 
 
 def _settings(**overrides: object) -> Settings:
@@ -76,15 +165,10 @@ async def test_in_memory_store_rejects_unknown_kind_and_status() -> None:
         await store.upsert_memory(_record(status="pinned"))
 
 
-async def test_build_memory_store_backend_selection(tmp_path: Path) -> None:
+async def test_build_memory_store_backend_selection() -> None:
     assert isinstance(
         await build_memory_store(_settings(checkpointer_backend="memory")), MemoryMemoryStore
     )
-    sqlite_store = await build_memory_store(
-        _settings(checkpointer_backend="sqlite", checkpointer_sqlite_path=str(tmp_path / "m.db"))
-    )
-    assert isinstance(sqlite_store, SqliteMemoryStore)
-    await sqlite_store.aclose()  # type: ignore[attr-defined]
     # Settings 层会拒绝未知后端（快速失败）；这里用桩对象直测装配函数
     # 的防御分支——未知后端返回 None 而不是崩溃。
     from types import SimpleNamespace
@@ -94,7 +178,7 @@ async def test_build_memory_store_backend_selection(tmp_path: Path) -> None:
     assert await build_memory_store(stub) is None  # type: ignore[arg-type]
 
 
-async def _check_store_semantics(store: MemoryMemoryStore | SqliteMemoryStore) -> None:
+async def _check_store_semantics(store: MemoryMemoryStore | MysqlMemoryStore) -> None:
     """跨后端的语义一致性：CRUD、过滤、级联与审计。"""
     # ---- memories：写入与读回 --------------------------------------------
     keep = _record(updated_at=1_000_003.0)
@@ -282,74 +366,21 @@ async def test_in_memory_store_semantics() -> None:
     await _check_store_semantics(MemoryMemoryStore())
 
 
-async def test_sqlite_store_semantics(tmp_path: Path) -> None:
-    store = await SqliteMemoryStore.create(str(tmp_path / "memory.db"))
-    try:
-        await _check_store_semantics(store)
-    finally:
-        await store.aclose()
-
-
-async def test_sqlite_store_create_is_idempotent(tmp_path: Path) -> None:
-    db = str(tmp_path / "memory.db")
-    store1 = await SqliteMemoryStore.create(db)
-    await store1.upsert_memory(_record(memory_id="fixed-id"))
-    store2 = await SqliteMemoryStore.create(db)  # 重复建表 + 复用同一文件
-    try:
-        fetched = await store2.get_memory("fixed-id")
-        assert fetched is not None
-    finally:
-        await store1.aclose()
-        await store2.aclose()
-
-
 @pytest.mark.integration
 async def test_mysql_store_semantics() -> None:
     """MySQL 后端语义一致性（本机无 MySQL 时自动跳过）。"""
     pytest.importorskip("aiomysql")
-    import aiomysql
-
-    host = os.environ.get("MYSQL_HOST", "127.0.0.1")
-    port = int(os.environ.get("MYSQL_PORT", "3306"))
-    user = os.environ.get("MYSQL_USER", "root")
-    password = os.environ.get("MYSQL_PASSWORD", "")
-
     try:
-        conn = await aiomysql.connect(
-            host=host, port=port, user=user, password=password, autocommit=True
-        )
+        store = await _mysql_store("agent_base_mem_test")
     except Exception as exc:
         pytest.skip(f"MySQL 不可用：{exc}")
-
-    # DDL 标识符无法参数化：固定库名字面量（无拼接面），残留由 DROP 回收。
-    db = "agent_base_mem_test"
-    async with conn.cursor() as cur:
-        await cur.execute("DROP DATABASE IF EXISTS `agent_base_mem_test`")
-        await cur.execute("CREATE DATABASE `agent_base_mem_test` CHARACTER SET utf8mb4")
-    conn.close()
-
     try:
-        store = MysqlMemoryStore(
-            _settings(
-                checkpointer_backend="mysql",
-                checkpointer_mysql_host=host,
-                checkpointer_mysql_port=port,
-                checkpointer_mysql_user=user,
-                checkpointer_mysql_password=password,
-                checkpointer_mysql_database=db,
-            )
-        )
         await _check_store_semantics(store)
     finally:
-        cleanup = await aiomysql.connect(
-            host=host, port=port, user=user, password=password, autocommit=True
-        )
-        async with cleanup.cursor() as cur:
-            await cur.execute("DROP DATABASE IF EXISTS `agent_base_mem_test`")
-        cleanup.close()
+        await _drop_store_db(store, "agent_base_mem_test")
 
 
-async def _check_needing_embedding(store: MemoryMemoryStore | SqliteMemoryStore) -> None:
+async def _check_needing_embedding(store: MemoryMemoryStore | MysqlMemoryStore) -> None:
     """回填查询只返回 active、非画像、向量缺失或维度不符的记录。"""
     stale = _record(memory_id="stale-dim", embedding=encode_embedding([1.0]), embedding_dim=1)
     missing = _record(memory_id="no-vec", embedding=None, embedding_dim=None)
@@ -383,15 +414,21 @@ async def test_list_memories_needing_embedding_filter_in_memory() -> None:
     await _check_needing_embedding(MemoryMemoryStore())
 
 
-async def test_list_memories_needing_embedding_filter_sqlite(tmp_path: Path) -> None:
-    store = await SqliteMemoryStore.create(str(tmp_path / "bf.db"))
+@pytest.mark.integration
+async def test_list_memories_needing_embedding_filter_mysql() -> None:
+    """原 sqlite 版改写（ADR-016）；缺库跳过。"""
+    pytest.importorskip("aiomysql")
+    try:
+        store = await _mysql_store("agent_base_mem_bf_test")
+    except Exception as exc:
+        pytest.skip(f"MySQL 不可用：{exc}")
     try:
         await _check_needing_embedding(store)
     finally:
-        await store.aclose()
+        await _drop_store_db(store, "agent_base_mem_bf_test")
 
 
-async def _check_versions_semantics(store: MemoryMemoryStore | SqliteMemoryStore) -> None:
+async def _check_versions_semantics(store: MemoryMemoryStore | MysqlMemoryStore) -> None:
     """版本史跨后端语义：写入、按记忆过滤、最新在前、按 id 取回。"""
     from agent_base_memory.store import MemoryVersion
 
@@ -432,12 +469,18 @@ async def test_versions_semantics_in_memory() -> None:
     await _check_versions_semantics(MemoryMemoryStore())
 
 
-async def test_versions_semantics_sqlite(tmp_path: Path) -> None:
-    store = await SqliteMemoryStore.create(str(tmp_path / "ver.db"))
+@pytest.mark.integration
+async def test_versions_semantics_mysql() -> None:
+    """原 sqlite 版改写（ADR-016）；缺库跳过。"""
+    pytest.importorskip("aiomysql")
+    try:
+        store = await _mysql_store("agent_base_mem_ver_test")
+    except Exception as exc:
+        pytest.skip(f"MySQL 不可用：{exc}")
     try:
         await _check_versions_semantics(store)
     finally:
-        await store.aclose()
+        await _drop_store_db(store, "agent_base_mem_ver_test")
 
 
 # ─────────────────────── 计划快照（M10 跨轮延续） ───────────────────────
@@ -475,9 +518,15 @@ async def test_plan_semantics_in_memory() -> None:
     await _check_plan_semantics(CoreMemoryStore())
 
 
-async def test_plan_semantics_sqlite(tmp_path: Path) -> None:
-    store = await CoreSqliteStore.create(str(tmp_path / "plan.db"))
+@pytest.mark.integration
+async def test_plan_semantics_mysql() -> None:
+    """原 sqlite 版改写（ADR-016）；缺库跳过。"""
+    pytest.importorskip("aiomysql")
+    try:
+        store = await _mysql_core_store("agent_base_mem_plan_test")
+    except Exception as exc:
+        pytest.skip(f"MySQL 不可用：{exc}")
     try:
         await _check_plan_semantics(store)
     finally:
-        await store.aclose()
+        await _drop_core_db("agent_base_mem_plan_test")

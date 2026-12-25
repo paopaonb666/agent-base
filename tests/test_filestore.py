@@ -5,7 +5,6 @@ from __future__ import annotations
 import sys
 import time
 import types
-from pathlib import Path
 
 import pytest
 
@@ -13,7 +12,6 @@ from agent_base.core.config import Settings
 from agent_base.extensions.filestore import (
     MemoryUploadedFileStore,
     MysqlUploadedFileStore,
-    SqliteUploadedFileStore,
     UploadedFileInfo,
     build_uploaded_file_store,
 )
@@ -62,32 +60,6 @@ async def test_memory_purge_orphans() -> None:
     assert removed == 1
     remaining = await store.get_many(["old", "fresh", "bound"])
     assert [r.file_id for r in remaining] == ["fresh", "bound"]
-
-
-async def test_sqlite_roundtrip_with_bytes(tmp_path: object) -> None:
-    store = await SqliteUploadedFileStore.create(str(tmp_path / "state.db"))  # type: ignore[arg-type]
-    await store.save(_info("f1"))
-    rows = await store.get_many(["f1"])
-    assert len(rows) == 1
-    assert rows[0].content == b"%PDF-1.7 fake bytes"
-    assert rows[0].pages == 2
-    assert rows[0].truncated is False
-    await store.bind_thread(["f1"], "chat:t1")
-    rows = await store.get_many(["f1"])
-    assert rows[0].thread_id == "chat:t1"
-    await store.delete_for_thread("chat:t1")
-    assert await store.get_many(["f1"]) == []
-    await store.aclose()
-
-
-async def test_sqlite_purge_orphans(tmp_path: object) -> None:
-    store = await SqliteUploadedFileStore.create(str(tmp_path / "s2.db"))  # type: ignore[arg-type]
-    await store.save(_info("old", created_at=time.time() - 25 * 3600))
-    await store.save(_info("fresh", created_at=time.time()))
-    removed = await store.purge_orphans(max_age_hours=24)
-    assert removed == 1
-    assert await store.get_many(["old"]) == []
-    await store.aclose()
 
 
 # ── mysql（桥接路径，aiomysql 用替身） ──────────────────────────────
@@ -144,18 +116,9 @@ async def test_mysql_save_and_bind(monkeypatch: pytest.MonkeyPatch) -> None:
 # ── 装配 ────────────────────────────────────────────────────────────
 
 
-async def test_build_store_follows_backend(tmp_path: object) -> None:
+async def test_build_store_follows_backend() -> None:
     memory_store = await build_uploaded_file_store(Settings(_env_file=None))
     assert isinstance(memory_store, MemoryUploadedFileStore)
-    sqlite_store = await build_uploaded_file_store(
-        Settings(
-            _env_file=None,
-            checkpointer_backend="sqlite",
-            checkpointer_sqlite_path=str(tmp_path / "s.db"),  # type: ignore[arg-type]
-        )
-    )
-    assert isinstance(sqlite_store, SqliteUploadedFileStore)
-    await sqlite_store.aclose()
 
 
 async def test_user_id_roundtrip_and_delete_file(tmp_path: object) -> None:
@@ -166,45 +129,6 @@ async def test_user_id_roundtrip_and_delete_file(tmp_path: object) -> None:
     assert await store.delete_file("f1") is True
     assert await store.delete_file("f1") is False
     assert await store.get_many(["f1"]) == []
-
-    sqlite_store = await SqliteUploadedFileStore.create(str(tmp_path / "u.db"))  # type: ignore[arg-type]
-    try:
-        await sqlite_store.save(_info("f1", user_id="bob"))
-        rows = await sqlite_store.get_many(["f1"])
-        assert rows[0].user_id == "bob"
-        assert await sqlite_store.delete_file("f1") is True
-        assert await sqlite_store.get_many(["f1"]) == []
-    finally:
-        await sqlite_store.aclose()
-
-
-async def test_sqlite_legacy_db_gets_user_id_column(tmp_path: object) -> None:
-    """旧库自迁移：无 user_id 列的表在 create 时自动补列。"""
-    import aiosqlite
-
-    db = str(tmp_path / "legacy.db")  # type: ignore[attr-defined]
-    conn = await aiosqlite.connect(db)
-    # 用旧版 DDL 建表（无 user_id）。
-    await conn.execute(
-        "CREATE TABLE uploaded_files ("
-        " file_id VARCHAR(32) PRIMARY KEY, thread_id VARCHAR(190) NOT NULL DEFAULT '',"
-        " module VARCHAR(64) NOT NULL DEFAULT '', filename VARCHAR(255) NOT NULL,"
-        " format VARCHAR(16) NOT NULL, pages INTEGER, paragraphs INTEGER,"
-        " truncated INTEGER NOT NULL DEFAULT 0, text_len INTEGER NOT NULL DEFAULT 0,"
-        " warning VARCHAR(500) NOT NULL DEFAULT '', extracted_text TEXT, content BLOB,"
-        " created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-    )
-    await conn.commit()
-    await conn.close()
-
-    store = await SqliteUploadedFileStore.create(db)  # type: ignore[arg-type]
-    try:
-        # 旧表可写新字段，读回一致。
-        await store.save(_info("f1", user_id="carol"))
-        rows = await store.get_many(["f1"])
-        assert rows[0].user_id == "carol"
-    finally:
-        await store.aclose()
 
 
 async def test_list_for_user_scopes_and_order() -> None:
@@ -227,21 +151,10 @@ async def test_list_for_user_scopes_and_order() -> None:
     limited = await store.list_for_user("alice", limit=1)
     assert [r.file_id for r in limited] == ["a3"]
 
-    import tempfile
-
-    sqlite_store = await SqliteUploadedFileStore.create(str(Path(tempfile.mkdtemp()) / "lu.db"))  # type: ignore[arg-type]
-    try:
-        for info in await store.list_for_user("alice"):
-            await sqlite_store.save(info)
-        rows = await sqlite_store.list_for_user("alice")
-        assert [r.file_id for r in rows] == ["a3", "a2", "a1"]
-    finally:
-        await sqlite_store.aclose()
-
 
 def test_mysql_bind_thread_no_overwrite_guard() -> None:
     """S5（终审-4）：MySQL 后端 bind_thread 必须带防覆写守卫——与
-    Memory/Sqlite 后端同口径（已被其他线程绑定的不覆写）。无 MySQL 服务
+    Memory 后端同口径（已被其他线程绑定的不覆写）。无 MySQL 服务
     的环境下以 SQL 形态锁行为。"""
     import inspect
 
@@ -251,3 +164,76 @@ def test_mysql_bind_thread_no_overwrite_guard() -> None:
     assert "thread_id = '' OR thread_id = %s" in source, (
         "MySQL bind_thread 无防覆写守卫（S5 在 MySQL 后端复发）"
     )
+
+
+def _mysql_env() -> tuple[str, int, str, str]:
+    import os
+
+    return (
+        os.environ.get("MYSQL_HOST", "127.0.0.1"),
+        int(os.environ.get("MYSQL_PORT", "3306")),
+        os.environ.get("MYSQL_USER", "root"),
+        os.environ.get("MYSQL_PASSWORD", ""),
+    )
+
+
+@pytest.mark.integration
+async def test_mysql_uploaded_file_store_semantics() -> None:
+    """MysqlUploadedFileStore 落库语义（原 sqlite 用例改写，ADR-016；缺库跳过）：
+    字节读回、绑定、级联删除、user_id 往返。"""
+    pytest.importorskip("aiomysql")
+    import aiomysql
+
+    host, port, user, password = _mysql_env()
+    try:
+        conn = await aiomysql.connect(
+            host=host, port=port, user=user, password=password, autocommit=True
+        )
+    except Exception as exc:
+        pytest.skip(f"MySQL 不可用：{exc}")
+
+    db = "agent_base_filestore_test"
+    async with conn.cursor() as cur:
+        await cur.execute("DROP DATABASE IF EXISTS `agent_base_filestore_test`")
+        await cur.execute("CREATE DATABASE `agent_base_filestore_test` CHARACTER SET utf8mb4")
+    conn.close()
+
+    settings = Settings(
+        _env_file=None,
+        checkpointer_backend="mysql",
+        checkpointer_mysql_host=host,
+        checkpointer_mysql_port=port,
+        checkpointer_mysql_user=user,
+        checkpointer_mysql_password=password,
+        checkpointer_mysql_database=db,
+    )
+    try:
+        store = MysqlUploadedFileStore(settings)
+        await store.save(_info("f1"))
+        rows = await store.get_many(["f1"])
+        assert len(rows) == 1
+        assert rows[0].content == b"%PDF-1.7 fake bytes"
+        assert rows[0].pages == 2
+        assert rows[0].truncated is False
+        await store.bind_thread(["f1"], "chat:t1")
+        rows = await store.get_many(["f1"])
+        assert rows[0].thread_id == "chat:t1"
+        # 已被绑定的文件不被其他线程覆写（S5 口径）。
+        await store.bind_thread(["f1"], "chat:t2")
+        rows = await store.get_many(["f1"])
+        assert rows[0].thread_id == "chat:t1"
+        await store.delete_for_thread("chat:t1")
+        assert await store.get_many(["f1"]) == []
+
+        await store.save(_info("f2", user_id="bob"))
+        rows = await store.get_many(["f2"])
+        assert rows[0].user_id == "bob"
+        assert await store.delete_file("f2") is True
+        assert await store.delete_file("f2") is False
+    finally:
+        cleanup = await aiomysql.connect(
+            host=host, port=port, user=user, password=password, autocommit=True
+        )
+        async with cleanup.cursor() as cur:
+            await cur.execute("DROP DATABASE IF EXISTS `agent_base_filestore_test`")
+        cleanup.close()

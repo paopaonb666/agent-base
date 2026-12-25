@@ -67,9 +67,9 @@ def test_profile_memory_id_folds_long_user_ids() -> None:
 
 def test_from_sql_ts_survives_pre_epoch_values() -> None:
     """Windows 上 pre-1970 的 timestamp() 抛 OSError 22——兜底不得被穿透。"""
-    from agent_base.core.storage.sqlite_backend import CoreSqliteStore
+    from agent_base.core.storage.mysql_backend import CoreMysqlStore
 
-    _Base = CoreSqliteStore
+    _Base = CoreMysqlStore
 
     import types
 

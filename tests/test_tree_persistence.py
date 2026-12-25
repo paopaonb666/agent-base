@@ -1,18 +1,20 @@
 """消息树持久化验收（ADR-013）：树与活跃指针跨进程重启存活。
 
-生产同构装配（``create_app()`` 全量组合：真实 sqlite checkpointer +
-sqlite 基座表 + mock LLM），两个 TestClient 生命周期 = 两次"进程重启"：
+生产同构装配（``create_app()`` 全量组合：真实 mysql checkpointer +
+mysql 基座表 + mock LLM），两个 TestClient 生命周期 = 两次"进程重启"：
 第一进程建会话→分岔→维护；第二进程在同一库上重启——树、节点元数据、
-活跃指针必须原样存活，历史沿指针续读且可继续对话。
+活跃指针必须原样存活，历史沿指针续读且可继续对话。sqlite 版随
+ADR-016 改写为 MySQL integration（缺库跳过）。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import threading
 import time
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -117,11 +119,24 @@ def mock_llm_base_url() -> Iterator[str]:
     thread.join(timeout=5)
 
 
-def _env(monkeypatch: pytest.MonkeyPatch, db_path: Path, base_url: str) -> None:
+def _env(
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    *,
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    db: str,
+) -> None:
     overrides = {
         "AGENT_MODULES": "chat",
-        "CHECKPOINTER_BACKEND": "sqlite",
-        "CHECKPOINTER_SQLITE_PATH": str(db_path),
+        "CHECKPOINTER_BACKEND": "mysql",
+        "CHECKPOINTER_MYSQL_HOST": host,
+        "CHECKPOINTER_MYSQL_PORT": str(port),
+        "CHECKPOINTER_MYSQL_USER": user,
+        "CHECKPOINTER_MYSQL_PASSWORD": password,
+        "CHECKPOINTER_MYSQL_DATABASE": db,
         "REDIS_ENABLED": "false",
         "MEMORY_ENABLED": "false",
         "LLM_PROVIDER": "openai-compatible",
@@ -165,11 +180,35 @@ def _wait_nodes(client: TestClient, thread_id: str, count: int) -> dict[str, obj
     return tree
 
 
+@pytest.mark.integration
 def test_tree_and_pointer_survive_restart(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mock_llm_base_url: str
+    monkeypatch: pytest.MonkeyPatch, mock_llm_base_url: str
 ) -> None:
-    db_path = tmp_path / "agent.db"
-    _env(monkeypatch, db_path, mock_llm_base_url)
+    import aiomysql
+
+    host = os.environ.get("MYSQL_HOST", "127.0.0.1")
+    port = int(os.environ.get("MYSQL_PORT", "3306"))
+    user = os.environ.get("MYSQL_USER", "root")
+    password = os.environ.get("MYSQL_PASSWORD", "")
+    # DDL 标识符无法参数化：固定库名字面量（无拼接面），残留由 DROP 回收。
+    db = "agent_base_tree_persist_test"
+
+    async def _recreate() -> None:
+        conn = await aiomysql.connect(
+            host=host, port=port, user=user, password=password, autocommit=True
+        )
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute(f"DROP DATABASE IF EXISTS `{db}`")
+                await cur.execute(f"CREATE DATABASE `{db}` CHARACTER SET utf8mb4")
+        finally:
+            conn.close()
+
+    try:
+        asyncio.run(_recreate())
+    except Exception as exc:
+        pytest.skip(f"MySQL 不可用：{exc}")
+    _env(monkeypatch, mock_llm_base_url, host=host, port=port, user=user, password=password, db=db)
 
     # ── 第一"进程"：两轮对话 + 从首条 human 分岔 + 重命名/星标 ──────────
     with TestClient(create_app()) as client:
@@ -220,3 +259,23 @@ def test_tree_and_pointer_survive_restart(
             "human",
             "assistant",
         ]
+    asyncio.run(_drop_tree_db())
+
+
+async def _drop_tree_db() -> None:
+    import aiomysql
+
+    host = os.environ.get("MYSQL_HOST", "127.0.0.1")
+    port = int(os.environ.get("MYSQL_PORT", "3306"))
+    conn = await aiomysql.connect(
+        host=host,
+        port=port,
+        user=os.environ.get("MYSQL_USER", "root"),
+        password=os.environ.get("MYSQL_PASSWORD", ""),
+        autocommit=True,
+    )
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute("DROP DATABASE IF EXISTS `agent_base_tree_persist_test`")
+    finally:
+        conn.close()

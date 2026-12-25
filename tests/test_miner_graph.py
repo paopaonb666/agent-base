@@ -1,5 +1,5 @@
 """miner 图端到端测试（ADR-014）：五阶段全通、冲突合并、断点续跑
-（sqlite checkpointer + astream(None)）、continue 的完成态空转。"""
+（持久化 checkpointer + astream(None)）、continue 的完成态空转。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from typing import Any
 
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from agent_base.core.config import Settings
 from agent_base.core.contracts import ModuleContext
@@ -145,12 +144,12 @@ async def test_merge_marks_conflicts_in_pipeline(tmp_path: Path) -> None:
     assert records[0]["confidence"] == "中"  # 冲突 → 组内最低置信度
 
 
-# ─────────────────────── 断点续跑（sqlite checkpointer） ───────────────────────
+# ─────────────────────── 断点续跑（checkpointer 中断态重放） ───────────────────────
 
 
-async def _sqlite_graph(tmp_path: Path, model: ScriptedChatModel) -> Any:
-    import aiosqlite
+async def _checkpointed_graph(tmp_path: Path, model: ScriptedChatModel) -> Any:
     from langchain_core.tools import tool
+    from langgraph.checkpoint.memory import InMemorySaver
 
     @tool
     def web_search(query: str, max_results: int = 8) -> str:
@@ -162,9 +161,7 @@ async def _sqlite_graph(tmp_path: Path, model: ScriptedChatModel) -> Any:
         """假抓取。"""
         return "正文：张三 2018 年入选"
 
-    conn = await aiosqlite.connect(str(tmp_path / "cp.db"))
-    saver = AsyncSqliteSaver(conn)
-    await saver.setup()
+    saver = InMemorySaver()
     settings = Settings(
         _env_file=None,
         llm_api_key="k",
@@ -182,7 +179,7 @@ async def _sqlite_graph(tmp_path: Path, model: ScriptedChatModel) -> Any:
 async def test_continue_on_finished_run_is_noop(tmp_path: Path) -> None:
     """已自然跑完的线程：astream(None) 空转结束，不重复消耗模型调用。"""
     model = ScriptedChatModel(_script())
-    graph = await _sqlite_graph(tmp_path, model)
+    graph = await _checkpointed_graph(tmp_path, model)
     config = {"configurable": {"thread_id": "miner:r1"}}
     await graph.ainvoke({"messages": [("human", "挖掘")]}, config)
     calls_after_run = len(model.received)
@@ -215,7 +212,7 @@ async def test_resume_from_mid_pipeline_state(tmp_path: Path) -> None:
             )
         ]
     )
-    graph = await _sqlite_graph(tmp_path, model)
+    graph = await _checkpointed_graph(tmp_path, model)
     config = {"configurable": {"thread_id": "miner:r2"}}
     # 人工构造"extract 进行到一半"的检查点：张三已抽取完成，李四待抽取。
     mid_state: MinerState = {
