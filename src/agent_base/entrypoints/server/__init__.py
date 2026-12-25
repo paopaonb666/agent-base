@@ -119,7 +119,7 @@ def create_app(
             yield
         finally:
             # H4：优雅关闭必须释放运行时资源（MySQL 池、httpx client、
-            # sqlite 连接、toollog 写线程），否则全部泄漏到进程退出。
+            # toollog 写线程），否则全部泄漏到进程退出。
             if scheduler_obj is not None:
                 await scheduler_obj.stop()
             await rt.close()

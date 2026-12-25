@@ -84,10 +84,12 @@ class MysqlMemoryStore(_SqlMemoryStoreBase):
         return datetime.fromtimestamp(seconds)
 
     def _from_sql_ts(self, value: Any) -> float:
-        if isinstance(value, datetime):
-            return value.timestamp()
+        # pre-1970 的值在 Windows 上 timestamp() 抛 OSError 22（R4-6）：
+        # 与基座 MySQL 后端同款兜底（当年只锁了 sqlite 路径）。
         try:
+            if isinstance(value, datetime):
+                return value.timestamp()
             return datetime.fromisoformat(str(value)).timestamp()
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OSError):
             logger.warning("mysql memory store: 无法解析时间戳 %r，按当前时间兜底", value)
             return time.time()

@@ -1,9 +1,8 @@
 """记忆存储层包（P0-3 拆分自单文件 store.py）。
 
 按关注点分模块：数据模型（``models``）、存储协议（``protocol``，按聚合
-根拆小接口）、DDL（``ddl``）、SQL 共享层（``sql_base``）与三个后端实现
-（memory/sqlite/mysql）。对外 API 与拆分前完全一致——全部名字从这里
-re-export。
+根拆小接口）、DDL（``ddl``）、SQL 共享层（``sql_base``）与两个后端实现
+（memory/mysql）。对外 API 与拆分前完全一致——全部名字从这里 re-export。
 """
 
 from __future__ import annotations
@@ -39,7 +38,6 @@ from agent_base_memory.store.protocol import (
     SummaryRepo,
     VersionRepo,
 )
-from agent_base_memory.store.sqlite_backend import SqliteMemoryStore
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.core.config import Settings
@@ -52,8 +50,6 @@ async def build_memory_store(settings: Settings) -> MemoryStore | None:
     backend = settings.checkpointer.backend
     if backend == "memory":
         return MemoryMemoryStore()
-    if backend == "sqlite":
-        return await SqliteMemoryStore.create(settings.checkpointer.sqlite_path)
     if backend == "mysql":
         return MysqlMemoryStore(settings)
     logger.warning("memory: unknown checkpointer backend %r; memory store disabled", backend)
@@ -79,7 +75,6 @@ __all__ = [
     "MysqlMemoryStore",
     "NodeSummary",
     "SessionSummary",
-    "SqliteMemoryStore",
     "SummaryRepo",
     "VersionRepo",
     "build_memory_store",

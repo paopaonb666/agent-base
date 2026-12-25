@@ -92,7 +92,7 @@ async def upload_file(
     if not data:
         raise HTTPException(status_code=400, detail="上传文件为空")
     # 文件名 255 上限（账本 流式-8）：MySQL strict mode 对超长 filename
-    # 直接 500，memory/sqlite 无限制——三后端同一上限在上传入口收口。
+    # 直接 500，memory 无限制——两后端同一上限在上传入口收口。
     filename = (file.filename or "")[:255]
     suffix = filename.rsplit(".", 1)[-1].lower()
     if suffix in IMAGE_EXTENSIONS:

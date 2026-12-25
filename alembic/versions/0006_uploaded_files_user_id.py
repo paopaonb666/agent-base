@@ -9,8 +9,7 @@ Create Date: 2026-09-13
 ``uploaded_files`` 新增 ``user_id``：上传者的记忆身份（X-User-Id），
 文件撤销端点据此做对象级属主校验（P0 鉴权的配套）。旧行缺省空串，
 语义为"无主遗留"——允许任意已验身份用户撤销（file_id 本身 48 位
-随机不可猜）。sqlite 侧无 alembic，由运行时自迁移（PRAGMA 检查 +
-ALTER TABLE，见 ``extensions/filestore.py``）。
+随机不可猜）。
 """
 
 from collections.abc import Sequence

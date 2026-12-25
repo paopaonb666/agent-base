@@ -2,12 +2,12 @@
 
 README"范围红线"里"长期记忆以模块的形式到来"的兑现。本包刻意只依赖
 ``core``（config）与自身——它像 filestore/toollog 一样是基座的基础设施，
-而不是业务模块；存储后端跟随 ``CHECKPOINTER_BACKEND``（memory/sqlite/
-mysql），同一套表结构在三条后端上语义一致。
+而不是业务模块；存储后端跟随 ``CHECKPOINTER_BACKEND``（memory/mysql），
+同一套表结构在两条后端上语义一致。
 
 分层：
 
-- ``store``      —— 数据模型 + 三后端存储（M6a）
+- ``store``      —— 数据模型 + 双后端存储（M6a）
 - ``embeddings`` —— 语义向量客户端（硅基流动/openai 兼容 + 关键词降级）（M6b）
 - ``retrieval``  —— 混合检索：向量 + BM25 + 时间衰减 + 显著度（M6b）
 - ``pipeline``   —— 记忆形成：抽取/整合/画像/滚动摘要（M6c）
@@ -73,7 +73,6 @@ from agent_base_memory.store import (
     MemoryVersion,
     MysqlMemoryStore,
     SessionSummary,
-    SqliteMemoryStore,
     build_memory_store,
     decode_embedding,
     encode_embedding,
@@ -113,7 +112,6 @@ __all__ = [
     "ScoredMemory",
     "SessionSummary",
     "SnapshotCache",
-    "SqliteMemoryStore",
     "build_embedding_client",
     "build_memory_service",
     "build_memory_store",

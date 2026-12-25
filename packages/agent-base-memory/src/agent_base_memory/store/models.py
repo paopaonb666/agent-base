@@ -1,7 +1,7 @@
 """记忆存储的数据模型（P0-3 拆分）：记录/块/摘要/分块/审计/版本 + 编解码。
 
 时间戳在数据类里统一为 epoch 秒（``float``），落库形式由后端决定
-（sqlite 存字符串，MySQL 存 datetime）。向量以 float32 小端 BLOB 编码
+（MySQL 存 datetime）。向量以 float32 小端 BLOB 编码
 （``array`` 模块，无 numpy 依赖），``encode_embedding`` / ``decode_embedding``
 负责编解码。
 """

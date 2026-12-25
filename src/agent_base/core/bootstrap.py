@@ -6,7 +6,7 @@
 
 阶段 3 新增：checkpointer（``extensions/memory``）与共享工具池
 （``core/tools``）在此装配，并流入每个模块的 ``ModuleContext``。
-``create_runtime`` 之所以是异步的，是因为 sqlite checkpointer 会绑定到
+``create_runtime`` 之所以是异步的，是因为 mysql checkpointer 会绑定到
 调用它的事件循环。
 
 M1（工具库）新增：``TOOLKIT_ENABLED`` 选中的基座内置工具在装配进池，
@@ -203,8 +203,8 @@ class AgentRuntime:
 async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
     """根据 settings（或默认值）创建运行时；配置错误时快速失败。
 
-    必须在将要执行这些图的事件循环中运行（sqlite checkpointer 会把
-    aiosqlite 绑定到调用它的循环）。
+    必须在将要执行这些图的事件循环中运行（mysql checkpointer 会把
+    aiomysql 连接绑定到调用它的循环）。
     """
     resolved = settings if settings is not None else Settings()
     resolved.ensure_production_ready()

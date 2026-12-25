@@ -1,122 +1,15 @@
-"""记忆表的 DDL 单一来源（S3 收敛）：sqlite 与 MySQL 逐表对应。
+"""记忆表的 MySQL DDL 单一来源（S3 收敛）。
 
 MySQL 5.7 兼容约束：TEXT 不设默认值、索引用内联 KEY、显式
 ENGINE/CHARSET（与 filestore/toollog 一致）。alembic 迁移链（alembic/
-versions/）面向已受管的生产库；sqlite 无 alembic，运行时按本文件自举
-（幂等建表 + 旧库补列）。新增表/列时：先改这里，再补一条 alembic 迁移
-保持两边一致——不允许出现两份各自漂移的 DDL。
+versions/）面向已受管的生产库；运行时按本文件惰性自举（幂等建表）。
+新增表/列时：先改这里，再补一条 alembic 迁移保持一致——不允许出现
+两份各自漂移的 DDL。
 """
 
 # ─────────────────────────────── DDL ───────────────────────────────
-# sqlite 与 MySQL 的建表语句逐表对应；MySQL 5.7 兼容约束：TEXT 不设默认
-# 值、索引用内联 KEY、显式 ENGINE/CHARSET（与 filestore/toollog 一致）。
-
-_SQLITE_DDLS: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS memories (
-      memory_id VARCHAR(40) PRIMARY KEY,
-      user_id VARCHAR(64) NOT NULL,
-      agent_id VARCHAR(64) NOT NULL DEFAULT '',
-      kind VARCHAR(16) NOT NULL,
-      content TEXT NOT NULL,
-      tags_json TEXT NOT NULL DEFAULT '[]',
-      embedding BLOB,
-      embedding_dim INTEGER,
-      salience REAL NOT NULL DEFAULT 0.5,
-      status VARCHAR(16) NOT NULL DEFAULT 'active',
-      source_thread_id VARCHAR(190) NOT NULL DEFAULT '',
-      source_refs_json TEXT NOT NULL DEFAULT '[]',
-      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      last_accessed_at TIMESTAMP,
-      access_count INTEGER NOT NULL DEFAULT 0
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS memory_blocks (
-      user_id VARCHAR(64) NOT NULL,
-      agent_id VARCHAR(64) NOT NULL,
-      label VARCHAR(64) NOT NULL,
-      content TEXT NOT NULL,
-      char_limit INTEGER NOT NULL DEFAULT 2000,
-      version INTEGER NOT NULL DEFAULT 0,
-      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (user_id, agent_id, label)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS session_summaries (
-      user_id VARCHAR(64) NOT NULL,
-      thread_id VARCHAR(190) NOT NULL,
-      summary TEXT NOT NULL,
-      agent_id VARCHAR(64) NOT NULL DEFAULT '',
-      covered_message_count INTEGER NOT NULL DEFAULT 0,
-      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (user_id, thread_id)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS node_summaries (
-      user_id VARCHAR(64) NOT NULL,
-      node_id VARCHAR(32) NOT NULL,
-      summary TEXT NOT NULL,
-      agent_id VARCHAR(64) NOT NULL DEFAULT '',
-      covered_message_count INTEGER NOT NULL DEFAULT 0,
-      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (user_id, node_id)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS doc_chunks (
-      chunk_id VARCHAR(40) PRIMARY KEY,
-      file_id VARCHAR(32) NOT NULL,
-      thread_id VARCHAR(190) NOT NULL DEFAULT '',
-      user_id VARCHAR(64) NOT NULL,
-      agent_id VARCHAR(64) NOT NULL DEFAULT '',
-      ordinal INTEGER NOT NULL DEFAULT 0,
-      text TEXT NOT NULL,
-      offsets_json TEXT,
-      embedding BLOB,
-      embedding_dim INTEGER,
-      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS memory_ops (
-      op_id VARCHAR(40) PRIMARY KEY,
-      op VARCHAR(32) NOT NULL,
-      user_id VARCHAR(64) NOT NULL DEFAULT '',
-      agent_id VARCHAR(64) NOT NULL DEFAULT '',
-      thread_id VARCHAR(190) NOT NULL DEFAULT '',
-      detail_json TEXT NOT NULL DEFAULT '{}',
-      status VARCHAR(16) NOT NULL DEFAULT 'ok',
-      error_text TEXT,
-      duration_ms INTEGER NOT NULL DEFAULT 0,
-      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS memory_versions (
-      version_id VARCHAR(40) PRIMARY KEY,
-      memory_id VARCHAR(40) NOT NULL,
-      user_id VARCHAR(64) NOT NULL,
-      op VARCHAR(16) NOT NULL,
-      content TEXT NOT NULL,
-      previous_content TEXT,
-      status VARCHAR(16) NOT NULL DEFAULT 'active',
-      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-    """,
-)
-
-_SQLITE_INDEXES: tuple[str, ...] = (
-    "CREATE INDEX IF NOT EXISTS idx_mem_scope ON memories (user_id, status)",
-    "CREATE INDEX IF NOT EXISTS idx_mem_agent ON memories (user_id, agent_id)",
-    "CREATE INDEX IF NOT EXISTS idx_chunks_user ON doc_chunks (user_id)",
-    "CREATE INDEX IF NOT EXISTS idx_chunks_file ON doc_chunks (file_id)",
-    "CREATE INDEX IF NOT EXISTS idx_chunks_thread ON doc_chunks (thread_id)",
-    "CREATE INDEX IF NOT EXISTS idx_versions_memory ON memory_versions (memory_id, created_at)",
-)
+# MySQL 5.7 兼容约束：TEXT 不设默认值、索引用内联 KEY、显式
+# ENGINE/CHARSET（与 filestore/toollog 一致）。
 
 _MYSQL_DDLS: tuple[str, ...] = (
     """

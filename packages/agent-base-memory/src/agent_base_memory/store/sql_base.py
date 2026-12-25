@@ -1,8 +1,8 @@
-"""sqlite / MySQL 记忆后端共享的 DML 与行编解码（P0-3 拆分）。
+"""MySQL 记忆后端的 DML 与行编解码（P0-3 拆分）。
 
 SQL 一律用 ``?`` 占位符书写（本项目语句不含字面问号），MySQL 执行前
-整体替换为 ``%s``；整行覆盖式写入用 sqlite 的 ``INSERT OR REPLACE`` /
-MySQL 的 ``REPLACE INTO``（同为"删旧插新"的原子语义）。
+整体替换为 ``%s``；整行覆盖式写入用 ``REPLACE INTO``（"删旧插新"的
+原子语义）。
 """
 
 from __future__ import annotations
@@ -41,11 +41,11 @@ def _json_list(value: Any) -> list[str]:
 
 
 class _SqlMemoryStoreBase(_CoreSqlStoreBase):
-    """sqlite / MySQL 两个实现共享的 DML。
+    """记忆表的 SQL DML（MySQL 后端 MysqlMemoryStore 专有）。
 
-    子类只需提供四个连接原语（``_execute`` / ``_fetch_all`` / 时间戳互转）
-    与建表自举；所有 SQL 用 ``?`` 占位符书写，MySQL 侧在执行前整体替换为
-    ``%s``——本项目语句不含字面问号，整体替换是安全的。
+    连接原语（``_execute`` / ``_fetch_all`` / 时间戳互转）与建表自举由
+    后端提供；所有 SQL 用 ``?`` 占位符书写，执行前整体替换为 ``%s``——
+    本项目语句不含字面问号，整体替换是安全的。
     """
 
     # -- 行编解码 --------------------------------------------------------------
@@ -277,7 +277,7 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
         # 浏览/检索列表默认排除画像：画像由上下文组装与画像页签单独
         # 呈现，混进记忆列表既是实现细节泄漏也是重复展示。
         if exclude_profile:
-            sql += " AND memory_id NOT LIKE 'profile:%'"
+            sql += " AND memory_id NOT LIKE 'profile:%%'"
         if statuses:
             sql += f" AND status IN ({', '.join('?' for _ in statuses)})"
             params.extend(statuses)
@@ -318,7 +318,7 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
         """
         rows = await self._fetch_all(
             f"SELECT {self._MEMORY_COLUMNS} FROM memories WHERE status = 'active'"
-            " AND memory_id NOT LIKE 'profile:%'"
+            " AND memory_id NOT LIKE 'profile:%%'"
             " AND (embedding IS NULL OR embedding_dim IS NULL OR embedding_dim != ?)"
             " ORDER BY updated_at DESC, memory_id DESC LIMIT ?",
             (dims, max(1, limit)),
@@ -532,8 +532,8 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
             ),
         )
 
-    # 同一秒内多条 op 的稳定次序：sqlite 用 rowid，MySQL 用自增 seq。
-    _OPS_TIEBREAK = "rowid DESC"
+    # 同一秒内多条 op 的稳定次序：MySQL 用自增 seq。
+    _OPS_TIEBREAK = "seq DESC"
 
     async def list_ops(self, user_id: str | None = None, limit: int = 100) -> list[MemoryOp]:
         sql = f"SELECT {self._OP_COLUMNS} FROM memory_ops"
@@ -547,7 +547,7 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
         return [self._op_from_row(row) for row in rows]
 
     # -- 版本史 ---------------------------------------------------------------
-    _VERSIONS_TIEBREAK = "rowid DESC"
+    _VERSIONS_TIEBREAK = "seq DESC"
 
     _VERSION_COLUMNS = (
         "version_id, memory_id, user_id, op, content, previous_content, status, created_at"

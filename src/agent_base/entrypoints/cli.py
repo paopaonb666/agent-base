@@ -9,15 +9,15 @@
     python -m agent_base --version
 
 对话状态（阶段 3）：每个会话都在一个 ``thread_id`` 下运行，checkpointer
-（默认 memory，通过 CHECKPOINTER_BACKEND 用 sqlite）按 thread 持久化
-历史。传入 ``--thread-id`` 可恢复之前的对话——使用 sqlite 后端时，
+（默认 mysql，可用 CHECKPOINTER_BACKEND 切换 memory）按 thread 持久化
+历史。传入 ``--thread-id`` 可恢复之前的对话——使用 mysql 后端时，
 进程重启后依然存在。每一轮只发送**新**的消息；历史从 checkpointer
 回放，CLI 从不重发。
 
 可观测性（阶段 2）：每个会话都在一个全新的 ``request_id`` 下运行；
 会话期间发出的所有日志都会带上它。
 
-会话运行在 ``asyncio.run`` 中，因为运行时是异步优先的（sqlite
+会话运行在 ``asyncio.run`` 中，因为运行时是异步优先的（mysql
 checkpointer 和真正的 LLM 调用取消都需要它）。
 """
 
@@ -75,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--thread-id",
         dest="thread_id",
         help="resume a previous conversation (persisted by the checkpointer; "
-        "survives process restarts with CHECKPOINTER_BACKEND=sqlite)",
+        "survives process restarts with CHECKPOINTER_BACKEND=mysql)",
     )
     parser.add_argument(
         "--version",

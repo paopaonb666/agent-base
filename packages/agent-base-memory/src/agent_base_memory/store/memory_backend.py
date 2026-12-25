@@ -76,7 +76,10 @@ class MemoryMemoryStore:
                 or (include_global and record.agent_id == "*")
             )
         ]
-        matched.sort(key=lambda r: r.updated_at, reverse=True)
+        # 决稳（R4-5）：同 updated_at 并列按 memory_id 次序键——与 SQL 后端
+        # 同一口径。字典只保插入序：DELETE+重插会翻转并列行的返回序，无
+        # 次序键时同一查询跨请求顺序可漂移（parity-23 的内存版）。
+        matched.sort(key=lambda r: (r.updated_at, r.memory_id), reverse=True)
         return matched[: max(1, limit)]
 
     async def touch_memories(self, memory_ids: Sequence[str]) -> None:
@@ -105,7 +108,7 @@ class MemoryMemoryStore:
                 or record.embedding_dim != dims
             )
         ]
-        matched.sort(key=lambda r: r.updated_at, reverse=True)
+        matched.sort(key=lambda r: (r.updated_at, r.memory_id), reverse=True)
         return matched[: max(1, limit)]
 
     async def upsert_block(self, block: MemoryBlock) -> None:

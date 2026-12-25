@@ -20,7 +20,6 @@ from agent_base.core.storage.protocol import (
     PlanRepo,
     ThreadIndexRepo,
 )
-from agent_base.core.storage.sqlite_backend import CoreSqliteStore
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.core.config import Settings
@@ -33,8 +32,6 @@ async def build_core_store(settings: Settings) -> CoreStore | None:
     backend = settings.checkpointer.backend
     if backend == "memory":
         return CoreMemoryStore()
-    if backend == "sqlite":
-        return await CoreSqliteStore.create(settings.checkpointer.sqlite_path)
     if backend == "mysql":
         return CoreMysqlStore(settings)
     logger.warning("core store: unknown checkpointer backend %r; storage disabled", backend)
@@ -44,7 +41,6 @@ async def build_core_store(settings: Settings) -> CoreStore | None:
 __all__ = [
     "CoreMemoryStore",
     "CoreMysqlStore",
-    "CoreSqliteStore",
     "CoreStore",
     "MessageNode",
     "MessageNodeRepo",

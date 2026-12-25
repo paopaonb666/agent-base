@@ -1,8 +1,8 @@
-"""sqlite / MySQL 基座存储共享的 DML 与行编解码。
+"""MySQL 基座存储的 DML 与行编解码（与进程内 memory 后端共享协议）。
 
 SQL 一律用 ``?`` 占位符书写（本项目语句不含字面问号），MySQL 执行前
-整体替换为 ``%s``；整行覆盖式写入用 sqlite 的 ``INSERT OR REPLACE`` /
-MySQL 的 ``REPLACE INTO``（同为"删旧插新"的原子语义）。
+整体替换为 ``%s``；整行覆盖式写入用 MySQL 的 ``REPLACE INTO``（"删旧
+插新"的原子语义）。
 """
 
 from __future__ import annotations
@@ -16,43 +16,29 @@ from agent_base.core.storage.models import MessageNode, ThreadIndex
 
 
 class _CoreSqlStoreBase:
-    """sqlite / MySQL 两个实现共享的 DML。
+    """MySQL 实现（CoreMysqlStore）专有的 DML。
 
-    子类只需提供四个连接原语（``_execute`` / ``_fetch_all`` / 时间戳互转）
-    与建表自举；所有 SQL 用 ``?`` 占位符书写，MySQL 侧在执行前整体替换为
-    ``%s``——本项目语句不含字面问号，整体替换是安全的。
+    所有 SQL 用 ``?`` 占位符书写，执行前整体替换为 ``%s``——本项目语句
+    不含字面问号，整体替换是安全的。
     """
 
-    _PLACEHOLDER = "?"
+    _PLACEHOLDER = "%s"
 
     def _sql(self, sql: str) -> str:
-        if self._PLACEHOLDER == "?":
-            return sql
         return sql.replace("?", "%s")
 
     def _insert_ignore_into(self, table: str, columns: tuple[str, ...]) -> str:
-        """缺席才插入：sqlite 是 INSERT OR IGNORE，MySQL 是 INSERT IGNORE
-        ——冲突时保持原行不动（claim 原语的第一步，属主判定交给后面的
-        条件 UPDATE + SELECT）。不用 ON CONFLICT DO UPDATE / ON DUPLICATE
-        KEY UPDATE ... WHERE：MySQL 5.7 不支持这两种条件写法。"""
-        if self._PLACEHOLDER == "?":
-            return (
-                f"INSERT OR IGNORE INTO {table} ({', '.join(columns)}) "
-                f"VALUES ({', '.join('?' for _ in columns)})"
-            )
+        """缺席才插入：``INSERT IGNORE``——冲突时保持原行不动（claim 原语
+        的第一步，属主判定交给后面的条件 UPDATE + SELECT）。不用
+        ``ON DUPLICATE KEY UPDATE ... WHERE``：MySQL 5.7 不支持这种条件写法。"""
         return (
             f"INSERT IGNORE INTO {table} ({', '.join(columns)}) "
             f"VALUES ({', '.join('%s' for _ in columns)})"
         )
 
     def _replace_into(self, table: str, columns: tuple[str, ...]) -> str:
-        """整行覆盖式 upsert：sqlite 是 INSERT OR REPLACE，MySQL 是 REPLACE
-        INTO——两者同为"遇冲突删旧插新"的原子语义，要求提供全列值。"""
-        if self._PLACEHOLDER == "?":
-            return (
-                f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) "
-                f"VALUES ({', '.join('?' for _ in columns)})"
-            )
+        """整行覆盖式 upsert：``REPLACE INTO``——"遇冲突删旧插新"的原子
+        语义，要求提供全列值。"""
         return (
             f"REPLACE INTO {table} ({', '.join(columns)}) "
             f"VALUES ({', '.join('%s' for _ in columns)})"
@@ -151,8 +137,8 @@ class _CoreSqlStoreBase:
         if module is not None:
             sql += " AND module = ?"
             params.append(module)
-        # 决稳（R4-7）：MySQL TIMESTAMP(0) 旧库/同秒并列按 thread_id 次序
-        # 键，跨请求顺序不翻转（sqlite 微秒精度依赖同一设计前提）。
+        # 决稳（R4-7）：同秒并列按 thread_id 次序键，跨请求顺序不翻转
+        # （TIMESTAMP(6) 微秒精度依赖同一设计前提）。
         sql += " ORDER BY updated_at DESC, thread_id DESC LIMIT ?"
         params.append(max(1, limit))
         rows = await self._fetch_all(sql, params)
@@ -174,7 +160,7 @@ class _CoreSqlStoreBase:
         await self._execute(
             self._replace_into(
                 "plan_snapshots",
-                # cursor 是 MySQL 8.0.3+ 保留字：反引号（SQLite 同样认）。
+                # cursor 是 MySQL 8.0.3+ 保留字：反引号。
                 ("thread_id", "module", "tasks_json", "`cursor`", "replans", "updated_at"),
             ),
             (

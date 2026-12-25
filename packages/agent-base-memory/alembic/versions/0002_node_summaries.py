@@ -11,9 +11,8 @@ Create Date: 2026-11-04
 续写——这是 SillyTavern 摘要扩展跨分支错乱（issue #3945）的反面设计。
 线程口径的 session_summaries 保留（非树模式 / 旧数据仍走它）。
 
-CREATE TABLE IF NOT EXISTS：全新库与旧库都安全；sqlite 无 alembic，
-运行时按 ``store/ddl.py`` 自举。降级删除本表（节点摘要可由线程摘要
-重建，代价可接受）。
+CREATE TABLE IF NOT EXISTS：全新库与旧库都安全。降级删除本表
+（节点摘要可由线程摘要重建，代价可接受）。
 """
 
 from collections.abc import Sequence

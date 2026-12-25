@@ -49,7 +49,7 @@ class CoreMysqlStore(_CoreSqlStoreBase):
                 # MySQL 的 UPDATE 默认回报"实际改动的行数"——值没变的更新算 0。
                 # update_node_meta 据此判"节点是否存在"：同值再收藏一次会被
                 # 误判成不存在（路由 404），set_nodes_deleted 的计数也偏小。
-                # FOUND_ROWS 让它回报"匹配到的行数"，与 SQLite / 内存后端
+                # FOUND_ROWS 让它回报"匹配到的行数"，与内存后端
                 # 同口径（DELETE / INSERT 的行数不受此标志影响）。
                 client_flag=CLIENT.FOUND_ROWS,
             )
@@ -86,10 +86,13 @@ class CoreMysqlStore(_CoreSqlStoreBase):
         return datetime.fromtimestamp(seconds)
 
     def _from_sql_ts(self, value: Any) -> float:
-        if isinstance(value, datetime):
-            return value.timestamp()
+        # pre-1970 的值在 Windows 上 timestamp() 抛 OSError 22（R4-6）：
+        # MySQL 后端同样兜底（sqlite 版当年补过 except OSError，这里是
+        # 同一缺陷在 MySQL 路径的复发——当年只锁了 sqlite 路径）。
         try:
+            if isinstance(value, datetime):
+                return value.timestamp()
             return datetime.fromisoformat(str(value)).timestamp()
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OSError):
             logger.warning("mysql core store: 无法解析时间戳 %r，按当前时间兜底", value)
             return time.time()

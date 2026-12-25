@@ -8,16 +8,14 @@
 - **thread_id 发送时绑定**：上传发生在对话线程生成之前（新对话的首个
   附件），行先以空 thread_id 入库，invoke 引用时 ``bind_thread`` 回填；
   24 小时未绑定的孤儿行由 ``purge_orphans`` 机会式清理。
-- **全部异步接口**：上传/invoke/删除都运行在事件循环里，sqlite 用
-  aiosqlite 持久连接、mysql 用 aiomysql 按操作连接，无需线程桥接。
-- **存储后端跟随 checkpointer**（memory/sqlite/mysql），与 toollog 同款
-  装配语义；sqlite/mysql 的建表 DDL 与 alembic 0003 迁移一致，未跑迁移
-  的库也能自举。
+- **全部异步接口**：上传/invoke/删除都运行在事件循环里，mysql 用
+  aiomysql 按操作连接，无需线程桥接。
+- **存储后端跟随 checkpointer**（memory/mysql），与 toollog 同款装配
+  语义；mysql 的建表 DDL 与 alembic 0003 迁移一致，未跑迁移的库也能自举。
 """
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import time
 from dataclasses import dataclass, field, replace
@@ -31,25 +29,6 @@ logger = logging.getLogger(__name__)
 
 # 未绑定线程的孤儿附件保留时长（小时），超过后在上传时机会式清理。
 ORPHAN_MAX_AGE_HOURS = 24
-
-_SQLITE_DDL = """
-CREATE TABLE IF NOT EXISTS uploaded_files (
-  file_id VARCHAR(32) PRIMARY KEY,
-  thread_id VARCHAR(190) NOT NULL DEFAULT '',
-  module VARCHAR(64) NOT NULL DEFAULT '',
-  user_id VARCHAR(64) NOT NULL DEFAULT '',
-  filename VARCHAR(255) NOT NULL,
-  format VARCHAR(16) NOT NULL,
-  pages INTEGER,
-  paragraphs INTEGER,
-  truncated INTEGER NOT NULL DEFAULT 0,
-  text_len INTEGER NOT NULL DEFAULT 0,
-  warning VARCHAR(500) NOT NULL DEFAULT '',
-  extracted_text TEXT,
-  content BLOB,
-  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-)
-"""
 
 _MYSQL_DDL = """
 CREATE TABLE IF NOT EXISTS uploaded_files (
@@ -188,150 +167,6 @@ class MemoryUploadedFileStore:
         return len(stale)
 
 
-class SqliteUploadedFileStore:
-    """sqlite 附件表：与对话状态同一文件，aiosqlite 持久连接。"""
-
-    def __init__(self, connection: Any) -> None:
-        self._conn = connection
-
-    @classmethod
-    async def create(cls, path: str) -> SqliteUploadedFileStore:
-        import aiosqlite
-
-        from agent_base.extensions.memory import _apply_sqlite_pragmas
-
-        conn = await aiosqlite.connect(path)
-        # WAL + NORMAL + busy_timeout（perf，2026-12-25）：附件写（上传
-        # 整字节入库）走同一套 fsync 权衡；见 _apply_sqlite_pragmas。
-        await _apply_sqlite_pragmas(conn)
-        await conn.execute(_SQLITE_DDL)
-        # 旧库补列（sqlite 无 alembic，运行时自迁移）：user_id 是后加的。
-        cursor = await conn.execute("PRAGMA table_info(uploaded_files)")
-        columns = {row[1] for row in await cursor.fetchall()}
-        if "user_id" not in columns:
-            await conn.execute(
-                "ALTER TABLE uploaded_files ADD COLUMN user_id VARCHAR(64) NOT NULL DEFAULT ''"
-            )
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_uf_thread ON uploaded_files (thread_id)")
-        await conn.commit()
-        return cls(conn)
-
-    @staticmethod
-    def _to_info(row: Any) -> UploadedFileInfo:
-        # created_at 从行内还原（账本 流式-7）：此前 SELECT 缺列，落到
-        # default_factory=time.time——"上传时间"漂移成本次查询时刻。
-        created_at = time.time()
-        if row[13] is not None:
-            with contextlib.suppress(ValueError, OSError):  # Windows pre-1970（R4-6）
-                created_at = datetime.fromisoformat(str(row[13])).timestamp()
-        return UploadedFileInfo(
-            file_id=row[0],
-            thread_id=row[1],
-            module=row[2],
-            user_id=row[3] or "",
-            filename=row[4],
-            format=row[5],
-            pages=row[6],
-            paragraphs=row[7],
-            truncated=bool(row[8]),
-            text_len=row[9],
-            warning=row[10],
-            extracted_text=row[11] or "",
-            content=bytes(row[12]) if row[12] is not None else b"",
-            created_at=created_at,
-        )
-
-    async def save(self, info: UploadedFileInfo) -> None:
-        await self._conn.execute(
-            "INSERT OR REPLACE INTO uploaded_files (file_id, thread_id, module, user_id,"
-            " filename, format, pages, paragraphs, truncated, text_len, warning,"
-            " extracted_text, content, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                info.file_id,
-                info.thread_id,
-                info.module,
-                info.user_id,
-                info.filename,
-                info.format,
-                info.pages,
-                info.paragraphs,
-                int(info.truncated),
-                info.text_len,
-                info.warning,
-                info.extracted_text,
-                info.content,
-                datetime.fromtimestamp(info.created_at).isoformat(sep=" ", timespec="seconds"),
-            ),
-        )
-        await self._conn.commit()
-
-    async def get_many(self, file_ids: list[str]) -> list[UploadedFileInfo]:
-        placeholders = ",".join("?" for _ in file_ids)
-        rows = await self._conn.execute_fetchall(
-            f"SELECT file_id, thread_id, module, user_id, filename, format, pages,"
-            f" paragraphs, truncated, text_len, warning, extracted_text, content, created_at"
-            f" FROM uploaded_files WHERE file_id IN ({placeholders})",
-            file_ids,
-        )
-        infos = {info.file_id: info for info in map(self._to_info, rows)}
-        found = [infos[fid] for fid in file_ids if fid in infos]
-        return found
-
-    async def bind_thread(self, file_ids: list[str], thread_id: str) -> None:
-        placeholders = ",".join("?" for _ in file_ids)
-        # 只绑定无主或本线程的文件（账本 流式-5）：已被其他线程绑定的
-        # 不覆写，防止跨线程级联删除。
-        await self._conn.execute(
-            f"UPDATE uploaded_files SET thread_id = ? WHERE file_id IN ({placeholders})"
-            " AND (thread_id = '' OR thread_id = ?)",
-            [thread_id, *file_ids, thread_id],
-        )
-        await self._conn.commit()
-
-    async def delete_for_thread(self, thread_id: str) -> None:
-        await self._conn.execute("DELETE FROM uploaded_files WHERE thread_id = ?", (thread_id,))
-        await self._conn.commit()
-
-    async def purge_orphans(self, max_age_hours: int = ORPHAN_MAX_AGE_HOURS) -> int:
-        cutoff = (datetime.now() - timedelta(hours=max_age_hours)).isoformat(
-            sep=" ", timespec="seconds"
-        )
-        cursor = await self._conn.execute(
-            "DELETE FROM uploaded_files WHERE thread_id = '' AND created_at < ?",
-            (cutoff,),
-        )
-        await self._conn.commit()
-        return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-
-    async def delete_file(self, file_id: str) -> bool:
-        cursor = await self._conn.execute(
-            "DELETE FROM uploaded_files WHERE file_id = ?", (file_id,)
-        )
-        await self._conn.commit()
-        return bool(cursor.rowcount and cursor.rowcount > 0)
-
-    async def list_for_user(
-        self, user_id: str, *, module: str | None = None, limit: int = 200
-    ) -> list[UploadedFileInfo]:
-        sql = (
-            "SELECT file_id, thread_id, module, user_id, filename, format, pages,"
-            " paragraphs, truncated, text_len, warning, extracted_text, content, created_at"
-            " FROM uploaded_files WHERE user_id = ?"
-        )
-        params: list[Any] = [user_id]
-        if module is not None:
-            sql += " AND module = ?"
-            params.append(module)
-        sql += " ORDER BY created_at DESC LIMIT ?"
-        params.append(max(1, limit))
-        rows = await self._conn.execute_fetchall(sql, tuple(params))
-        return [self._to_info(row) for row in rows]
-
-    async def aclose(self) -> None:
-        await self._conn.close()
-
-
 class MysqlUploadedFileStore:
     """MySQL 附件表：aiomysql 按操作连接（写入频率低，无需连接池）。"""
 
@@ -427,8 +262,8 @@ class MysqlUploadedFileStore:
         try:
             async with conn.cursor() as cur:
                 placeholders = ",".join("%s" for _ in file_ids)
-                # 只绑定无主或本线程的文件（账本 S5/终审-4）：与 Memory/
-                # Sqlite 后端同口径——已被其他线程绑定的不覆写。
+                # 只绑定无主或本线程的文件（账本 S5/终审-4）：与 Memory
+                # 后端同口径——已被其他线程绑定的不覆写。
                 await cur.execute(
                     f"UPDATE uploaded_files SET thread_id = %s WHERE file_id IN ({placeholders})"
                     " AND (thread_id = '' OR thread_id = %s)",
@@ -494,8 +329,6 @@ async def build_uploaded_file_store(settings: Settings) -> UploadedFileStore | N
     backend = settings.checkpointer.backend
     if backend == "memory":
         return MemoryUploadedFileStore()
-    if backend == "sqlite":
-        return await SqliteUploadedFileStore.create(settings.checkpointer.sqlite_path)
     if backend == "mysql":
         return MysqlUploadedFileStore(settings)
     logger.warning("filestore: unknown checkpointer backend %r; attachments disabled", backend)
@@ -505,7 +338,6 @@ async def build_uploaded_file_store(settings: Settings) -> UploadedFileStore | N
 __all__ = [
     "MemoryUploadedFileStore",
     "MysqlUploadedFileStore",
-    "SqliteUploadedFileStore",
     "UploadedFileInfo",
     "UploadedFileStore",
     "build_uploaded_file_store",
