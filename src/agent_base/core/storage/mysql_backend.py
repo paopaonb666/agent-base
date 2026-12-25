@@ -34,6 +34,7 @@ class CoreMysqlStore(_CoreSqlStoreBase):
     async def _get_pool(self) -> Any:
         if self._pool is None:
             import aiomysql  # type: ignore[import-untyped]
+            from pymysql.constants import CLIENT  # type: ignore[import-untyped]
 
             s = self._settings
             self._pool = await aiomysql.create_pool(
@@ -45,6 +46,12 @@ class CoreMysqlStore(_CoreSqlStoreBase):
                 minsize=1,
                 maxsize=_CORE_POOL_SIZE,
                 autocommit=True,
+                # MySQL 的 UPDATE 默认回报"实际改动的行数"——值没变的更新算 0。
+                # update_node_meta 据此判"节点是否存在"：同值再收藏一次会被
+                # 误判成不存在（路由 404），set_nodes_deleted 的计数也偏小。
+                # FOUND_ROWS 让它回报"匹配到的行数"，与 SQLite / 内存后端
+                # 同口径（DELETE / INSERT 的行数不受此标志影响）。
+                client_flag=CLIENT.FOUND_ROWS,
             )
         return self._pool
 

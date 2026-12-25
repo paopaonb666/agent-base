@@ -1,6 +1,6 @@
-"""基座表 MySQL 运行时 DDL/DML 的可执行性回归锁（2026-12-25，perf A1 前置修复）。
+"""基座存储在 MySQL 上的可执行性与口径回归锁（2026-12-25，perf A1 前置修复）。
 
-两处预存缺陷都出在"运行时自举从未被真 MySQL 执行过"：
+三处预存缺陷都出在"运行时路径从未被真 MySQL 执行过"：
 
 1. R4-7 把 thread_index / tree_pointers / plan_snapshots 的 ``updated_at``
    改成 ``TIMESTAMP(6)`` 时，默认值没跟着改成 ``CURRENT_TIMESTAMP(6)``。
@@ -10,17 +10,22 @@
    ``save_plan`` / ``get_plan`` 的 DML 都裸写，报 ``1064``（alembic 0009
    全部标识符带反引号，所以先跑迁移的库建表没事——但 ``_ensure_tables``
    照样执行那条 DDL）。
+3. MySQL 的 UPDATE 默认回报"实际改动的行数"：同值再收藏一次，
+   ``update_node_meta`` 报 False、路由 404"节点不存在"；``set_nodes_deleted``
+   的计数偏小。内存 / SQLite 后端都是"匹配即存在"。连接池补
+   ``CLIENT.FOUND_ROWS`` 对齐。
 
-两条合起来：``_ensure_tables`` 在**任何** MySQL 部署（含已跑 alembic 的
+前两条合起来：``_ensure_tables`` 在**任何** MySQL 部署（含已跑 alembic 的
 库）上的首个查询必炸，invoke 恒 500。R4-7 当时的锁只 grep 了排序键；CI
 的 MySQL 集成测试也没覆盖 ``CoreMysqlStore``。
 
-两把锁：
+锁的形态：
 
-- 静态锁（无需 MySQL）：全部运行时 MySQL DDL 里带小数精度的时间列，默认值
-  精度必须与列一致——修复前必红。
-- 集成锁（真 MySQL）：空库上 ``CoreMysqlStore`` 自举成功且三个仓储全量
-  往返；``updated_at`` 确为 ``timestamp(6)`` 且微秒不被截断（R4-7 的本意）。
+- 静态锁（无需 MySQL，修复前必红）：全部运行时 MySQL DDL 里带小数精度
+  的时间列，默认值精度必须与列一致；连接池源码带 ``FOUND_ROWS``。
+- 集成锁（真 MySQL，缺库跳过）：空库上 ``CoreMysqlStore`` 自举成功且三个
+  仓储全量往返；``updated_at`` 确为 ``timestamp(6)`` 且微秒不被截断
+  （R4-7 的本意）；同值再写的 rowcount 口径与另两个后端一致。
 """
 
 from __future__ import annotations
@@ -76,6 +81,17 @@ def _mysql_env() -> tuple[str, int, str, str]:
         int(os.environ.get("MYSQL_PORT", "3306")),
         os.environ.get("MYSQL_USER", "root"),
         os.environ.get("MYSQL_PASSWORD", ""),
+    )
+
+
+def test_mysql_pool_counts_matched_rows() -> None:
+    """UPDATE 的 rowcount 口径：连接池须带 ``CLIENT.FOUND_ROWS``（无需 MySQL 的源码锁）。"""
+    import inspect
+
+    source = inspect.getsource(CoreMysqlStore._get_pool)
+    assert "FOUND_ROWS" in source, (
+        "基座存储连接池未带 CLIENT.FOUND_ROWS：UPDATE 同值再写的 rowcount 为 0，"
+        "update_node_meta 会把存在的节点判成不存在"
     )
 
 
@@ -161,6 +177,14 @@ async def test_core_mysql_store_bootstraps_and_round_trips() -> None:
                 MessageNode(node_id="n2", thread_id="ddl:t1", parent_id="n1", role="ai")
             )
             assert [n.node_id for n in await store.list_nodes("ddl:t1")] == ["n1", "n2"]
+            # UPDATE 的 rowcount 须是"匹配行数"而非"改动行数"：同值再写，
+            # 节点仍然存在（修复前 False → 路由 404）、计数不变（修复前 0）。
+            assert await store.update_node_meta("ddl:t1", "n2", starred=True) is True
+            assert await store.update_node_meta("ddl:t1", "n2", starred=True) is True
+            assert await store.update_node_meta("ddl:t1", "nope", starred=True) is False
+            assert await store.set_nodes_deleted("ddl:t1", ["n2"], deleted=True) == 1
+            assert await store.set_nodes_deleted("ddl:t1", ["n2"], deleted=True) == 1
+            await store.set_nodes_deleted("ddl:t1", ["n2"], deleted=False)
             assert await store.set_current_node("ddl:t1", "n2") is True
             assert await store.get_current_node("ddl:t1") == "n2"
             await store.delete_nodes_for_thread("ddl:t1")
