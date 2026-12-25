@@ -99,13 +99,25 @@ def test_config_gap_infinite_durations_rejected(kwargs: dict[str, Any]) -> None:
         _settings(**kwargs)
 
 
-# ── F5：空 sqlite 路径 ───────────────────────────────────────────────
+# ── F5：sqlite 后端与路径（ADR-016 移除 sqlite 后端后改写） ──────────
 
 
-def test_config_gap_empty_sqlite_path_rejected() -> None:
-    """F5：空串路径必须拒绝——静默退化一次性临时库违背持久化承诺。"""
+def test_config_gap_sqlite_backend_rejected_with_migration_hint() -> None:
+    """F5（改写）：sqlite 不再是合法 backend——报错必须带迁移指引（ADR-016）。
+
+    原用例断言 ``CHECKPOINTER_SQLITE_PATH=""`` 被拒绝（账本 F5）；该字段
+    随 sqlite 后端移除，"未知字段被 ignore" 会让旧断言静默失去意义，改为
+    锁定新契约：``backend="sqlite"`` 抛 ValidationError 且文案带迁移指引。
+    """
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(checkpointer={"backend": "sqlite"})
+    message = str(exc_info.value)
+    assert "removed in ADR-016" in message
+    assert "CHECKPOINTER_BACKEND=mysql" in message
+    assert "not migrated" in message
+    # 旧字段：显式传参也无处落（无该字段），确认不被静默当成 backend。
     with pytest.raises(ValidationError):
-        _settings(checkpointer={"sqlite_path": ""})
+        _settings(checkpointer={"backend": "sqlite", "sqlite_path": ""})
 
 
 # ── F6：空模块清单 ───────────────────────────────────────────────────

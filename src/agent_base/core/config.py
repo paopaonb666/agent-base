@@ -49,8 +49,8 @@ from pydantic_settings import (
 # 客户端；这个集合仅用于防止配置拼写错误。
 KNOWN_PROVIDERS: frozenset[str] = frozenset({"deepseek", "zhipu", "openai-compatible"})
 
-# 基座识别的 checkpointer 后端。sqlite 在阶段 3 接线，mysql 为可选后端。
-KNOWN_CHECKPOINTER_BACKENDS: frozenset[str] = frozenset({"memory", "sqlite", "mysql"})
+# 基座识别的 checkpointer 后端（ADR-016 起 sqlite 后端已移除）。
+KNOWN_CHECKPOINTER_BACKENDS: frozenset[str] = frozenset({"memory", "mysql"})
 
 # REDIS_URL 允许的连接方案（rediss = TLS）。
 KNOWN_REDIS_URL_SCHEMES: frozenset[str] = frozenset({"redis", "rediss", "unix"})
@@ -182,23 +182,11 @@ class CheckpointerSettings(BaseModel):
 
     model_config = SettingsConfigDict(extra="ignore", validate_default=True)
 
-    # 默认 sqlite：对话（含失败的工具调用消息）superstep 粒度边流边写，
-    # 重启可恢复；memory 仅在显式选择时使用（什么都不持久化）。
-    backend: str = "sqlite"
-    sqlite_path: str = "./agent_base_state.db"
+    # 默认 mysql（ADR-016）：对话（含失败的工具调用消息）superstep 粒度
+    # 边流边写，重启可恢复；memory 仅在显式选择时使用（什么都不持久化）。
+    backend: str = "mysql"
 
-    @field_validator("sqlite_path")
-    @classmethod
-    def _validate_sqlite_path(cls, value: str) -> str:
-        # 空串让 aiosqlite.connect("") 打开一次性私有临时库，而
-        # Path("") == Path(".") 还能让可写预检通过——"重启可恢复"承诺
-        # 静默落空（账本 F5，2026-11-22）。空值启动期报错。
-        if not value.strip():
-            raise ValueError("CHECKPOINTER_SQLITE_PATH must not be empty")
-        return value
-
-    # MySQL 后端连接参数（仅当 CHECKPOINTER_BACKEND=mysql 时生效）。
-    # 要求 MySQL >= 8.0.19（或 MariaDB >= 10.7.1）。
+    # MySQL 后端连接参数。要求 MySQL >= 8.0.19（或 MariaDB >= 10.7.1）。
     mysql_host: str = "127.0.0.1"
     mysql_port: int = 3306
     mysql_user: str = "root"
@@ -209,6 +197,13 @@ class CheckpointerSettings(BaseModel):
     @classmethod
     def _validate_backend(cls, value: str) -> str:
         if value not in KNOWN_CHECKPOINTER_BACKENDS:
+            if value == "sqlite":
+                # 用户 .env 里留着旧值时的迁移指引（ADR-016，Breaking）。
+                raise ValueError(
+                    "CHECKPOINTER_BACKEND='sqlite' was removed in ADR-016; "
+                    "set CHECKPOINTER_BACKEND=mysql and configure CHECKPOINTER_MYSQL_*, "
+                    "see docs/deployment.md (existing SQLite data is not migrated)"
+                )
             raise ValueError(
                 f"unknown CHECKPOINTER_BACKEND {value!r}; "
                 f"expected one of {sorted(KNOWN_CHECKPOINTER_BACKENDS)}"
