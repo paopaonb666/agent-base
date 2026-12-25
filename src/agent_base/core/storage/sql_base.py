@@ -174,7 +174,8 @@ class _CoreSqlStoreBase:
         await self._execute(
             self._replace_into(
                 "plan_snapshots",
-                ("thread_id", "module", "tasks_json", "cursor", "replans", "updated_at"),
+                # cursor 是 MySQL 8.0.3+ 保留字：反引号（SQLite 同样认）。
+                ("thread_id", "module", "tasks_json", "`cursor`", "replans", "updated_at"),
             ),
             (
                 thread_id,
@@ -188,7 +189,7 @@ class _CoreSqlStoreBase:
 
     async def get_plan(self, thread_id: str) -> dict[str, Any] | None:
         rows = await self._fetch_all(
-            "SELECT module, tasks_json, cursor, replans FROM plan_snapshots WHERE thread_id = ?",
+            "SELECT module, tasks_json, `cursor`, replans FROM plan_snapshots WHERE thread_id = ?",
             (thread_id,),
         )
         if not rows:

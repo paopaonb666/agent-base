@@ -3,6 +3,15 @@
 与 ``src/agent_base/core/storage/*`` 的实现同步；MySQL 侧由运行时惰性
 建表，sqlite 侧由 ``create`` 自举。alembic 0008/0009/0010 与本节内容
 对应。
+
+MySQL 约束：带小数精度的时间列，``DEFAULT CURRENT_TIMESTAMP`` 必须写
+**同样精度**（``TIMESTAMP(6)`` 配 ``CURRENT_TIMESTAMP(6)``），否则报
+``1067 Invalid default value``。校验发生在建表语句的列定义阶段，先于
+"表是否已存在"的判断——所以 ``IF NOT EXISTS`` 挡不住它，已迁移的库
+同样会在 ``_ensure_tables`` 的第一条语句上失败。
+
+标识符同理：MySQL 8.0 的保留字（如 ``cursor``）作列名时必须反引号，
+DDL 与引用该列的 DML（``sql_base.py``）要保持一致。
 """
 
 from __future__ import annotations
@@ -25,7 +34,7 @@ CREATE TABLE IF NOT EXISTS thread_index (
   module VARCHAR(64) NOT NULL DEFAULT '',
   title LONGTEXT NOT NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (thread_id),
   KEY idx_thread_index_user (user_id, module, updated_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
@@ -95,7 +104,7 @@ _TREE_POINTERS_MYSQL = """
 CREATE TABLE IF NOT EXISTS tree_pointers (
   thread_id VARCHAR(190) NOT NULL,
   current_node_id VARCHAR(32) NOT NULL,
-  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (thread_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 """
@@ -116,9 +125,10 @@ CREATE TABLE IF NOT EXISTS plan_snapshots (
   thread_id VARCHAR(190) NOT NULL,
   module VARCHAR(64) NOT NULL DEFAULT '',
   tasks_json LONGTEXT NOT NULL,
-  cursor BIGINT NOT NULL DEFAULT 0,
+  -- cursor 是 MySQL 8.0.3+ 的保留字（R4-7 之前的老版本不保留）：必须反引号。
+  `cursor` BIGINT NOT NULL DEFAULT 0,
   replans BIGINT NOT NULL DEFAULT 0,
-  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (thread_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 """
