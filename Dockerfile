@@ -51,7 +51,7 @@ COPY alembic ./alembic
 COPY packages/agent-base-memory/alembic.ini ./memory-alembic/alembic.ini
 COPY packages/agent-base-memory/alembic ./memory-alembic/alembic
 
-# Writable location for the sqlite fallback checkpointer / uploads.
+# Writable location for temporary files (uploads staging).
 RUN mkdir -p /app/data && chown -R app:app /app
 
 USER app

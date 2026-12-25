@@ -78,3 +78,7 @@ agent-base 的定位是"编排之上的治理基座"：长期记忆、事件可�
   `langgraph-checkpoint-mysql`、`langgraph-supervisor` 的依赖地板与注释。
 - `src/agent_base/extensions/memory.py`：checkpointer 后端装配。
 - `docs/deployment.md`：三种部署形态与单进程口径。
+
+> **注记（2026-12-26，ADR-016）**：本文写作时 sqlite 是默认的 checkpointer
+> 后端。sqlite 后端已整体移除（默认改为 mysql，memory 保留）；上文中的
+> `sqlite` 后端与 `langgraph-checkpoint-sqlite` 依赖提法仅具历史意义。

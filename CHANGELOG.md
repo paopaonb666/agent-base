@@ -10,6 +10,32 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
 数据挖掘不再走 chat 的单轮 ReAct 循环（实测 46 次搜索后产出仍是"对话
 文本"的架构级失败，见 ADR-014 背景）。
 
+### Changed（Breaking：移除 SQLite 存储后端，ADR-016）
+
+- **默认 `CHECKPOINTER_BACKEND` 由 `sqlite` 改为 `mysql`**；后端集合收敛
+  为 `mysql` / `memory`。五个持久化组件（对话 checkpointer、基座表
+  thread_index/plan_snapshots/message_nodes/tree_pointers、附件存储、
+  工具审计、记忆六表）的 SQLite 实现整体删除；依赖
+  `langgraph-checkpoint-sqlite` 与 `aiosqlite` 移除。
+- `.env` 残留 `CHECKPOINTER_BACKEND=sqlite` 会启动失败，报错带迁移指引
+  （设 `mysql` 并配置 `CHECKPOINTER_MYSQL_*`，见 `docs/deployment.md`）。
+  配置键 `CHECKPOINTER_SQLITE_PATH` 删除。
+- **既有 SQLite 库（如 `agent_base_state.db`）不做数据迁移**——这是停止
+  支持，不是搬数据；文件不自动删除，需要保留历史对话的话见
+  `docs/deployment.md` 的迁移说明（逐行搬运脚本属独立任务）。
+- 本地跑全量测试现在需要 MySQL 在跑：大量持久化语义测试改标
+  `@pytest.mark.integration` 连真库（缺库自动跳过，覆盖率门会失守），
+  见 `CONTRIBUTING.md`。运行时 MySQL DDL 新增回归锁
+  `tests/test_storage_mysql_ddl.py`（空库自举 + 三仓储全量往返）。
+- 顺带修复三处只在真 MySQL 上暴露的预存缺陷：运行时 DDL
+  `TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP` 精度不匹配（1067）与保留字
+  `cursor` 未加引号（1064）——两者让 `_ensure_tables` 在任何 MySQL
+  部署的首个查询必炸、invoke 恒 500；MySQL UPDATE 默认回报"改动行数"
+  导致同值再 PATCH 误判 404（连接池补 `CLIENT.FOUND_ROWS`）。
+- 性能基线切换：`experiments/api_bench/` 改连 MySQL（随机后缀临时库 +
+  两条 alembic 链建表，与部署同构），基线结果
+  `results-mysql-base.md`（28 端点）；SQLite 时代的历史结果仅作参考。
+
 ### Added
 
 - `miner` 模块（`src/agent_base/modules/miner/`）：`AGENT_MODULES` 加入

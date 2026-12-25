@@ -73,13 +73,13 @@ HTTP 层在 `MEMORY_ENABLED=false` 时仍然要工作（线程属主校验、会
 新增 `src/agent_base/core/storage/`：
 
 - `ThreadIndex` 模型、`ThreadIndexRepo` / `PlanRepo` / `CoreStore` 协议、
-  `thread_index` / `plan_snapshots` 的 sqlite/MySQL DDL（单一来源仍是 DDL 模块）；
-- 三后端实现（memory / sqlite / mysql）与 `build_core_store(settings)`，
+  `thread_index` / `plan_snapshots` 的 MySQL DDL（单一来源仍是 DDL 模块）；
+- 双后端实现（memory / mysql）与 `build_core_store(settings)`，
   后端选择规则与原记忆存储一致（跟随 `CHECKPOINTER_BACKEND`）；
 - `AgentRuntime.thread_index` / `plan_store` 类型改为 `CoreStore`，
   生命周期由运行时独立关闭；记忆服务只负责自己的表。
 
-代价：sqlite 后端会打开两个连接、MySQL 两个小池（记忆池 5 + 基座池）。
+代价：MySQL 两个小池（记忆池 5 + 基座池）。
 这是"基座不依赖记忆实现"的必要成本，文档中明示。
 
 ## 5. 迁移拆分与兼容
@@ -171,7 +171,7 @@ packages)`（旧的 `prefix` 参数保留），按顺序在 `AGENT_MODULE_PACKAG
   `agent-base>=0.3,<0.4`、LICENSE/NOTICE）、`src/agent_base_memory/`
   （原 `agent_base.memory` 全量迁入改名）、独立 `alembic.ini` + `alembic/`、
   安装/迁移说明 README；
-- 基座新增 `core/storage/`（thread_index / plan_snapshots 三后端）、
+- 基座新增 `core/storage/`（thread_index / plan_snapshots 双后端）、
   `core/memory_plugin.py`（entry point 发现）、`core/memory_scope.py`、
   `ChatInvokerPort`；`bootstrap` 用插件装配记忆、`create_app` 按插件挂路由；
 - `registry` 多包加载 + `AGENT_MODULE_PACKAGES`（配置校验、first-wins）；

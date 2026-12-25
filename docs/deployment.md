@@ -9,8 +9,8 @@
 
 | 形态 | 入口 | 适用场景 | 状态存储 | 身份 |
 | --- | --- | --- | --- | --- |
-| CLI 单机 | `python -m agent_base` | 本机自用、脚本化、快速验证 | `memory` 或 `sqlite` | 无（单用户） |
-| HTTP 单进程 | `uvicorn agent_base.entrypoints.server:app` | 配合 agent-base-ui / 自建前端，单机多用户 | `sqlite`（默认）或 `mysql`；Redis（治理状态，默认开） | `HmacHeaderAuth`（`X-User-Id` + `X-User-Sig`） |
+| CLI 单机 | `python -m agent_base` | 本机自用、脚本化、快速验证 | `mysql` 或 `memory` | 无（单用户） |
+| HTTP 单进程 | `uvicorn agent_base.entrypoints.server:app` | 配合 agent-base-ui / 自建前端，单机多用户 | `mysql`（默认）；Redis（治理状态，默认开） | `HmacHeaderAuth`（`X-User-Id` + `X-User-Sig`） |
 | 容器（app + MySQL + Redis） | `docker compose up` | 可复现部署、迁移与升级 | `mysql` + `redis` | 同上；生产必须配 `MEMORY_AUTH_SECRET` |
 
 ### CLI 单机
@@ -30,8 +30,9 @@ CLI 不注入记忆上下文、不跑记忆形成管线、不支持附件与多�
 uvicorn agent_base.entrypoints.server:app --host 0.0.0.0 --port 8000
 ```
 
-默认 `CHECKPOINTER_BACKEND=sqlite`（`./agent_base_state.db`），开箱即用；
-需要多实例共享状态时切 `mysql`。TLS 由前置反向代理终止，应用不内置证书管理。
+默认 `CHECKPOINTER_BACKEND=mysql`（ADR-016；sqlite 后端已移除，残留旧值
+会启动失败并给出迁移指引）。需要先跑两条迁移链建表（见「数据库迁移」）。
+TLS 由前置反向代理终止，应用不内置证书管理。
 
 ### 容器（app + MySQL 8.0 + Redis 7.4）
 
@@ -59,8 +60,7 @@ AOF 持久化，健康检查，命名卷——承载治理状态共享，ADR-012
 | `LLM_PROVIDER` | 否 | `deepseek` / `zhipu` / `openai-compatible`，默认 `deepseek` |
 | `AGENT_MODULES` | 是 | 逗号分隔的模块清单，顺序即装配顺序（默认 `chat,writer`） |
 | `AGENT_MODULE_PACKAGES` | 否 | 模块查找包，逗号分隔、靠前者优先（默认 `agent_base.modules`）；独立发行包里的模块在这里登记 |
-| `CHECKPOINTER_BACKEND` | 是 | `sqlite`（默认）/ `memory` / `mysql` |
-| `CHECKPOINTER_SQLITE_PATH` | sqlite 时 | 落盘路径；容器内建议放命名卷（如 `/app/data/agent_base_state.db`） |
+| `CHECKPOINTER_BACKEND` | 是 | `mysql`（默认）/ `memory`；`sqlite` 已移除（ADR-016），残留旧值启动失败并给出迁移指引 |
 | `CHECKPOINTER_MYSQL_*` | mysql 时 | host / port / user / password / database；要求 MySQL ≥ 8.0.19 |
 | `MEMORY_ENABLED` | 否 | 默认 `true`；为 `true` 时必须装好 `agent-base-memory`，缺包即启动失败；设 `false` 则不发现、不导入 |
 | `MEMORY_AUTH_SECRET` | production 且记忆开启时 | 缺失即拒绝启动；用于 `X-User-Sig` HMAC |
@@ -69,8 +69,12 @@ AOF 持久化，健康检查，命名卷——承载治理状态共享，ADR-012
 | `LOG_JSON` | 否 | 生产建议 `true`，输出结构化 JSON 日志 |
 
 > 记忆后端跟随 `CHECKPOINTER_BACKEND`：选 `mysql` 时记忆、工具审计、
-> 上传文件与计划快照都落同一个 MySQL；选 `sqlite` 时共用同一
-> sqlite 文件；选 `memory` 时全部不持久化。
+> 上传文件与计划快照都落同一个 MySQL；选 `memory` 时全部不持久化。
+>
+> **ADR-016 迁移说明**：sqlite 后端已移除，现有 SQLite 库（如
+> `agent_base_state.db`）**不做数据迁移**——这是停止支持，不是搬数据。
+> 需要保留历史对话的话，langgraph 官方 checkpoint 表在两种后端结构一致，
+> 可另行编写逐行搬运脚本（BLOB 与时间列的类型映射需验证），独立任务。
 >
 > 同一个库里有两张版本表：`alembic_version`（基座：checkpointer、工具审计、
 > 上传、线程索引、计划快照）与 `alembic_version_memory`（记忆包：六张记忆表）。
@@ -241,10 +245,7 @@ production 且 `MEMORY_ENABLED=true` 时未配 `MEMORY_AUTH_SECRET` 会**拒绝�
 
 ```bash
 docker build -t agent-base:latest .
-docker run --rm -p 8000:8000 --env-file .env \
-  -e CHECKPOINTER_SQLITE_PATH=/app/data/agent_base_state.db \
-  -v agent_base_data:/app/data \
-  agent-base:latest
+docker run --rm -p 8000:8000 --env-file .env agent-base:latest
 ```
 
 镜像特征：`python:3.12-slim` 多阶段构建、非 root（uid/gid 10001）、
@@ -263,7 +264,7 @@ docker compose up --build
 
 - `mysql` 服务：`mysql:8.0`、utf8mb4、健康检查、命名卷 `mysql_data`；
 - `app` 服务：`depends_on` 等 MySQL 健康后启动，先迁移再起服务；
-- `app_data` 卷保留 sqlite 回退路径与临时文件；
+- `app_data` 卷保留临时文件；
 - 停止：`docker compose down`（加 `-v` 会删除数据卷，慎用）。
 
 ### 升级

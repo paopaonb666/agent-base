@@ -84,7 +84,7 @@ pip-audit）本地与 CI 完全一致，依赖地板锁定（langgraph ≥1.2.6�
 | `langgraph` | 运行时（delegated，不自研） | `>=1.2.6`：修复 CVE-2025-68664（反序列化注入）、CVE-2025-67644（SQLite checkpointer SQL 注入）、CVE-2026-34070（路径遍历），见 ADR-001 |
 | `langchain-core` / `langchain-openai` | 消息图元 + OpenAI 兼容模型客户端 | `>=1.6`：langchain-openai 1.x 的下限 |
 | `pydantic-settings` | 配置即校验（fail-fast） | `>=2.2`：NoDecode 支持逗号分隔的列表类字段（`AGENT_MODULES`） |
-| `langgraph-checkpoint-sqlite` + `aiosqlite` | sqlite 对话状态后端 | `>=2.0`：AsyncSqliteSaver 服务 astream |
+| `langgraph-checkpoint-mysql[aiomysql]` | mysql 对话状态后端（默认，ADR-016 起 sqlite 后端已移除） | 见 pyproject |
 | `langgraph-supervisor` | supervisor 多 Agent 模板 | `>=0.0.31` |
 | `fastapi` / `uvicorn` | HTTP + SSE 服务入口 | `>=0.115` / `>=0.30` |
 | `pypdf` | 工具库 parsing：PDF 文本提取（M4 前置） | `>=5.0`：纯 Python 且轻量，PDF 是文档读取的主格式，进主依赖开箱即用 |
@@ -153,7 +153,7 @@ docker compose config --quiet  # 仅校验 compose 语法与变量插值
 | `AGENT_MODULES` | 逗号分隔的模块清单，顺序即装配顺序（默认 `chat,writer`） |
 | `AGENT_MODULE_PACKAGES` | 模块所在包的导入前缀，逗号分隔、按顺序查找（默认 `agent_base.modules`）。独立分发的模块包加进来即可被发现；同名模块靠前的包优先 |
 | `CORS_ORIGINS` | 允许跨域调用 SSE 端点的来源（默认 `http://localhost:3000`，即 agent-base-ui） |
-| `CHECKPOINTER_BACKEND` | `sqlite`（默认，重启可恢复对话）\| `memory`（零依赖，不持久化）\| `mysql`（MySQL 持久化，配 `CHECKPOINTER_MYSQL_*`） |
+| `CHECKPOINTER_BACKEND` | `mysql`（默认，重启可恢复对话，配 `CHECKPOINTER_MYSQL_*`）\| `memory`（零依赖，不持久化）。`sqlite` 已移除（ADR-016），残留旧值启动失败并给迁移指引 |
 | `REDIS_ENABLED` / `REDIS_URL` | 治理状态共享层（ADR-012，默认开）：nonce 防重放 / 捕获分布式锁 / 注入快照 / SSE 事件镜像跨 worker 共享；**启用即承诺**（连不上拒绝启动）。单机无 Redis 设 `REDIS_ENABLED=false` 回退进程内实现。键前缀 `REDIS_KEY_PREFIX`（默认 `agent_base:`）隔离多应用 |
 | `TOOL_TIMEOUT_SECONDS` | 工具单次执行超时（默认 30s） |
 | `TOOL_RETRY_*` / `TOOL_BLACKLIST_*` / `TOOL_GLOBAL_FAILURE_*` / `TOOL_ARG_REPAIR_*` | 工具韧性层（ADR-009）：瞬时错误指数退避重试（默认开，超时默认不重试）；连续失败 3 次进短时冷却（60s 起指数翻倍）；全局失败预算熔断；同工具参数连续校验失败 3 次给终止性反馈并按字段列出错误 |
@@ -164,6 +164,7 @@ docker compose config --quiet  # 仅校验 compose 语法与变量插值
 | `TOOLKIT_ENABLED` | 装配进共享池的基座内置工具清单（默认 `current_time,calculator,json_query`）；`web_search` 需配 `SEARCH_*`，`python_repl` 为 exec 级默认关 |
 | `MCP_ENABLED` / `MCP_SERVERS_JSON` | MCP 工具来源（需 `pip install -e ".[mcp]"`）：开启即承诺——配置非法或 server 连不上在**启动时**快速失败；工具名自动加 `{server}_` 前缀并入共享池，超时 / 审计 / 重名检查与基座工具同规 |
 | `LOG_JSON` | `true` 输出结构化 JSON 日志（生产建议开启） |
+| `LOG_QUEUE_ENABLED` / `LOG_QUEUE_URL` 等 | 日志外送队列（ADR-015，默认关，需 `pip install -e ".[logqueue]"`）：把每条日志记录（带 `request_id`）异步送进本机 RabbitMQ，由独立命令 `agent-base-log-consumer` 取出写 `logs/agent-base-YYYYMMDD.jsonl`。连不上不阻塞启动（后台重连，`/health` 里 `log_queue` 为 `error`）；控制台日志不变。交换机 / 队列 `agent-base.logs` / `agent-base.logs.app`，其余调参见 `.env.example` |
 
 > **附件格式**：文档（pdf/docx/txt/md）提取文本注入上下文；图片
 >（png/jpg/webp/gif）按 magic bytes 校验后整字节入库，以多模态
@@ -239,12 +240,12 @@ data: {"type":"delta","content":"he"}
 会在启动时报出安装提示，`/v1/memory` 端点也不注册（404）。记忆实现可以整体替换——
 业务模块只依赖 `MemoryPort`（[替换示例](examples/custom_memory_port.py)）。
 
-存储跟随 `CHECKPOINTER_BACKEND`（memory/sqlite/mysql）。会话索引 `thread_index` 与
+存储跟随 `CHECKPOINTER_BACKEND`（memory/mysql）。会话索引 `thread_index` 与
 计划快照 `plan_snapshots` 归基座（`core/storage/`：`MEMORY_ENABLED=false` 时 HTTP 层
 仍要用），其余六张记忆表（`memories` / `memory_blocks` / `session_summaries` /
 `doc_chunks` / `memory_ops` / `memory_versions`）归记忆包：MySQL 由记忆包自己的
 alembic 链管理（`version_table=alembic_version_memory`，`0001` 幂等建表，老库可直接
-upgrade），sqlite 仍由运行时自举（DDL 单一来源 `store/ddl.py`）：
+upgrade）：
 
 | 能力 | 说明 |
 | --- | --- |
@@ -323,7 +324,7 @@ unix 秒、nonce 可选但同窗口内不可重复），否则 401；签名生�
 **容量契约（H2）**：当前检索实现是"全量拉取候选 + 内存混合打分"，单用户
 记忆候选上限 2000 条（知识库分块同量级）——达到上限会记 WARNING，更早的
 记忆不参与召回而非静默截断。更大规模需要分片或引入候选下推索引
-（sqlite-vec / FTS5 / 服务端向量库），见 `docs/design-review.md` H2。
+（服务端向量库 / FTS5），见 `docs/design-review.md` H2。
 
 **CLI 与 server 的能力差异**：CLI（`python -m agent_base`）面向单机自用，
 不注入记忆上下文、不跑形成管线、不支持附件与多用户作用域；这些能力
@@ -373,7 +374,7 @@ SSE 事件新增 `plan`（全量任务清单，前端整表替换）：
 已知限制：
 
 - **跨轮 plan 延续（M10）**：计划快照已落独立表（`plan_snapshots`，
-  alembic 0009 / sqlite 运行时自举），planner 在拆解/推进/重规划/完成
+  alembic 0009），planner 在拆解/推进/重规划/完成
   各变更点 upsert，`GET …/plan` 端点读表——chat 轮穿插不再重置计划。
   新的 plan 轮仍会按当轮目标重新拆解（延续执行旧计划属后续增量）；
 - 前端渲染 PlanEvent 属 agent-base-ui 仓库，本仓库只提供契约与端点；

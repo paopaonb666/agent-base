@@ -7,7 +7,8 @@
 
 - Python ≥ 3.10（开发与 CI 主版本为 3.12）
 - 可选：Docker（仅验证容器构建时需要）
-- 可选：MySQL ≥ 8.0.19（仅运行 integration 标记的测试时需要）
+- MySQL ≥ 8.0.19（本地跑全量测试必需：大量持久化测试已标 integration，
+  连不上时它们跳过、覆盖率门会失守；ADR-016 起 sqlite 后端已移除）
 
 ```bash
 python -m venv .venv

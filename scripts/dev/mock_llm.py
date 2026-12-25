@@ -10,7 +10,7 @@
 配对启动 agent-base：
     LLM_PROVIDER=openai-compatible LLM_API_KEY=test \\
     LLM_BASE_URL=http://127.0.0.1:9999/v1 LLM_MODEL=mock \\
-    CHECKPOINTER_BACKEND=sqlite REDIS_ENABLED=false MEMORY_ENABLED=false \\
+    CHECKPOINTER_BACKEND=mysql REDIS_ENABLED=false MEMORY_ENABLED=false \\
     uvicorn agent_base.entrypoints.server:app --port 8000
 """
 
