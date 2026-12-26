@@ -299,6 +299,24 @@ class _CoreSqlStoreBase:
         limit: int | None = None,
     ) -> list[MessageNode]:
         """按 seq 升序列出节点；``after_seq``/``limit`` 支持分页（WP2 条目 11/81）。"""
+        if after_seq is None and limit is None:
+            if include_deleted:
+                sql = (
+                    "SELECT node_id, seq, thread_id, parent_id, msg_id, role, content,"
+                    " content_json, tool_calls_json, tool_call_id, name, status,"
+                    " attachments_json, label, starred, archived, created_at, deleted_at"
+                    " FROM message_nodes WHERE thread_id = ? ORDER BY seq"
+                )
+            else:
+                sql = (
+                    "SELECT node_id, seq, thread_id, parent_id, msg_id, role, content,"
+                    " content_json, tool_calls_json, tool_call_id, name, status,"
+                    " attachments_json, label, starred, archived, created_at, deleted_at"
+                    " FROM message_nodes WHERE thread_id = ? AND deleted_at IS NULL"
+                    " ORDER BY seq"
+                )
+            rows = await self._fetch_all(sql, (thread_id,))
+            return [self._node_from_row(row) for row in rows]
         sql = (
             "SELECT node_id, seq, thread_id, parent_id, msg_id, role, content, content_json,"
             " tool_calls_json, tool_call_id, name, status, attachments_json, label, starred,"

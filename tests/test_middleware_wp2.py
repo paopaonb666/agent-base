@@ -263,7 +263,7 @@ async def test_outbox_and_task_idempotency_mysql_sql() -> None:
     assert await store.claim_task_idempotency("task-1") is False
     await store.complete_task_idempotency("task-1", "ref")
     assert "status = 'done'" in pool.executed[-1][0]
-    pool.results = [["done"]]
+    pool.results = [[("done",)]]
     assert await store.get_task_idempotency("task-1") == "done"
     await store.release_task_idempotency("task-1")
     assert "DELETE FROM task_idempotency" in pool.executed[-1][0]

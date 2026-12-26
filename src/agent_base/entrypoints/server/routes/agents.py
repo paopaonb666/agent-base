@@ -915,8 +915,8 @@ async def get_thread_history(
     thread_id: _ThreadPathParam,
     request: Request,
     user_id: str = Depends(get_current_user),
-    after_seq: int | None = Query(default=None, ge=0),
-    limit: int | None = Query(default=None, ge=1, le=1000),
+    after_seq: Annotated[int | None, Query(ge=0)] = None,
+    limit: Annotated[int | None, Query(ge=1, le=1000)] = None,
 ) -> dict[str, Any]:
     """返回某会话沿当前活跃分支的消息历史（供前端恢复会话显示）。
 
