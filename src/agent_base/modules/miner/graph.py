@@ -13,6 +13,7 @@ from typing import Any, cast
 from langgraph.graph import END, START, StateGraph
 
 from agent_base.core.contracts import Graph, ModuleContext
+from agent_base.core.langgraph_compat import with_config_context
 from agent_base.modules.miner.state import MinerState
 
 
@@ -34,7 +35,7 @@ def build_miner_graph(ctx: ModuleContext) -> Graph:
         ("merge", make_merge_node),
         ("report", make_report_node),
     ):
-        graph.add_node(name, cast(Any, make(ctx)))
+        graph.add_node(name, cast(Any, with_config_context(make(ctx))))
     graph.add_edge(START, "scope")
     graph.add_edge("scope", "discover")
     graph.add_edge("discover", "extract")

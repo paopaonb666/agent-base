@@ -13,6 +13,7 @@ from typing import Any, cast
 from langgraph.graph import END, START, StateGraph
 
 from agent_base.core.contracts import Graph, ModuleContext
+from agent_base.core.langgraph_compat import with_config_context
 from agent_base.modules.planner.state import PlanState
 
 
@@ -39,7 +40,7 @@ def build_planner_graph(ctx: ModuleContext) -> Graph:
         ("replan", make_replan_node),
         ("synthesize", make_synthesize_node),
     ):
-        graph.add_node(name, cast(Any, make(ctx)))
+        graph.add_node(name, cast(Any, with_config_context(make(ctx))))
     graph.add_edge(START, "plan")
     graph.add_edge("plan", "execute")
     graph.add_edge("execute", "check")

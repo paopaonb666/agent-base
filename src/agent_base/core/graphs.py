@@ -41,6 +41,7 @@ from langgraph.types import interrupt
 
 from agent_base.core.context import build_model_input, content_text
 from agent_base.core.contracts import Graph, ModuleContext
+from agent_base.core.langgraph_compat import ensure_config_context, with_config_context
 from agent_base.core.tool_routing import recent_tool_names
 from agent_base.core.tools import handle_tool_error
 
@@ -330,16 +331,25 @@ def build_single_agent_graph(
         return {"messages": [final]}
 
     graph = StateGraph(MessagesState)
-    graph.add_node("agent", call_model)
+    graph.add_node("agent", with_config_context(call_model))
     if pool:
         if approval_names:
             graph.add_node(
-                "tools", make_approval_tool_executor(pool, approval_names, error_handler)
+                "tools",
+                with_config_context(
+                    make_approval_tool_executor(pool, approval_names, error_handler)
+                ),
             )
         else:
             # 错误归一收口把工具失败转成 ToolMessage 反馈，坏掉的工具
             # 绝不会打断对话（阶段 3 验收；ADR-009 起优先走有状态版）。
-            graph.add_node("tools", ToolNode(pool, handle_tool_errors=error_handler))
+            tool_node = ToolNode(pool, handle_tool_errors=error_handler)
+
+            async def run_tool_node(state: MessagesState, config: RunnableConfig) -> Any:
+                with ensure_config_context(config):
+                    return await tool_node.ainvoke(state, config)
+
+            graph.add_node("tools", run_tool_node)
         graph.add_edge(START, "agent")
         graph.add_conditional_edges("agent", tools_condition)
         graph.add_edge("tools", "agent")
