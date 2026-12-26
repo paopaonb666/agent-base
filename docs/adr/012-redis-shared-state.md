@@ -33,7 +33,7 @@
 1. **定位：Redis 只做"治理状态外置 + Pub/Sub 镜像"，不是任务系统**。
    ADR-007 否决的是 Celery/消息队列（部署形态升级为 broker+worker，与基座
    定位冲突）；本 ADR 不引入任何 worker/消费组/重排队列——Redis 是**状态
-   的共享地**，不是执行器。对话与记忆的持久化后端仍是 sqlite/mysql
+   的共享地**，不是执行器。对话与记忆的持久化后端仍是 mysql/memory
    （`KNOWN_CHECKPOINTER_BACKENDS` 不变，`test_config.py` 对 `redis`
    后端的拒绝立场不变）。
 2. **主依赖 + 默认开启 + 启用即承诺**：`redis>=5.0` 进主依赖

@@ -23,6 +23,9 @@ mysql）。三套并存的成本在后期显著：
   `TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP` 精度不匹配、保留字
   `cursor` 未加引号），以及 `NOT LIKE 'profile:%'` 在 aiomysql 下的
   字面 `%` 转义问题——三处都是"从未被真 MySQL 执行过"的代码路径。
+  执行阶段又定位两处同类缺陷：MySQL UPDATE 默认回报改动行数（同值再写
+  被当成不存在，补 `CLIENT.FOUND_ROWS`）、MySQL 后端 `_from_sql_ts` 缺
+  pre-1970 的 `OSError` 兜底（账本 R4-6 在 sqlite 路径修复过、MySQL 路径复发）。
 - **定位**：MySQL 8.0 已是容器部署的既然后端（compose 与 CI 均为
   mysql:8.0）；sqlite 场景（零依赖单机持久化）与 memory 后端定位重叠，
   且本机开发库已迁往 MySQL。

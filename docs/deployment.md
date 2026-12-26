@@ -61,7 +61,8 @@ AOF 持久化，健康检查，命名卷——承载治理状态共享，ADR-012
 | `AGENT_MODULES` | 是 | 逗号分隔的模块清单，顺序即装配顺序（默认 `chat,writer`） |
 | `AGENT_MODULE_PACKAGES` | 否 | 模块查找包，逗号分隔、靠前者优先（默认 `agent_base.modules`）；独立发行包里的模块在这里登记 |
 | `CHECKPOINTER_BACKEND` | 是 | `mysql`（默认）/ `memory`；`sqlite` 已移除（ADR-016），残留旧值启动失败并给出迁移指引 |
-| `CHECKPOINTER_MYSQL_*` | mysql 时 | host / port / user / password / database；要求 MySQL ≥ 8.0.19 |
+| `CHECKPOINTER_MYSQL_*` | mysql（默认）时 | host / port / user / password / database；要求 MySQL ≥ 8.0.19 |
+| `MEMORY_EMBEDDING_CACHE_SIZE` | 否 | 单条查询向量的 LRU 缓存条数（默认 2048，0 = 关闭）：命中省一次远端 embedding 往返 |
 | `MEMORY_ENABLED` | 否 | 默认 `true`；为 `true` 时必须装好 `agent-base-memory`，缺包即启动失败；设 `false` 则不发现、不导入 |
 | `MEMORY_AUTH_SECRET` | production 且记忆开启时 | 缺失即拒绝启动；用于 `X-User-Sig` HMAC |
 | `REDIS_ENABLED` / `REDIS_URL` | 否 | 治理状态共享层（ADR-012），默认开启；连不上即拒绝启动（启用即承诺）。本地裸跑没有 Redis 时设 `REDIS_ENABLED=false` 回退单进程口径 |

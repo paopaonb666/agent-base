@@ -52,11 +52,13 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
   `@pytest.mark.integration` 连真库（缺库自动跳过，覆盖率门会失守），
   见 `CONTRIBUTING.md`。运行时 MySQL DDL 新增回归锁
   `tests/test_storage_mysql_ddl.py`（空库自举 + 三仓储全量往返）。
-- 顺带修复三处只在真 MySQL 上暴露的预存缺陷：运行时 DDL
+- 顺带修复五处只在真 MySQL 上暴露的预存缺陷：运行时 DDL
   `TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP` 精度不匹配（1067）与保留字
   `cursor` 未加引号（1064）——两者让 `_ensure_tables` 在任何 MySQL
   部署的首个查询必炸、invoke 恒 500；MySQL UPDATE 默认回报"改动行数"
-  导致同值再 PATCH 误判 404（连接池补 `CLIENT.FOUND_ROWS`）。
+  导致同值再 PATCH 误判 404（连接池补 `CLIENT.FOUND_ROWS`）；记忆包 SQL 的
+  `NOT LIKE 'profile:%'` 字面 `%` 在 aiomysql pyformat 下未转义；基座/记忆包
+  MySQL `_from_sql_ts` 对 pre-1970 的 `OSError` 未兜底（R4-6 复发）。
 - 性能基线切换：`experiments/api_bench/` 改连 MySQL（随机后缀临时库 +
   两条 alembic 链建表，与部署同构），基线结果
   `results-mysql-base.md`（28 端点）；SQLite 时代的历史结果仅作参考。

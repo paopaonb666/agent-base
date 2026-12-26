@@ -2,8 +2,8 @@
 
 import os
 
-# 默认后端已改为 sqlite（生产语义：对话持久化）。测试必须显式选择自己
-# 需要的后端——否则每次 pytest 都会在仓库根创建状态文件。
+# 默认后端已改为 mysql（生产语义：对话持久化；ADR-016 起 sqlite 已移除）。
+# 测试必须显式选择自己需要的后端——否则每次 pytest 都会尝试连本机 MySQL。
 os.environ.setdefault("CHECKPOINTER_BACKEND", "memory")
 
 # Redis 共享状态服务默认开启（ADR-012），但核心套件不依赖它：默认关闭，
