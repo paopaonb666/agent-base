@@ -173,7 +173,7 @@ jobs:
   memory-package:
     # The memory subsystem is a separately versioned distribution: verify it
     # builds standalone and exposes exactly the entry points the base looks for
-    # ("agent_base.memory" -> service / routes).
+    # ("agent_base.memory" -> service / routes / embedder).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -197,7 +197,7 @@ jobs:
           from importlib.metadata import entry_points
 
           names = {ep.name for ep in entry_points(group="agent_base.memory")}
-          assert names == {"service", "routes"}, names
+          assert names == {"service", "routes", "embedder"}, names
           assert agent_base_memory.__name__ == "agent_base_memory"
           print("entry points found:", sorted(names))
           PY
