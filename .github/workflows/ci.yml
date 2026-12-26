@@ -5,44 +5,42 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   lint:
+    # ruff 是独立二进制，检查规则只由 pyproject.toml 的 target-version 决定，
+    # 与运行它的 Python 版本无关：单版本跑一次即可（此前 4 个版本各装一遍
+    # 全量依赖，纯属浪费）。ruff 也不需要安装项目本身。
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: Install
-        run: |
-          pip install -e ".[dev,doc,search,mcp]"
-          # The memory subsystem is a separate distribution in this repo and is
-          # not on PyPI: install it editable so the full suite exercises it.
-          pip install -e packages/agent-base-memory
+          python-version: "3.12"
+      - name: Install ruff
+        run: pip install ruff
       - name: Ruff lint
         run: ruff check src tests examples packages
       - name: Ruff format check
         run: ruff format --check src tests examples packages
 
   typecheck:
+    # mypy 的 python_version 在 pyproject.toml 固定为 3.10，与运行解释器无关；
+    # 单版本（3.12，CI 主版本）即可覆盖 strict 检查。
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.10", "3.13"]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
@@ -59,6 +57,7 @@ jobs:
     # Full test set (includes integration-marked tests) on Ubuntu only:
     # Windows runners do not support service containers.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       mysql:
         image: mysql:8.0
@@ -127,6 +126,8 @@ jobs:
     # 跨平台核心集（默认排除 integration）：为 requires-python >=3.10
     # 与"Windows 可用"的宣称提供 CI 背书。
     strategy:
+      # 一个矩阵项失败不取消其余项：一次运行就能看到全部平台/版本的结果。
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.10", "3.13"]
@@ -134,6 +135,7 @@ jobs:
           - os: windows-latest
             python-version: "3.10"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -152,6 +154,7 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -168,13 +171,24 @@ jobs:
       - name: pip-audit (ubuntu)
         # --skip-editable: agent-base itself is not a PyPI dependency;
         # everything it depends on is still audited.
-        run: pip-audit --skip-editable
+        #
+        # orjson 3.13.0（传递依赖：langgraph-checkpoint-mysql -> orjson>=3.10.1）
+        # 的 PYSEC-2026-4403/4404/4405/4406 目前没有修复版本：3.13.0 已是 PyPI
+        # 最新版，四条公告的 last_affected 都是 3.13.0。这里只忽略这四条，
+        # 其余漏洞照常拦截；orjson 发布修复版后删掉 --ignore-vuln 并升级依赖。
+        run: |
+          pip-audit --skip-editable \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
 
   memory-package:
     # The memory subsystem is a separately versioned distribution: verify it
     # builds standalone and exposes exactly the entry points the base looks for
     # ("agent_base.memory" -> service / routes / embedder).
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -205,6 +219,7 @@ jobs:
   docker:
     # Verify the container image still builds on every push/PR.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Build image

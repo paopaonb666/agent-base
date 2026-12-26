@@ -33,6 +33,27 @@ pip-audit --skip-editable
   连接不可用时自动 skip；
 - 容器改动请额外跑 `docker compose config --quiet`（先 `cp .env.example .env`）。
 
+## CI 流程（推送后如何拿到结果）
+
+`.github/workflows/ci.yml` 在 push 到 `main` 与 pull_request 时触发，7 个 job：
+`lint`（ruff，3.12 单版本）、`typecheck`（mypy strict，3.12 单版本）、
+`test`（3.12 + MySQL/Redis/RabbitMQ 服务容器，全量含 integration）、
+`test-core`（ubuntu 3.10/3.13 + windows 3.13，核心集）、`audit`（pip-audit）、
+`memory-package`（构建记忆包 wheel 并校验 entry points）、`docker`（构建镜像）。
+每个 job 都设了 `timeout-minutes`（10–20 分钟），卡住会失败而不是挂到默认的 6 小时；
+`test-core` 矩阵 `fail-fast: false`，一次运行能看到全部平台/版本的结果。
+
+推送后**不要等唤醒事件**：CI 结果事件只对线程拥有的 PR 生效，直接 push 到
+`main` 不会唤醒线程。用 `gh` 同步拿结果（通常 1–2 分钟）：
+
+```bash
+gh run list --branch main --limit 1          # 找到本次 push 的 run id
+gh run watch <run-id> --exit-status          # 阻塞到结束，失败时退出码非 0
+gh run view <run-id> --log-failed            # 失败时拉失败日志
+```
+
+`gh run watch` 会阻塞等待，请配 `timeout` 或后台命令 + 显式超时，不要无限等待。
+
 ## 契约优先
 
 - 新能力以**模块**接入：实现 `AgentModule`，不要改 `core/` 的公共契约。

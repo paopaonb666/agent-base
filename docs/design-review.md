@@ -94,11 +94,13 @@ super-step，与图拓扑不符，按它调会过度放宽上限）。
 | 依赖审计 | `pip-audit --skip-editable` | 无未处理漏洞 |
 | 容器 | `docker compose config --quiet` | exit 0 |
 
-CI 矩阵：Python 3.10–3.13（lint 全跑，typecheck/test 覆盖两端版本），
+CI 矩阵：Python 3.10–3.13（lint 与 typecheck 在 3.12 单版本跑一次——ruff
+规则只由 `target-version` 决定，mypy 的 `python_version` 固定为 3.10；
+test/test-core 覆盖两端版本），
 test 使用 `mysql:8.0` 服务容器；另有 ubuntu/windows 的 test-core、
 `pip-audit`、`memory-package`（构建记忆包 wheel 并断言
-`agent_base.memory` 只暴露 `service` / `routes` 两个入口）与 `docker`
-构建作业。质量门与运行时行为无关——它们只约束代码、依赖与打包。
+`agent_base.memory` 只暴露 `service` / `routes` / `embedder` 三个入口）与
+`docker` 构建作业。质量门与运行时行为无关——它们只约束代码、依赖与打包。
 
 ## 架构演进记录
 
