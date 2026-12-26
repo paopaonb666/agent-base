@@ -20,7 +20,8 @@ top-k 个 ``advanced`` 工具，与 ``basic`` 全集、近轮已用工具取并�
 
 core 不 import 记忆包（ADR-003 的约束方向，由测试静态把守）：嵌入
 客户端经 ``agent_base.memory`` 组的 ``embedder`` 入口点发现（记忆包
-注册），余弦相似度是 core 自带的十几行实现。
+注册），余弦相似度是 core 自带的十几行实现（numpy 可用时走矩阵批量
+打分，缺失或异常时回退标量逐值路径）。
 """
 
 from __future__ import annotations
@@ -33,6 +34,11 @@ from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from langchain_core.tools import BaseTool
+
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - numpy 是主依赖，缺失仅见于精简环境
+    _np = None
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.core.config import Settings
@@ -111,6 +117,59 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     norm_a = math.sqrt(sum(x * x for x in a_scaled))
     norm_b = math.sqrt(sum(y * y for y in b_scaled))
     return dot / (norm_a * norm_b)
+
+
+def _cosine_similarities_numpy(
+    np_mod: Any, query: Sequence[float], vectors: Sequence[Sequence[float]]
+) -> list[float]:
+    """numpy 矩阵路径：query × 工具向量矩阵一次运算得到全部相似度。
+
+    与标量 ``cosine_similarity`` 同口径：空向量/维度不齐/零向量 → 0.0；
+    同样先按各自 max|xi| 重缩放再算 dot/范数，极端量级（1e-170 / 1e300）
+    不会下溢或溢出。
+    """
+    if not vectors:
+        return []
+    scores = [0.0] * len(vectors)
+    dim = len(query)
+    if dim == 0:
+        return scores
+    valid_positions = [i for i, vector in enumerate(vectors) if len(vector) == dim]
+    if not valid_positions:
+        return scores
+    q = np_mod.asarray(query, dtype=np_mod.float64)
+    q_scale = float(np_mod.max(np_mod.abs(q)))
+    if q_scale == 0.0:
+        return scores
+    q_scaled = q / q_scale
+    q_norm = float(np_mod.sqrt(np_mod.sum(q_scaled * q_scaled)))
+    matrix = np_mod.asarray([vectors[i] for i in valid_positions], dtype=np_mod.float64)
+    row_scales = np_mod.max(np_mod.abs(matrix), axis=1)
+    keep = row_scales > 0.0
+    if not bool(np_mod.any(keep)):
+        return scores
+    scaled = matrix[keep] / row_scales[keep, None]
+    norms = np_mod.sqrt(np_mod.sum(scaled * scaled, axis=1))
+    dots = scaled @ q_scaled
+    sims = dots / (norms * q_norm)
+    kept_positions = [pos for pos, kept in zip(valid_positions, keep, strict=True) if kept]
+    for pos, sim in zip(kept_positions, sims, strict=True):
+        scores[pos] = float(sim)
+    return scores
+
+
+def cosine_similarities(query: Sequence[float], vectors: Sequence[Sequence[float]]) -> list[float]:
+    """批量余弦相似度：numpy 可用时走矩阵路径，否则/异常回退标量逐值路径。
+
+    结果与 ``[cosine_similarity(query, v) for v in vectors]`` 在浮点容差内
+    一致；空向量/维度不齐/零向量等边界与标量同口径（0.0）。
+    """
+    if _np is not None:
+        try:
+            return _cosine_similarities_numpy(_np, query, vectors)
+        except Exception:
+            logger.warning("tool routing: numpy 余弦批量打分失败，回退标量路径", exc_info=True)
+    return [cosine_similarity(query, vector) for vector in vectors]
 
 
 def _tool_tier(tool: BaseTool) -> str:
@@ -219,11 +278,11 @@ class ToolRouter:
             return self._excluding_blocked(self._pool)
         query_vector = query_vectors[0]
 
+        scores = cosine_similarities(
+            query_vector, [self._vectors.get(t.name, ()) for t in advanced]
+        )
         scored = sorted(
-            (
-                (cosine_similarity(query_vector, self._vectors.get(t.name, ())), t.name)
-                for t in advanced
-            ),
+            ((score, t.name) for score, t in zip(scores, advanced, strict=True)),
             key=lambda item: item[0],
             reverse=True,
         )
@@ -289,6 +348,7 @@ __all__ = [
     "ToolRouter",
     "build_tool_embedder",
     "build_tool_router",
+    "cosine_similarities",
     "cosine_similarity",
     "recent_tool_names",
 ]

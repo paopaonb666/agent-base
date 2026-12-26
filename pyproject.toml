@@ -80,6 +80,9 @@ dependencies = [
     # 与完整类型标注。下限 5.0：asyncio API 稳定 + aclose() 生命周期。
     # 仅承载治理状态外置（计数/nonce/锁/快照/镜像），不是存储后端。
     "redis>=5.0",
+    # 工具路由余弦批量打分（P2-1）：numpy 可选导入，缺失或异常时回退
+    # 纯 Python 标量实现（core/tool_routing.py）。
+    "numpy>=2.0",
 ]
 
 # 项目链接。注意：TOML 表必须写在 dependencies 数组之后、[project.scripts]
@@ -189,6 +192,14 @@ disable_error_code = ["attr-defined"]
 # 以真实类型参与 strict 检查。
 module = ["langchain_mcp_adapters.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# numpy 2.5 的 stub 使用 PEP 695 `type` 语句（Python 3.12+ 语法），而本仓库
+# mypy 目标版本是 3.10（requires-python >=3.10）。跳过 numpy 的 stub 解析，
+# 按 Any 处理；numpy 调用集中在 core/tool_routing.py 的 Any 类型辅助函数里。
+module = ["numpy", "numpy.*"]
+follow_imports = "skip"
+follow_imports_for_stubs = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
