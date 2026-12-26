@@ -164,7 +164,6 @@ docker compose config --quiet  # 仅校验 compose 语法与变量插值
 | `TOOLKIT_ENABLED` | 装配进共享池的基座内置工具清单（默认 `current_time,calculator,json_query`）；`web_search` 需配 `SEARCH_*`，`python_repl` 为 exec 级默认关 |
 | `MCP_ENABLED` / `MCP_SERVERS_JSON` | MCP 工具来源（需 `pip install -e ".[mcp]"`）：开启即承诺——配置非法或 server 连不上在**启动时**快速失败；工具名自动加 `{server}_` 前缀并入共享池，超时 / 审计 / 重名检查与基座工具同规 |
 | `LOG_JSON` | `true` 输出结构化 JSON 日志（生产建议开启） |
-| `LOG_QUEUE_ENABLED` / `LOG_QUEUE_URL` 等 | 日志外送队列（ADR-015，默认关，需 `pip install -e ".[logqueue]"`）：把每条日志记录（带 `request_id`）异步送进本机 RabbitMQ，由独立命令 `agent-base-log-consumer` 取出写 `logs/agent-base-YYYYMMDD.jsonl`。连不上不阻塞启动（后台重连，`/health` 里 `log_queue` 为 `error`）；控制台日志不变。交换机 / 队列 `agent-base.logs` / `agent-base.logs.app`，其余调参见 `.env.example` |
 
 > **附件格式**：文档（pdf/docx/txt/md）提取文本注入上下文；图片
 >（png/jpg/webp/gif）按 magic bytes 校验后整字节入库，以多模态
