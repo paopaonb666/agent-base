@@ -2,7 +2,8 @@
 #
 # agent-base runtime image.
 # Multi-stage: the builder resolves and installs the project (plus the
-# migrate extra needed for alembic upgrade head) into /install;
+# migrate extra needed for alembic upgrade head and the logqueue extra for
+# log shipping, ADR-015) into /install;
 # the runtime stage carries only the installed site-packages, alembic
 # assets and a non-root user.
 
@@ -24,7 +25,7 @@ COPY packages ./packages
 # agent-base is not on PyPI in this repository's lifecycle, so letting pip
 # resolve "agent-base>=0.3,<0.4" would fail. The base project installed in the
 # step above satisfies that requirement at runtime.
-RUN pip install --prefix=/install ".[migrate]" \
+RUN pip install --prefix=/install ".[migrate,logqueue]" \
     && pip install --prefix=/install --no-deps packages/agent-base-memory
 
 

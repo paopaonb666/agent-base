@@ -96,6 +96,8 @@ Documentation = "https://github.com/paopaonb666/agent-base/tree/main/docs"
 
 [project.scripts]
 agent-base = "agent_base.entrypoints.cli:main"
+# 日志外送队列（ADR-015）的独立消费程序：从 RabbitMQ 取日志写 JSONL。
+agent-base-log-consumer = "agent_base.entrypoints.logconsumer:main"
 
 [project.optional-dependencies]
 # 网络搜索扩展（DuckDuckGo 引擎）。未安装时 web_search 的 DDG 引擎
@@ -112,6 +114,12 @@ doc = [
 # 承诺，见 src/agent_base/tools/mcp.py）；默认依赖不增重。
 mcp = [
     "langchain-mcp-adapters>=0.3",
+]
+# 日志外送队列（ADR-015）。未安装且 LOG_QUEUE_ENABLED=true 时启动即报错
+# （配置类错误，见 src/agent_base/extensions/logqueue.py 的 build_log_queue）；
+# 默认关闭（LOG_QUEUE_ENABLED=false），默认依赖不增重。
+logqueue = [
+    "pika>=1.5.2",
 ]
 # 长期记忆子系统（0.3.0 起独立发行包）。基座只保留契约与 entry point
 # 发现点；MEMORY_ENABLED=true（默认）时需要它，否则启动 fail-fast 提示。
@@ -191,6 +199,13 @@ disable_error_code = ["attr-defined"]
 # [mcp] extras 的延迟导入：本地未装 extras 时按 Any 处理；CI 装 extras，
 # 以真实类型参与 strict 检查。
 module = ["langchain_mcp_adapters.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# [logqueue] extras 的延迟导入（ADR-015）：pika 自带 py.typed，装了 extra 的
+# 环境（本地、CI 的 typecheck job）以真实类型参与检查；未装 extra 的环境
+# （例如只装了 [dev] 的贡献者环境）按 Any 处理，不为一个可选 extra 卡住 mypy。
+module = ["pika.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

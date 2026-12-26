@@ -98,7 +98,8 @@ def create_app(
         rt = runtime if runtime is not None else await create_runtime()
         # 日志契约（LOG_JSON / request_id 过滤器）在 server 路径同样生效，
         # 而不是只在 CLI——否则生产日志既非结构化也无法端到端追踪（A1）。
-        setup_logging(json_lines=rt.settings.observability.log_json)
+        # log_queue（ADR-015）：启用时把外送处理器挂到 root logger 上。
+        setup_logging(json_lines=rt.settings.observability.log_json, log_queue=rt.log_queue)
         app.state.runtime = rt
 
         # nonce 防重放外置（ADR-012）：默认身份后端在 create_app 构造时

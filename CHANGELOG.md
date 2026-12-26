@@ -65,6 +65,25 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
 
 ### Added
 
+- 日志外送队列（ADR-015，默认关闭，需 `pip install -e ".[logqueue]"`）：
+  `LOG_QUEUE_ENABLED=true` 时服务把每条日志记录（带 `request_id`）异步送进
+  RabbitMQ 4.x——root logger 上的外送处理器只做"补 ID → 序列化成一行 JSON →
+  入有界队列"，后台线程凑批、发布、等确认、失败退避重连。连不上 RabbitMQ
+  不阻塞启动：`/health` 新增 `components["log_queue"]`（`error` → 整体
+  `degraded`，HTTP 仍 200），`/metrics` 新增 `log_queue_*` 四项计数。控制台
+  日志不变（仍同步写入）。配置节 `LOG_QUEUE_*`；`ENV=production` 下启用时
+  沿用占位密码会拒绝启动。
+- 命令 `agent-base-log-consumer`（`src/agent_base/entrypoints/logconsumer.py`）：
+  独立的日志消费程序——从队列取一批、追加写
+  `logs/agent-base-YYYYMMDD.jsonl`、成功后整批确认；写盘失败整批重投。
+  RabbitMQ 不可达时按 1、2、4… 秒（封顶 30 秒）退避重连、不退出；
+  `--once N` 是有界运行，出错即退出。参数 `--out` / `--batch-size` /
+  `--once N` / `--quiet`。
+- `JsonFormatter.payload()`：一行 JSON 的字段构造从 `format` 里抽出来，
+  供外送格式化器复用（`format` 行为不变）。
+- docker-compose 新增可选服务 `logqueue`（`rabbitmq:4-management`，管理界面
+  15672）；CI 的 Ubuntu test job 挂 `rabbitmq:4-management` 服务容器，让
+  integration 标记的日志外送测试在 CI 上真正执行。
 - `miner` 模块（`src/agent_base/modules/miner/`）：`AGENT_MODULES` 加入
   `miner` 即启用。抽取扇出为节点内有界并发（`MINER_EXTRACT_CONCURRENCY`，
   默认 4），外层图恒定 5 个节点步，recursion_limit 不随候选数膨胀；

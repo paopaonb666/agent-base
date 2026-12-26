@@ -1,0 +1,418 @@
+"""日志外送队列的独立消费程序（ADR-015）。
+
+从 RabbitMQ 取服务外送的日志，追加写 ``logs/agent-base-YYYYMMDD.jsonl``
+并在终端打印。与服务进程完全解耦：消费程序停掉时日志在队列里积压，
+重启后继续消化。它只做"取一批 → 写盘 → 整批确认"，不解释日志内容，
+也不承载任何业务状态。
+
+运行::
+
+    agent-base-log-consumer          # 或 python -m agent_base.entrypoints.logconsumer
+    agent-base-log-consumer --out ./logs --batch-size 100   # 批大小 = prefetch
+    agent-base-log-consumer --once 1000                     # 处理满 N 条后退出
+    agent-base-log-consumer --quiet                         # 只写文件，不逐条打印
+
+连接参数读 ``Settings().log_queue``——与服务的 ``.env`` 共用；不看
+``enabled``，消费程序本来就独立于服务是否开启外送。
+
+送达语义是至少一次：写盘成功后才确认，写盘失败整批 nack 重投。所以
+文件里可能出现重复行（写完还没确认就崩溃），按 ``message_id`` 或整行去重
+即可；重复远比丢失便宜。
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import queue
+import sys
+import time
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any, NamedTuple, Protocol
+
+from pydantic import ValidationError
+
+from agent_base.core.config import LogQueueSettings, Settings
+from agent_base.extensions.logqueue import (
+    CONNECT_TIMEOUT_SECONDS,
+    LogQueueError,
+    build_connection_parameters,
+    declare_topology,
+    endpoint,
+    import_pika,
+)
+
+# 每轮等首条消息的上限（秒）：到期返回空批，循环回去再看连接是否还活着。
+FETCH_TIMEOUT_SECONDS = 2.0
+# 写盘失败后重投的重试间隔（秒）。
+RETRY_DELAY_SECONDS = 1.0
+# 断线重连的退避上限（秒）：1、2、4… 封顶。
+RECONNECT_MAX_SECONDS = 30.0
+
+
+class Message(NamedTuple):
+    """一条待处理的投递：``delivery_tag`` 用于确认 / 重投，``body`` 是原样的一行。"""
+
+    delivery_tag: int
+    body: str
+
+
+class MessageSource(Protocol):
+    """消费端的阻塞式接口；实现在调用线程里等待。"""
+
+    def open(self) -> None: ...
+
+    def fetch(self, timeout: float) -> list[Message]: ...
+
+    def ack(self, messages: Sequence[Message]) -> None: ...
+
+    def nack(self, messages: Sequence[Message]) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class LogSink(Protocol):
+    """落盘接口：一批要么全部写成功，要么抛异常。"""
+
+    def write(self, lines: Sequence[str]) -> None: ...
+
+
+class RabbitMqSource:
+    """``MessageSource`` 的 pika 适配器，刻意做薄（同 ``RabbitMqPublisher``）。
+
+    消费循环在调用线程里（``fetch`` 阻塞等待本地队列）；pika 的 IOLoop 在
+    它自己的后台线程，投递回调在信道的工作线程上执行——回调只把消息放进
+    本地队列，不做任何阻塞操作。
+    """
+
+    def __init__(self, settings: LogQueueSettings, *, batch_size: int = 100) -> None:
+        self._settings = settings
+        self._batch_size = batch_size
+        self._conn: Any = None
+        self._channel: Any = None
+        self._deliveries: queue.Queue[Message] = queue.Queue()
+
+    def open(self) -> None:
+        """建连 → 声明与发布端相同的拓扑 → 设 prefetch → 开始消费；任一步失败都抛。"""
+        # 重连前先关掉旧连接并丢弃旧信道的本地投递队列：delivery_tag 是信道
+        # 作用域的，旧消息若留到新信道上确认会误确认别的消息。
+        self.close()
+        pika = import_pika()
+        connection = pika.Connection(
+            build_connection_parameters(pika, self._settings), timeout=CONNECT_TIMEOUT_SECONDS
+        )
+        channel: Any = None
+        try:
+            channel = connection.channel()
+            declare_topology(channel, self._settings)
+            # prefetch = 批大小：最多先取一批未确认的消息，写盘失败重投时
+            # 不会压太多；也让空闲的消费者不多占消息。
+            channel.basic_qos(prefetch_count=self._batch_size)
+            channel.basic_consume(self._settings.queue, self._on_message)
+        except Exception:
+            # 半开的连接不能留。
+            _close(channel)
+            _close(connection)
+            raise
+        self._conn, self._channel = connection, channel
+
+    def _on_message(self, channel: Any, method: Any, properties: Any, body: bytes) -> None:
+        # 在 pika 的信道工作线程上执行：只入队。解码永不失败（坏字节替换）。
+        self._deliveries.put(Message(method.delivery_tag, body.decode("utf-8", errors="replace")))
+
+    def fetch(self, timeout: float) -> list[Message]:
+        """取一批：先等首条（至多 ``timeout``），再凑到批大小或 ``timeout`` 用尽。
+
+        一条都没等到时顺带确认连接是否还活着——断了就抛，交给消费循环重连，
+        而不是对着一条死连接永远空转。
+        """
+        deadline = time.monotonic() + timeout
+        try:
+            first = self._deliveries.get(timeout=timeout)
+        except queue.Empty:
+            if self._conn is None or not self._conn.is_open:
+                raise ConnectionError("log-consumer: connection to broker is closed") from None
+            return []
+        batch = [first]
+        while len(batch) < self._batch_size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                batch.append(self._deliveries.get(timeout=remaining))
+            except queue.Empty:
+                break
+        return batch
+
+    def ack(self, messages: Sequence[Message]) -> None:
+        channel = self._require_channel()
+        for message in messages:
+            channel.basic_ack(message.delivery_tag)
+
+    def nack(self, messages: Sequence[Message]) -> None:
+        """整批重投（``requeue=True``）：只有写盘失败才走这里。"""
+        channel = self._require_channel()
+        for message in messages:
+            channel.basic_nack(message.delivery_tag, requeue=True)
+
+    def close(self) -> None:
+        """幂等，不抛。未确认的消息随信道关闭由 broker 重投。"""
+        channel, connection = self._channel, self._conn
+        self._channel = self._conn = None
+        _close(channel)
+        _close(connection)
+        while True:
+            try:
+                self._deliveries.get_nowait()
+            except queue.Empty:
+                break
+
+    def _require_channel(self) -> Any:
+        if self._channel is None:
+            raise LogQueueError("log-consumer: source is not open")
+        return self._channel
+
+
+def _close(target: Any) -> None:
+    """关闭一个 pika 对象（信道或连接），吞掉异常。"""
+    if target is not None:
+        with contextlib.suppress(Exception):
+            target.close()
+
+
+class JsonlSink:
+    """按本地日期追加写 ``<out>/agent-base-YYYYMMDD.jsonl``（UTF-8），写完 flush。"""
+
+    def __init__(self, out_dir: str | Path) -> None:
+        self._dir = Path(out_dir)
+
+    @property
+    def directory(self) -> Path:
+        return self._dir
+
+    def path_for(self, day: datetime | None = None) -> Path:
+        """某个日期对应的文件路径（缺省今天）。"""
+        return self._dir / f"agent-base-{(day or datetime.now()):%Y%m%d}.jsonl"
+
+    def write(self, lines: Sequence[str]) -> None:
+        # errors="backslashreplace"：落盘不因个别字符失败——内容问题重投多少次
+        # 都是一样的结果，不能让它变成消费程序的死循环。
+        with open(
+            self.path_for(), "a", encoding="utf-8", errors="backslashreplace", newline="\n"
+        ) as handle:
+            for line in lines:
+                handle.write(line.rstrip("\n") + "\n")
+            handle.flush()
+
+
+def format_line(line: str) -> str:
+    """终端行：``时间 级别 [request_id] logger: 消息``；解析不了就打印原文。"""
+    try:
+        payload = json.loads(line)
+        return (
+            f"{payload['ts']} {payload['level']} [{payload['request_id']}] "
+            f"{payload['logger']}: {payload['message']}"
+        )
+    except (ValueError, KeyError, TypeError):
+        return line
+
+
+class LogConsumer:
+    """消费循环：取一批 → 写盘 → 确认。来源与落盘都经协议注入（测试用替身）。"""
+
+    def __init__(
+        self,
+        source: MessageSource,
+        sink: LogSink,
+        *,
+        batch_size: int = 100,
+        print_line: Callable[[str], None] | None = print,
+        fetch_timeout: float = FETCH_TIMEOUT_SECONDS,
+        retry_delay: float = RETRY_DELAY_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._source = source
+        self._sink = sink
+        self._batch_size = batch_size
+        self._print_line = print_line
+        self._fetch_timeout = fetch_timeout
+        self._retry_delay = retry_delay
+        self._sleep = sleep
+
+    def run(self, once: int | None = None) -> int:
+        """消费循环，返回已确认的条数；``once`` 给定时处理满 N 条即返回。
+
+        持续模式下，首连、取消息、确认、以及重连本身，任一环节失败都退避后
+        重来（1、2、4… 秒，封顶 30 秒）——broker 停机期间消费程序**不退出**，
+        恢复后自动续上。``--once`` 是有界运行：出错直接抛。
+        ``KeyboardInterrupt`` 原样抛出（由入口转成正常退出）——已写入的那批
+        在 ``_handle`` 里确认完毕，未确认的随连接关闭由 broker 重投。
+        """
+        processed = 0
+        backoff = 1.0
+        opened = False
+        while True:
+            try:
+                if not opened:
+                    self._source.open()
+                    opened = True
+                if once is not None and processed >= once:
+                    return processed
+                messages = self._source.fetch(self._fetch_timeout)
+                backoff = 1.0  # 取到一轮（哪怕为空）即证明连接活着：退避归位
+                if not messages:
+                    continue
+                limit = len(messages) if once is None else min(once - processed, len(messages))
+                if self._handle(messages[:limit]) == "acked":
+                    processed += limit
+                else:
+                    self._sleep(self._retry_delay)
+            except LogQueueError:
+                # 配置类错误（缺 pika 等）：重试没有意义，任何模式下都直接抛给入口。
+                raise
+            except Exception as exc:
+                if once is not None:
+                    raise
+                # 只报异常类型——异常文本可能带连接细节。
+                state = "cannot connect" if not opened else "connection lost"
+                print(
+                    f"log-consumer: {state} ({type(exc).__name__}); retrying in {backoff:.0f}s",
+                    file=sys.stderr,
+                )
+                self._sleep(backoff)
+                backoff = min(backoff * 2, RECONNECT_MAX_SECONDS)
+                self.close()
+                opened = False
+
+    def _handle(self, messages: Sequence[Message]) -> str:
+        """一批的完整处理；返回 ``"acked"`` 或 ``"requeued"``。"""
+        lines = [message.body for message in messages]
+        try:
+            self._sink.write(lines)
+        except OSError as exc:
+            # 只有写盘失败才重新投递。内容不是合法 JSON 也照常写入并确认：
+            # 内容问题重投多少次都是错的，会无限循环。
+            self._source.nack(messages)
+            print(
+                f"log-consumer: write failed ({exc}); requeued {len(messages)} message(s)",
+                file=sys.stderr,
+            )
+            return "requeued"
+        try:
+            self._source.ack(messages)
+        except KeyboardInterrupt:
+            # Ctrl+C 落在"写完"与"确认"之间：已写入的这批必须确认掉再退出，
+            # 否则重启后重复落盘。补发一次确认，再把中断抛出去。
+            with contextlib.suppress(Exception):
+                self._source.ack(messages)
+            raise
+        if self._print_line is not None:
+            for line in lines:
+                self._print_line(format_line(line))
+        return "acked"
+
+    def close(self) -> None:
+        """关闭来源；幂等，不抛。"""
+        with contextlib.suppress(Exception):
+            self._source.close()
+
+
+def _reconfigure_stdout() -> None:
+    """把 stdout 切到 UTF-8：Windows 控制台默认不是 UTF-8，日志里有中文时 ``print`` 会抛。"""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is None:
+        return
+    with contextlib.suppress(Exception):
+        reconfigure(encoding="utf-8", errors="replace")
+
+
+def _load_settings() -> LogQueueSettings:
+    """读与服务共用的配置（``.env`` / 环境变量）里的日志外送队列节。"""
+    return Settings().log_queue
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return number
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agent-base-log-consumer",
+        description="Consume agent-base log records from RabbitMQ into JSONL files.",
+    )
+    parser.add_argument(
+        "--out", default="./logs", help="directory for agent-base-YYYYMMDD.jsonl (default ./logs)"
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=100,
+        help="messages per batch; also the prefetch count (default 100)",
+    )
+    parser.add_argument(
+        "--once",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="exit after processing N messages",
+    )
+    parser.add_argument("--quiet", action="store_true", help="do not print each line")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """命令入口；返回进程退出码（0 正常，2 配置错误，1 运行失败）。"""
+    args = build_parser().parse_args(argv)
+    _reconfigure_stdout()
+    try:
+        settings = _load_settings()
+    except ValidationError as exc:
+        first: dict[str, Any] = dict(exc.errors()[0]) if exc.errors() else {}
+        print(
+            f"configuration error: {first.get('loc', ())} -> {first.get('msg', exc)}",
+            file=sys.stderr,
+        )
+        return 2
+    out_dir = Path(args.out)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"error: cannot create output directory {out_dir}: {exc}", file=sys.stderr)
+        return 2
+    # --once N 时不必预取整批：批大小收到 N 以内（多取的不会被确认，断开后由 broker 重投）。
+    batch_size = args.batch_size if args.once is None else min(args.batch_size, args.once)
+    consumer = LogConsumer(
+        RabbitMqSource(settings, batch_size=batch_size),
+        JsonlSink(out_dir),
+        batch_size=batch_size,
+        print_line=None if args.quiet else print,
+    )
+    try:
+        consumer.run(once=args.once)
+    except LogQueueError as exc:
+        print(f"configuration error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        # 只报类型与 host:port——异常文本可能带连接细节，URL 里有凭据。
+        print(
+            f"error: log consumer stopped ({type(exc).__name__}); "
+            f"is RabbitMQ reachable at {endpoint(settings)}? "
+            f"set LOG_QUEUE_URL to change the target",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        consumer.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

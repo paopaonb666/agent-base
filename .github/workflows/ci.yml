@@ -46,8 +46,9 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
+        # logqueue extra 装上 pika：它的真实类型参与 strict 检查（同 [mcp] extras）。
         run: |
-          pip install -e ".[dev,doc,search,mcp]"
+          pip install -e ".[dev,doc,search,mcp,logqueue]"
           # The memory subsystem is a separate distribution in this repo and is
           # not on PyPI: install it editable so the full suite exercises it.
           pip install -e packages/agent-base-memory
@@ -81,12 +82,28 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
+      # RabbitMQ（ADR-015）：integration 标记的日志外送测试连 127.0.0.1:5672，
+      # 账号密码即 .env.example 的本地开发凭据。核心集不依赖它（conftest 默认
+      # LOG_QUEUE_ENABLED=false）。
+      rabbitmq:
+        image: rabbitmq:4-management
+        env:
+          RABBITMQ_DEFAULT_USER: agentbase
+          RABBITMQ_DEFAULT_PASS: agentbase
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     env:
       MYSQL_HOST: 127.0.0.1
       MYSQL_PORT: "3306"
       MYSQL_USER: root
       MYSQL_PASSWORD: root
       REDIS_URL: redis://127.0.0.1:6379/0
+      LOG_QUEUE_URL: amqp://agentbase:agentbase@127.0.0.1:5672/%2F
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -96,7 +113,8 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install
         run: |
-          pip install -e ".[dev,doc,search,mcp]"
+          # logqueue extra：integration 标记的日志外送测试需要 pika（否则被 importorskip 跳过）。
+          pip install -e ".[dev,doc,search,mcp,logqueue]"
           # The memory subsystem is a separate distribution in this repo and is
           # not on PyPI: install it editable so the full suite exercises it.
           pip install -e packages/agent-base-memory
@@ -142,9 +160,10 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
+        # logqueue extra 的 pika 一并审计（可选依赖也是依赖）。
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,doc,search,mcp]"
+          pip install -e ".[dev,doc,search,mcp,logqueue]"
           pip install -e packages/agent-base-memory
       - name: pip-audit (ubuntu)
         # --skip-editable: agent-base itself is not a PyPI dependency;

@@ -8,6 +8,8 @@ import json
 import secrets
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
+from functools import partial
+from types import SimpleNamespace
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel, ChatResult
@@ -291,6 +293,417 @@ class FakeRedisService:
             self._expiry[full] = self._clock() + max(ttl_seconds, 0)
             return True
         return False
+
+
+class FakeLogQueuePublisher:
+    """手写 RabbitMQ 发布端替身（ADR-015 测试用）。
+
+    与 ``LogQueuePublisher`` 同一阻塞式接口（connect / publish / keepalive /
+    close），构造签名也与 ``RabbitMqPublisher(settings)`` 一致（settings
+    被忽略）。记录每次 ``publish`` 的批次；``connect_failures`` /
+    ``publish_failures`` 表示**前几次**调用抛异常、之后恢复——用来驱动
+    转发器的退避重连与"发送失败不丢批"路径。真连语义走 integration 标记。
+    """
+
+    def __init__(
+        self,
+        settings: Any = None,
+        *,
+        connect_failures: int = 0,
+        publish_failures: int = 0,
+    ) -> None:
+        self.connect_calls = 0
+        self.publish_calls = 0
+        self.keepalive_calls = 0
+        self.connect_failures = connect_failures
+        self.publish_failures = publish_failures
+        self.closed = False
+        # 置非 None 后 keepalive 抛该异常（模拟空闲期被 broker 单方面断开）。
+        self.keepalive_error: Exception | None = None
+        # 每次 publish 成功送达的批次（按调用顺序）。
+        self.batches: list[list[str]] = []
+
+    def connect(self) -> None:
+        self.connect_calls += 1
+        if self.connect_failures > 0:
+            self.connect_failures -= 1
+            raise ConnectionError("fake broker: connection refused")
+
+    def publish(self, messages: Sequence[str]) -> None:
+        self.publish_calls += 1
+        if self.publish_failures > 0:
+            self.publish_failures -= 1
+            raise ConnectionError("fake broker: publish failed")
+        self.batches.append(list(messages))
+
+    def keepalive(self) -> None:
+        self.keepalive_calls += 1
+        if self.keepalive_error is not None:
+            raise self.keepalive_error
+
+    def close(self) -> None:
+        self.closed = True
+
+    @property
+    def shipped(self) -> list[str]:
+        """按到达顺序展开的全部消息。"""
+        return [line for batch in self.batches for line in batch]
+
+
+class FakeMessageSource:
+    """手写 RabbitMQ 消费端替身（ADR-015 消费程序测试用）。
+
+    预置若干批消息，``fetch`` 按顺序吐出（取完回空批）；``reject_ack``
+    置真后 ``ack`` 抛异常。记录 ``acked`` / ``nacked`` 的 delivery_tag。
+    """
+
+    def __init__(self, batches: Sequence[Sequence[Any]]) -> None:
+        self._batches: list[list[Any]] = [list(batch) for batch in batches]
+        self.acked: list[int] = []
+        self.nacked: list[int] = []
+        self.reject_ack = False
+        self.closed = False
+        self.fetch_calls = 0
+
+    def open(self) -> None:
+        self.closed = False
+
+    def fetch(self, timeout: float) -> list[Any]:
+        self.fetch_calls += 1
+        return self._batches.pop(0) if self._batches else []
+
+    def ack(self, messages: Sequence[Any]) -> None:
+        if self.reject_ack:
+            raise ConnectionError("fake broker: ack failed")
+        self.acked.extend(m.delivery_tag for m in messages)
+
+    def nack(self, messages: Sequence[Any]) -> None:
+        self.nacked.extend(m.delivery_tag for m in messages)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class MemorySink:
+    """内存日志落盘替身：保存写入的行；``error`` 置非 None 后 ``write`` 抛它。"""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self.error: Exception | None = None
+
+    def write(self, lines: Sequence[str]) -> None:
+        if self.error is not None:
+            raise self.error
+        self.lines.extend(lines)
+
+
+class _FakeAmqpMethod:
+    """``pika.spec.Basic.*`` 的帧方法替身（Ack / Nack / Deliver 共用形态）。"""
+
+    def __init__(self, delivery_tag: int, multiple: bool = False, routing_key: str = "") -> None:
+        self.delivery_tag = delivery_tag
+        self.multiple = multiple
+        self.routing_key = routing_key
+
+
+class _FakeBasicAck(_FakeAmqpMethod):
+    pass
+
+
+class _FakeBasicNack(_FakeAmqpMethod):
+    pass
+
+
+class _FakeBasicDeliver(_FakeAmqpMethod):
+    pass
+
+
+class _FakeFrame:
+    """``pika.frame.Method`` 替身：只带 ``.method``。"""
+
+    def __init__(self, method: _FakeAmqpMethod) -> None:
+        self.method = method
+
+
+class FakePlainCredentials:
+    def __init__(self, username: str, password: str) -> None:
+        self.username = username
+        self.password = password
+
+
+class FakeURLParameters:
+    """``pika.URLParameters`` 替身：只解析适配器用到的 host / port / 凭据 / vhost。"""
+
+    def __init__(self, url: str) -> None:
+        from urllib.parse import unquote, urlsplit
+
+        parts = urlsplit(url)
+        self.url = url
+        self.host = parts.hostname
+        self.port = parts.port or (5671 if parts.scheme == "amqps" else 5672)
+        self.credentials = FakePlainCredentials(
+            unquote(parts.username or "guest"), unquote(parts.password or "")
+        )
+        self.virtual_host = unquote(parts.path.lstrip("/")) or "/"
+        self.blocked_connection_timeout: float | None = None
+
+
+class FakeBasicProperties:
+    def __init__(self, **fields: Any) -> None:
+        self.__dict__.update(fields)
+
+
+class FakeAmqpBroker:
+    """内存 AMQP broker 替身：拓扑声明 + 队列，供 ``FakePika`` 的连接/信道读写。
+
+    行为开关（全部默认关闭）：``connect_error`` 建连抛；``channel_error``
+    开信道抛；``declare_error`` 声明拓扑时抛；``nack_next`` 下一条 publish
+    的 confirm 是 Nack；``withhold_confirm`` 扣住 confirm 不回（模拟确认
+    超时）；``close_error`` 关连接时抛。
+    """
+
+    def __init__(self) -> None:
+        self.exchanges: set[str] = set()
+        # 队列名 → 声明参数。
+        self.queues: dict[str, dict[str, Any]] = {}
+        # (queue, exchange, routing_key)。
+        self.bindings: set[tuple[str, str, str]] = set()
+        # 队列名 → 尚无消费者时暂存的 (body, properties, routing_key)。
+        self.backlog: dict[str, list[tuple[str, Any, str]]] = {}
+        # (exchange, routing_key, body, properties)，按发布顺序。
+        self.published: list[tuple[str, str, str, Any]] = []
+        self.acked: list[int] = []
+        self.nacked: list[tuple[int, bool]] = []
+        self.connections: list[FakePikaConnection] = []
+        self.prefetch: int | None = None
+        self.connect_error: Exception | None = None
+        self.channel_error: Exception | None = None
+        self.declare_error: Exception | None = None
+        self.close_error: Exception | None = None
+        self.nack_next = False
+        self.withhold_confirm = False
+        # 队列名 → 消费回调（由 FakePikaChannel.basic_consume 登记）。
+        self._consumers: dict[str, Callable[..., None]] = {}
+
+    def consumer_channel(self, queue: str) -> FakePikaChannel | None:
+        """取正在消费该队列的那个信道（没有则 None）。"""
+        for connection in self.connections:
+            for channel in connection.channels:
+                if queue in channel.consumers:
+                    return channel
+        return None
+
+
+class FakePikaChannel:
+    """``pika.adapters.thread_safe_connection.Channel`` 替身（同步、单线程）。"""
+
+    def __init__(self, broker: FakeAmqpBroker, connection: FakePikaConnection) -> None:
+        self.broker = broker
+        self.connection = connection
+        self.closed = False
+        # confirm_delivery 登记的 Ack/Nack 回调；None = 未开启 confirm 模式。
+        self.confirm_callback: Callable[[_FakeFrame], None] | None = None
+        self.declared_exchanges: list[tuple[str, str, dict[str, Any]]] = []
+        self.declared_queues: list[tuple[str, dict[str, Any]]] = []
+        self.declared_binds: list[tuple[str, str, str | None]] = []
+        self.deleted_queues: list[str] = []
+        # 消费者标签 → 队列名。
+        self.consumers: dict[str, str] = {}
+        self._seq = 0
+        self._tags = 0
+
+    def exchange_declare(
+        self,
+        exchange: str,
+        exchange_type: str = "direct",
+        passive: bool = False,
+        durable: bool = False,
+        auto_delete: bool = False,
+        internal: bool = False,
+        arguments: Any = None,
+        timeout: Any = None,
+    ) -> None:
+        self.declared_exchanges.append((exchange, exchange_type, {"durable": durable}))
+        self.broker.exchanges.add(exchange)
+
+    def queue_declare(
+        self,
+        queue: str,
+        passive: bool = False,
+        durable: bool = False,
+        exclusive: bool = False,
+        auto_delete: bool = False,
+        arguments: Any = None,
+        timeout: Any = None,
+    ) -> None:
+        if self.broker.declare_error is not None:
+            raise self.broker.declare_error
+        self.declared_queues.append((queue, {"durable": durable}))
+        self.broker.queues[queue] = {"durable": durable}
+        self.broker.backlog.setdefault(queue, [])
+
+    def queue_bind(
+        self,
+        queue: str,
+        exchange: str,
+        routing_key: str | None = None,
+        arguments: Any = None,
+        timeout: Any = None,
+    ) -> None:
+        self.declared_binds.append((queue, exchange, routing_key))
+        self.broker.bindings.add((queue, exchange, routing_key or ""))
+
+    def queue_delete(
+        self, queue: str, if_unused: bool = False, if_empty: bool = False, timeout: Any = None
+    ) -> None:
+        self.deleted_queues.append(queue)
+        self.broker.queues.pop(queue, None)
+        self.broker.backlog.pop(queue, None)
+        self.broker.bindings = {b for b in self.broker.bindings if b[0] != queue}
+
+    def confirm_delivery(
+        self, ack_nack_callback: Callable[[_FakeFrame], None], timeout: Any = None
+    ) -> None:
+        self.confirm_callback = ack_nack_callback
+
+    def basic_publish(
+        self,
+        exchange: str,
+        routing_key: str,
+        body: str,
+        properties: Any = None,
+        mandatory: bool = False,
+        on_publish: Any = None,
+    ) -> None:
+        self._seq += 1
+        self.broker.published.append((exchange, routing_key, body, properties))
+        if self.broker.withhold_confirm or self.confirm_callback is None:
+            return
+        method = _FakeBasicNack(self._seq) if self.broker.nack_next else _FakeBasicAck(self._seq)
+        self.broker.nack_next = False
+        self.confirm_callback(_FakeFrame(method))
+        for bound_queue, bound_exchange, bound_key in self.broker.bindings:
+            if (bound_exchange, bound_key) == (exchange, routing_key):
+                self.deliver(bound_queue, body, properties, routing_key)
+
+    def deliver(self, queue: str, body: Any, properties: Any, routing_key: str) -> None:
+        """把一条消息投给该队列的消费者；没有消费者就留在 backlog 里。
+
+        回调签名与真实 pika 一致：``callback(channel, method, properties, body)``
+        ——``method`` 是 ``Basic.Deliver`` 方法对象本身（不是外层的帧），
+        ``body`` 与真实 pika 一致是 bytes。
+        """
+        self._seq += 1
+        payload = body.encode("utf-8") if isinstance(body, str) else body
+        consumer = self.broker._consumers.get(queue)
+        if consumer is None:
+            self.broker.backlog.setdefault(queue, []).append((payload, properties, routing_key))
+            return
+        consumer(self, _FakeBasicDeliver(self._seq, routing_key=routing_key), properties, payload)
+
+    def basic_qos(
+        self,
+        prefetch_size: int = 0,
+        prefetch_count: int = 0,
+        global_qos: bool = False,
+        timeout: Any = None,
+    ) -> None:
+        self.broker.prefetch = prefetch_count
+
+    def basic_consume(
+        self,
+        queue: str,
+        on_message_callback: Callable[..., None],
+        auto_ack: bool = False,
+        exclusive: bool = False,
+        consumer_tag: str | None = None,
+        arguments: Any = None,
+        timeout: Any = None,
+    ) -> str:
+        self._tags += 1
+        tag = consumer_tag or f"ctag-{self._tags}"
+        self.consumers[tag] = queue
+        self.broker._consumers[queue] = on_message_callback
+        backlog = self.broker.backlog.get(queue, [])
+        while backlog:
+            body, properties, routing_key = backlog.pop(0)
+            self.deliver(queue, body, properties, routing_key)
+        return tag
+
+    def basic_ack(self, delivery_tag: int = 0, multiple: bool = False) -> None:
+        self.broker.acked.append(delivery_tag)
+
+    def basic_nack(
+        self, delivery_tag: int = 0, multiple: bool = False, requeue: bool = True
+    ) -> None:
+        self.broker.nacked.append((delivery_tag, requeue))
+
+    def close(self, timeout: Any = None) -> None:
+        self.closed = True
+
+    # 与真 pika 的 Channel 同形：is_open / is_closed 都是 property。
+    @property
+    def is_open(self) -> bool:
+        return not self.closed
+
+    @property
+    def is_closed(self) -> bool:
+        return self.closed
+
+
+class FakePikaConnection:
+    """``pika.adapters.thread_safe_connection.Connection`` 替身（同步）。"""
+
+    def __init__(
+        self, parameters: FakeURLParameters, timeout: Any = None, *, broker: FakeAmqpBroker
+    ) -> None:
+        if broker.connect_error is not None:
+            raise broker.connect_error
+        self.parameters = parameters
+        self.broker = broker
+        self.channels: list[FakePikaChannel] = []
+        self.closed = False
+        broker.connections.append(self)
+
+    def channel(self, timeout: Any = None) -> FakePikaChannel:
+        if self.broker.channel_error is not None:
+            raise self.broker.channel_error
+        channel = FakePikaChannel(self.broker, self)
+        self.channels.append(channel)
+        return channel
+
+    @property
+    def is_open(self) -> bool:
+        """与真 pika 同形：``is_open`` 是 property（写成方法曾让单测漏过一次缺陷）。"""
+        return not self.closed
+
+    @property
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def close(self, timeout: Any = None) -> None:
+        self.closed = True
+        if self.broker.close_error is not None:
+            raise self.broker.close_error
+
+
+class FakePika:
+    """``pika`` 模块的手写替身（ADR-015 两个薄适配器的测试用，不碰网络）。
+
+    只提供 ``RabbitMqPublisher`` / ``RabbitMqSource`` 用到的名字。把它放进
+    ``sys.modules["pika"]`` 即可——``import pika`` 取回的就是这个实例。
+    """
+
+    spec = SimpleNamespace(
+        Basic=SimpleNamespace(Ack=_FakeBasicAck, Nack=_FakeBasicNack, Deliver=_FakeBasicDeliver)
+    )
+
+    def __init__(self, broker: FakeAmqpBroker) -> None:
+        self.broker = broker
+        self.Connection = partial(FakePikaConnection, broker=broker)
+        self.URLParameters = FakeURLParameters
+        self.PlainCredentials = FakePlainCredentials
+        self.BasicProperties = FakeBasicProperties
 
 
 class FakePlanStore:

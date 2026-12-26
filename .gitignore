@@ -66,6 +66,8 @@ docs/plans/
 *.db-wal
 *.sqlite3
 *.log
+# 日志外送队列消费程序写出的 JSONL（logs/agent-base-YYYYMMDD.jsonl，ADR-015）。
+logs/
 gui-test-screenshots/
 gui-test-idle-run/
 artifacts/

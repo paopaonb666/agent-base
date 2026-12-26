@@ -36,6 +36,8 @@ class _FakeRuntime:
     settings = SimpleNamespace(
         observability=SimpleNamespace(log_json=False), agent_recursion_limit=25
     )
+    # 日志外送队列（ADR-015）：CLI 把它交给 setup_logging；None = 未启用。
+    log_queue = None
     closed = False
 
     def __init__(self, graph: _FakeGraph | None = None) -> None:

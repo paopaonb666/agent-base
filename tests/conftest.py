@@ -10,3 +10,8 @@ os.environ.setdefault("CHECKPOINTER_BACKEND", "memory")
 # 全部能力回退进程内实现；integration 标记的 Redis 测试自己显式开启并
 # 连接（CI 的 test job 挂了 redis 服务容器）。
 os.environ.setdefault("REDIS_ENABLED", "false")
+
+# 日志外送队列（ADR-015）默认关闭；本机 .env 为验收开启后（LOG_QUEUE_ENABLED=
+# true），读 .env 的测试（create_app() 全量组合）不得去连真实 RabbitMQ——
+# 与 REDIS_ENABLED 同口径：核心套件零 broker 依赖，连接类用例自带替身。
+os.environ.setdefault("LOG_QUEUE_ENABLED", "false")

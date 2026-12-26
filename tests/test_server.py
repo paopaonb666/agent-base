@@ -9,6 +9,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -17,12 +21,13 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from agent_base.core.bootstrap import AgentRuntime
-from agent_base.core.config import Settings
+from agent_base.core.config import LogQueueSettings, Settings
 from agent_base.entrypoints import server as server_module
 from agent_base.entrypoints.server import _event_stream, create_app
+from agent_base.extensions.logqueue import LogQueueForwarder
 from agent_base.modules.chat.module import ChatModule
 from agent_base.modules.writer.module import WriterModule
-from fakes import CancellableChatModel, ScriptedChatModel
+from fakes import CancellableChatModel, FakeLogQueuePublisher, ScriptedChatModel
 
 
 def _runtime(model: Any = None) -> AgentRuntime:
@@ -38,6 +43,34 @@ def _runtime(model: Any = None) -> AgentRuntime:
 def _client(model: Any = None) -> TestClient:
     app = create_app(runtime=_runtime(model))
     return TestClient(app)
+
+
+@contextmanager
+def _log_queue_app(
+    publisher: FakeLogQueuePublisher, model: Any = None
+) -> Iterator[tuple[TestClient, LogQueueForwarder]]:
+    """注入带日志外送转发器（ADR-015）的运行时。
+
+    转发器不起线程：状态由用例直接驱动 ``_run_once``，不受时序影响；
+    睡眠替换为空操作，连接失败路径不真等退避。收尾必须摘掉 root 上的
+    外送处理器——残留会让 test_observability 的幂等用例失败。
+    """
+    forwarder = LogQueueForwarder(
+        LogQueueSettings(flush_interval_seconds=0.01),
+        publisher,
+        start_thread=False,
+        sleep=lambda _delay: None,
+    )
+    runtime = _runtime(model)
+    runtime.log_queue = forwarder
+    try:
+        with TestClient(create_app(runtime=runtime)) as client:
+            yield client, forwarder
+    finally:
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            if handler is forwarder.handler:
+                root.removeHandler(handler)
 
 
 def _frames(raw: str) -> list[dict[str, Any]]:
@@ -70,13 +103,70 @@ def test_health_degrades_without_model_key() -> None:
     assert body["components"]["model"] == "unconfigured"
 
 
+# -- 日志外送队列（ADR-015）在 /health 与 /metrics 上的可见性 ----------------
+
+
+def test_health_reports_log_queue_ok() -> None:
+    with _log_queue_app(FakeLogQueuePublisher()) as (client, forwarder):
+        assert forwarder.health() == "error"  # 尚未连上 broker
+        assert forwarder._run_once() is True  # 握手成功即健康
+        body = client.get("/health").json()
+    assert body["status"] == "ok"
+    assert body["components"]["log_queue"] == "ok"
+
+
+def test_health_degrades_when_log_queue_unreachable() -> None:
+    """连不上 RabbitMQ：log_queue=error、整体 degraded，但 HTTP 仍 200、请求照常成功。"""
+    model = ScriptedChatModel([AIMessage(content="hi")])
+    unreachable = FakeLogQueuePublisher(connect_failures=10**9)
+    with _log_queue_app(unreachable, model) as (client, forwarder):
+        assert forwarder._run_once() is True  # 连接失败不抛
+        health = client.get("/health")
+        with client.stream("POST", "/v1/agents/chat/invoke", json={"message": "hi"}) as stream:
+            assert stream.status_code == 200
+            "".join(stream.iter_text())
+    assert health.status_code == 200
+    body = health.json()
+    assert body["status"] == "degraded"
+    assert body["components"]["log_queue"] == "error"
+    assert unreachable.shipped == []
+
+
+def test_health_omits_log_queue_when_disabled() -> None:
+    with _client() as client:
+        body = client.get("/health").json()
+    assert "log_queue" not in body["components"]
+
+
+def test_metrics_include_log_queue_when_enabled() -> None:
+    with _log_queue_app(FakeLogQueuePublisher()) as (client, forwarder):
+        forwarder.offer('{"message":"m"}')
+        forwarder._run_once()
+        text = client.get("/metrics").text
+    for name in (
+        "log_queue_published_total",
+        "log_queue_dropped_total",
+        "log_queue_publish_failures_total",
+        "log_queue_pending",
+    ):
+        assert re.search(rf"^{name} \d+$", text, re.MULTILINE), name
+
+
+def test_metrics_omit_log_queue_when_disabled() -> None:
+    with _client() as client:
+        text = client.get("/metrics").text
+    assert "log_queue" not in text
+
+
 def test_lifespan_wires_logging(monkeypatch: pytest.MonkeyPatch) -> None:
     """LOG_JSON / request_id 日志契约必须在 server 路径同样生效（A1）。"""
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(server_module, "setup_logging", lambda **kw: calls.append(kw))
     with TestClient(create_app(runtime=_runtime())):
         pass
-    assert calls == [{"json_lines": False}]
+    # 未启用日志外送（ADR-015）时也要显式传 log_queue=None：setup_logging
+    # 据此摘掉重配前残留的外送处理器。
+    assert calls == [{"json_lines": False, "log_queue": None}]
 
 
 def test_invoke_unknown_module_404() -> None:

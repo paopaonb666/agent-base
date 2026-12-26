@@ -18,6 +18,10 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
+    from agent_base.extensions.logqueue import LogQueueForwarder
 
 # 环境中的请求标识符。模块 / 节点 / 入口通过 ``get_request_id()`` 读取它；
 # 每次顶层调用都会生成一个新值。
@@ -28,6 +32,11 @@ _CONFIG_LOGGER = "agent_base.tracing"
 
 # 本模块安装的流处理器名称，这样重复调用 setup（测试、重载）时是替换而非复制处理器。
 _HANDLER_NAME = "agent_base.console"
+
+# 日志外送队列（ADR-015，``extensions/logqueue.py``）的处理器挂在 root 上的
+# 名字。定义在这里是因为 ``setup_logging`` 要按名字幂等地摘挂它，而本模块
+# 不能在运行时导入 logqueue（后者依赖本模块的格式化器）。
+LOG_QUEUE_HANDLER_NAME = "agent_base.logqueue"
 
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -47,7 +56,13 @@ class RequestIdFilter(logging.Filter):
 class JsonFormatter(logging.Formatter):
     """每行一个 JSON 对象：机器可解析的结构化日志。"""
 
-    def format(self, record: logging.LogRecord) -> str:
+    def payload(self, record: logging.LogRecord) -> dict[str, object]:
+        """一行的字段字典（``format`` 只负责序列化）。
+
+        单独成方法是为了让日志外送队列的 ``ShipFormatter``
+        （``extensions/logqueue.py``）复用同一套字段并追加来源字段，
+        不必复制 ``format``。
+        """
         payload: dict[str, object] = {
             "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
             "level": record.levelname,
@@ -57,7 +72,10 @@ class JsonFormatter(logging.Formatter):
         }
         if record.exc_info:
             payload["exc_info"] = self.formatException(record.exc_info)
-        return json.dumps(payload, ensure_ascii=False)
+        return payload
+
+    def format(self, record: logging.LogRecord) -> str:
+        return json.dumps(self.payload(record), ensure_ascii=False)
 
 
 class HumanFormatter(logging.Formatter):
@@ -87,7 +105,12 @@ def new_request_id() -> str:
     return f"{uuid.uuid4().hex[:12]}"
 
 
-def setup_logging(*, json_lines: bool = False, level: int = logging.INFO) -> None:
+def setup_logging(
+    *,
+    json_lines: bool = False,
+    level: int = logging.INFO,
+    log_queue: LogQueueForwarder | None = None,
+) -> None:
     """配置一次 root logger：request-id 过滤器 + 流处理器。
 
     ``json_lines`` 选择结构化的 JSON 输出；默认的人类可读格式面向本地
@@ -98,6 +121,10 @@ def setup_logging(*, json_lines: bool = False, level: int = logging.INFO) -> Non
     只会查询 logger 自己的过滤器，绝不查询其祖先的过滤器，所以 root
     级别的过滤器会静默漏掉通过其他 logger 发出的记录（langchain 大量
     使用了 ``logging``）。
+
+    ``log_queue``（ADR-015）是日志外送转发器：传入时它自带的处理器挂到
+    root logger 上（控制台处理器不动，仍同步写入）；传 ``None`` 时摘掉已
+    挂的那个——未启用的部署与测试重配都走这里。
     """
     root = logging.getLogger()
     root.setLevel(level)
@@ -108,6 +135,14 @@ def setup_logging(*, json_lines: bool = False, level: int = logging.INFO) -> Non
         root.addHandler(handler)
     handler.setFormatter(JsonFormatter() if json_lines else HumanFormatter())
     handler.filters = [RequestIdFilter()]  # 替换，保持 setup 幂等
+
+    existing = next((h for h in root.handlers if h.get_name() == LOG_QUEUE_HANDLER_NAME), None)
+    wanted = log_queue.handler if log_queue is not None else None
+    if existing is not wanted:
+        if existing is not None:
+            root.removeHandler(existing)
+        if wanted is not None:
+            root.addHandler(wanted)
 
 
 def log_tracing_config() -> None:

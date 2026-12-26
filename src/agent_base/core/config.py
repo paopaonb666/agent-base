@@ -28,6 +28,7 @@ import json
 import math
 import re
 from typing import Annotated, Any
+from urllib.parse import unquote, urlsplit
 
 from pydantic import (
     AliasChoices,
@@ -54,6 +55,9 @@ KNOWN_CHECKPOINTER_BACKENDS: frozenset[str] = frozenset({"memory", "mysql"})
 
 # REDIS_URL 允许的连接方案（rediss = TLS）。
 KNOWN_REDIS_URL_SCHEMES: frozenset[str] = frozenset({"redis", "rediss", "unix"})
+
+# 日志外送队列（ADR-015）允许的连接方案（amqps = TLS）。
+KNOWN_LOG_QUEUE_URL_SCHEMES: frozenset[str] = frozenset({"amqp", "amqps"})
 
 # 工具库（tools/）的搜索引擎实现清单：SEARCH_ENGINE_PRIORITY 的合法取值。
 KNOWN_SEARCH_ENGINES: frozenset[str] = frozenset({"tavily", "duckduckgo"})
@@ -271,6 +275,116 @@ class RedisSettings(BaseModel):
     def _validate_key_prefix(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("REDIS_KEY_PREFIX must be a non-empty string")
+        return value
+
+
+# 基座知道如何装配的日志外送队列后端（ADR-015）。
+KNOWN_LOG_QUEUE_BACKENDS: frozenset[str] = frozenset({"rabbitmq"})
+
+# 交换机 / 队列名：AMQP 0-9-1 的合法字符集与长度上限。
+_LOG_QUEUE_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# ``amq.`` 前缀是 RabbitMQ 保留给预声明拓扑的命名空间，应用不得占用。
+_LOG_QUEUE_RESERVED_PREFIX = "amq."
+
+
+def _url_password(url: str) -> str:
+    """取出连接串里内嵌的密码（无则空串）。
+
+    只供占位密码校验比对用，绝不写进报错或日志。片段非法（如端口不是
+    数字）时 ``urlsplit`` 抛 ``ValueError``——按无密码处理，连接阶段会
+    报出真实的错误。
+    """
+    try:
+        return unquote(urlsplit(url).password or "")
+    except ValueError:
+        return ""
+
+
+class LogQueueSettings(BaseModel):
+    """日志外送队列配置节：env 前缀 ``LOG_QUEUE_``（ADR-015）。
+
+    队列只做日志外送——单向、尽力而为、默认关闭、不是任务系统（ADR-007
+    的进程内调度器不变）。与 Redis 的"启用即承诺"相反：启用后连不上
+    RabbitMQ **不**阻塞启动，后台线程自动重连、``/health`` 报 ``error``
+    ——日志是旁路数据，不应让它决定服务能否提供服务。
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", validate_default=True)
+
+    enabled: bool = False
+    backend: str = "rabbitmq"
+    # 连接串（amqp:// | amqps:// TLS）。密码既可内嵌在 URL，也可用独立的
+    # LOG_QUEUE_PASSWORD（两者都配时 LOG_QUEUE_PASSWORD 优先）。类型是
+    # SecretStr 而不是 str：pydantic 校验失败的文本会回显 input_value，
+    # 明文类型会把内嵌密码带进启动报错与日志（护栏：含密码的 URL 不进
+    # 任何日志、错误信息或文档）。
+    url: SecretStr = SecretStr("amqp://agentbase:agentbase@127.0.0.1:5672/%2F")
+    password: SecretStr = SecretStr("")
+    exchange: str = "agent-base.logs"
+    queue: str = "agent-base.logs.app"
+    # 进程内有界队列容量：满了之后新日志计数丢弃，绝不阻塞调用线程。
+    queue_size: int = 10_000
+    batch_size: int = 200
+    flush_interval_seconds: float = 0.5
+    reconnect_max_seconds: float = 30.0
+    drain_timeout_seconds: float = 5.0
+
+    @property
+    def effective_password(self) -> str:
+        """实际生效的密码：LOG_QUEUE_PASSWORD 非空时优先，否则取 URL 内嵌的。"""
+        return self.password.get_secret_value() or _url_password(self.url.get_secret_value())
+
+    @field_validator("backend")
+    @classmethod
+    def _validate_backend(cls, value: str) -> str:
+        if value not in KNOWN_LOG_QUEUE_BACKENDS:
+            raise ValueError(
+                f"unknown LOG_QUEUE_BACKEND {value!r}; "
+                f"expected one of {sorted(KNOWN_LOG_QUEUE_BACKENDS)}"
+            )
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value()
+        scheme = raw.split("://", 1)[0].lower() if "://" in raw else ""
+        if scheme not in KNOWN_LOG_QUEUE_URL_SCHEMES:
+            # 只报 scheme、不回显 URL：URL 可能内嵌密码（护栏）。
+            raise ValueError(
+                f"LOG_QUEUE_URL must start with one of {sorted(KNOWN_LOG_QUEUE_URL_SCHEMES)}://, "
+                f"got scheme {scheme!r}"
+            )
+        return value
+
+    @field_validator("exchange", "queue")
+    @classmethod
+    def _validate_name(cls, value: str, info: ValidationInfo) -> str:
+        name = f"LOG_QUEUE_{(info.field_name or 'value').upper()}"
+        if not _LOG_QUEUE_NAME_RE.fullmatch(value):
+            raise ValueError(f"{name} must match {_LOG_QUEUE_NAME_RE.pattern!r}, got {value!r}")
+        if value.startswith(_LOG_QUEUE_RESERVED_PREFIX):
+            raise ValueError(
+                f"{name} must not start with {_LOG_QUEUE_RESERVED_PREFIX!r} "
+                "(reserved for RabbitMQ pre-declared entities)"
+            )
+        return value
+
+    @field_validator("queue_size", "batch_size")
+    @classmethod
+    def _validate_positive_int(cls, value: int, info: ValidationInfo) -> int:
+        name = f"LOG_QUEUE_{(info.field_name or 'value').upper()}"
+        if value < 1:
+            raise ValueError(f"{name} must be >= 1, got {value}")
+        return value
+
+    @field_validator("flush_interval_seconds", "reconnect_max_seconds", "drain_timeout_seconds")
+    @classmethod
+    def _validate_positive_seconds(cls, value: float, info: ValidationInfo) -> float:
+        name = f"LOG_QUEUE_{(info.field_name or 'value').upper()}"
+        # inf / nan 一并拒绝：外送线程的等待与排空被配成"永不超时"等于关停卡死。
+        if value <= 0 or not math.isfinite(value):
+            raise ValueError(f"{name} must be finite and > 0")
         return value
 
 
@@ -1050,6 +1164,7 @@ _SECTION_NAMES: frozenset[str] = frozenset(
         "mcp",
         "checkpointer",
         "redis",
+        "log_queue",
         "toolkit",
         "search",
         "doc_parse",
@@ -1174,6 +1289,7 @@ class Settings(BaseSettings):
     llm_fast: LlmFastSettings = Field(default_factory=LlmFastSettings)
     checkpointer: CheckpointerSettings = Field(default_factory=CheckpointerSettings)
     redis: RedisSettings = Field(default_factory=RedisSettings)
+    log_queue: LogQueueSettings = Field(default_factory=LogQueueSettings)
     toolkit: ToolkitSettings = Field(default_factory=ToolkitSettings)
     search: SearchSettings = Field(default_factory=SearchSettings)
     doc_parse: DocParseSettings = Field(default_factory=DocParseSettings)
@@ -1238,6 +1354,7 @@ class Settings(BaseSettings):
             "mcp_": "mcp",
             "checkpointer_": "checkpointer",
             "redis_": "redis",
+            "log_queue_": "log_queue",
             "toolkit_": "toolkit",
             "tool_timeout_seconds": "toolkit",
             "tool_call_log_enabled": "toolkit",
@@ -1412,3 +1529,12 @@ class Settings(BaseSettings):
                 raise SettingsError(
                     f"{', '.join(missing)} required in production with CHECKPOINTER_BACKEND=mysql"
                 )
+        # 日志外送队列（ADR-015）：启用时不得沿用仓库自带的占位密码
+        # （有效密码 = LOG_QUEUE_PASSWORD，为空则取 URL 内嵌的）。比对结果
+        # 只决定通过与否，报错里不出现密码本身。
+        if self.log_queue.enabled and self.log_queue.effective_password == "agentbase":
+            raise SettingsError(
+                "LOG_QUEUE_PASSWORD must not be the placeholder value in production "
+                "(ENV=production) when LOG_QUEUE_ENABLED=true; set a real password "
+                "that matches the broker's"
+            )

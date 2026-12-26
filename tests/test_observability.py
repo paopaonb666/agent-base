@@ -7,14 +7,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
 
+from agent_base.core.config import LogQueueSettings
+from agent_base.extensions.logqueue import LogQueueForwarder
 from agent_base.extensions.observability import (
+    LOG_QUEUE_HANDLER_NAME,
     HumanFormatter,
     JsonFormatter,
     RequestIdFilter,
@@ -24,6 +30,7 @@ from agent_base.extensions.observability import (
     request_id,
     setup_logging,
 )
+from fakes import FakeLogQueuePublisher
 
 
 class TestRequestIdContext:
@@ -146,6 +153,104 @@ class TestSetupLogging:
             assert "rid-e2e" in buf.getvalue()
         finally:
             handler.stream = sys.stderr
+
+
+def _ship_forwarder() -> LogQueueForwarder:
+    """无线程转发器（替身发布端）：这些用例只关心处理器在 root 上的摘挂。"""
+    return LogQueueForwarder(LogQueueSettings(), FakeLogQueuePublisher(), start_thread=False)
+
+
+@contextmanager
+def _attached(log_queue: LogQueueForwarder | None) -> Iterator[LogQueueForwarder | None]:
+    """挂上外送处理器运行一段代码；收尾摘掉它并关闭转发器。
+
+    收尾不是可选项：root 上残留外送处理器会让 ``test_setup_is_idempotent``
+    失败（下一次 ``setup_logging()`` 会把它摘走，前后计数对不上）。
+    """
+    try:
+        setup_logging(log_queue=log_queue)
+        yield log_queue
+    finally:
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            if handler.get_name() == LOG_QUEUE_HANDLER_NAME:
+                root.removeHandler(handler)
+        if log_queue is not None:
+            asyncio.run(log_queue.aclose())
+
+
+class TestSetupLoggingLogQueue:
+    """日志外送处理器（ADR-015）在 setup_logging 里的摘挂契约。"""
+
+    def _names(self) -> list[str]:
+        return [str(h.get_name()) for h in logging.getLogger().handlers]
+
+    def test_attaches_named_handler_idempotently(self) -> None:
+        forwarder = _ship_forwarder()
+        with _attached(forwarder):
+            assert self._names().count(LOG_QUEUE_HANDLER_NAME) == 1
+            setup_logging(log_queue=forwarder)
+            setup_logging(json_lines=True, log_queue=forwarder)
+            names = self._names()
+            assert names.count(LOG_QUEUE_HANDLER_NAME) == 1
+            # 控制台处理器不受影响：仍然恰好一个、仍然同步写。
+            assert names.count("agent_base.console") == 1
+
+    def test_removes_handler_when_not_given(self) -> None:
+        forwarder = _ship_forwarder()
+        with _attached(forwarder):
+            setup_logging()
+            assert LOG_QUEUE_HANDLER_NAME not in self._names()
+
+    def test_swaps_forwarder(self) -> None:
+        first, second = _ship_forwarder(), _ship_forwarder()
+        try:
+            with _attached(first):
+                setup_logging(log_queue=second)
+                attached = [
+                    h
+                    for h in logging.getLogger().handlers
+                    if h.get_name() == LOG_QUEUE_HANDLER_NAME
+                ]
+                assert attached == [second.handler]
+        finally:
+            asyncio.run(second.aclose())
+
+    def test_records_reach_queue_with_request_id(self) -> None:
+        """端到端：任意 logger 的记录经 root 上的外送处理器入队，带调用方的 request_id。"""
+        forwarder = _ship_forwarder()
+        with _attached(forwarder):
+            with request_id("rid-ship"):
+                logging.getLogger("some.third.party").warning("ship me")
+            line = json.loads(forwarder._queue.get_nowait())
+        assert line["request_id"] == "rid-ship"
+        assert line["message"] == "ship me"
+        assert line["logger"] == "some.third.party"
+        assert line["level"] == "WARNING"
+
+    def test_forwarder_alarm_reaches_console_only(self) -> None:
+        """转发器自身的告警出现在控制台，但不再入队（不自我放大）。"""
+        forwarder = _ship_forwarder()
+        with _attached(forwarder):
+            console = next(
+                h for h in logging.getLogger().handlers if h.get_name() == "agent_base.console"
+            )
+            buf = io.StringIO()
+            console.stream = buf
+            try:
+                logging.getLogger("agent_base.logqueue").warning("cannot connect")
+            finally:
+                console.stream = sys.stderr
+            assert "cannot connect" in buf.getvalue()
+            assert forwarder._queue.empty()
+
+    def test_closed_forwarder_stops_shipping(self) -> None:
+        forwarder = _ship_forwarder()
+        with _attached(forwarder):
+            logging.getLogger("some.third.party").warning("before close")
+            asyncio.run(forwarder.aclose())
+            logging.getLogger("some.third.party").warning("after close")
+            assert forwarder._queue.qsize() == 1
 
 
 class TestTracingConfig:

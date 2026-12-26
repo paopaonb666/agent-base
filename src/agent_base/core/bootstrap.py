@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
@@ -42,6 +42,9 @@ from agent_base.extensions.redissvc import RedisService
 from agent_base.extensions.toollog import ToolCallRecorder, build_tool_call_recorder
 from agent_base.tools.mcp import load_mcp_tools
 from agent_base.tools.registry import build_toolkit_tools, toolkit_tiers, toolkit_timeouts
+
+if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
+    from agent_base.extensions.logqueue import LogQueueForwarder
 
 # 保留的模块名：不构建单个模块的图，而是在所有已加载模块之上构建
 # supervisor 图（阶段 4）。
@@ -77,6 +80,9 @@ class AgentRuntime:
     # Redis 共享状态服务（ADR-012）：None = 未启用（REDIS_ENABLED=false，
     # 治理状态全部回退进程内实现）；启用即承诺——装配失败直接终止启动。
     redis: RedisService | None = None
+    # 日志外送队列（ADR-015）：None 表示未启用（LOG_QUEUE_ENABLED=false，
+    # 不导入 pika、不起线程）。它是进程级资源，不随快档视图复制。
+    log_queue: LogQueueForwarder | None = None
     # 韧性层（ADR-009）：黑名单/重试/结构化参数反馈；始终装配（保守
     # 默认），各开关在 ToolkitSettings 韧性节。
     tool_resilience: ToolResilience | None = None
@@ -198,6 +204,9 @@ class AgentRuntime:
         # 基座存储与记忆存储相互独立（0.3.0）：两个都要关，不能 elif。
         if self.thread_index is not None:
             await self.thread_index.aclose()
+        # 日志外送队列放最后关：其他组件关闭时打的日志仍能被外送。
+        if self.log_queue is not None:
+            await self.log_queue.aclose()
 
 
 async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
@@ -217,6 +226,13 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
     # （治理状态假共享比不可用更危险）；REDIS_ENABLED=false 时为 None，
     # 各消费方回退进程内实现。
     redis_service = await RedisService.create(resolved.redis) if resolved.redis.enabled else None
+    # 日志外送队列（ADR-015）：默认关闭即 None（不导入 pika、不起线程）。
+    # 与 Redis 相反，启用后连不上 RabbitMQ **不**阻塞启动——日志是旁路
+    # 数据，后台线程自动重连，/health 报 error 让它可见。处理器在入口的
+    # setup_logging 里挂到 root logger 上。
+    from agent_base.extensions.logqueue import build_log_queue
+
+    log_queue = build_log_queue(resolved.log_queue)
     # 基座自有存储（S1/M10）：线程索引与计划快照的数据面由基座自己拥有，
     # 不随 MEMORY_ENABLED 关闭，也不依赖记忆包是否安装。装配失败只降级
     # （这两张表是体验增强面，不阻塞服务启动）。
@@ -296,6 +312,7 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
         tool_recorder=recorder,
         file_store=file_store,
         redis=redis_service,
+        log_queue=log_queue,
         memory=memory_service,
         thread_index=core_store,
         plan_store=core_store,

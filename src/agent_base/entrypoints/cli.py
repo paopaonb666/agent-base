@@ -156,7 +156,8 @@ async def _run(args: argparse.Namespace) -> int:
             return 2
         raise
 
-    setup_logging(json_lines=runtime.settings.observability.log_json)
+    # log_queue（ADR-015）：启用时把外送处理器挂到 root logger 上。
+    setup_logging(json_lines=runtime.settings.observability.log_json, log_queue=runtime.log_queue)
     log_tracing_config()
     thread_id = args.thread_id or uuid.uuid4().hex[:12]
     # CLI 与 HTTP 同口径校验（R2-06）：含 ":" 等 Web 面非法字符的 id 会

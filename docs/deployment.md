@@ -103,6 +103,7 @@ Prometheus 文本格式，主要指标：
 
 - `http_requests_total{method,route,status}` / `http_request_duration_seconds`（route 用模板，避免基数爆炸）
 - `tool_calls_total{tool,outcome}`、`memory_operations_total{op,outcome}`
+- `log_queue_*`（仅在 `LOG_QUEUE_ENABLED=true` 时出现，见 §4c）
 
 指标是**进程内聚合**：多 worker 时需在采集侧按 instance 聚合，不能假设单点数值。
 
@@ -149,6 +150,61 @@ Prometheus 文本格式，主要指标：
 3. **SSE**：多 worker 下 invoke/resume 本就是请求内闭环（状态在共享
    checkpointer 里，落在哪个 worker 就在那个 worker 流），镜像与观察端点
    解决的是"跨实例旁路观察/前端重挂"，不是主链路扇出。
+
+## 4c. 日志外送队列（ADR-015，可选，默认关闭）
+
+服务可以把每条日志记录（带 `request_id`）异步外送到 RabbitMQ，由一个独立的
+消费程序取出、确认、写 JSONL。**默认关闭**：`LOG_QUEUE_ENABLED` 未设置或为
+`false` 时不导入客户端库、不起线程、不挂处理器，行为与没有这个功能时完全
+一致。控制台日志不受影响，仍是同步写入。
+
+| 环节 | 组件 | 说明 |
+| --- | --- | --- |
+| 外送 | `extensions/logqueue.py` | root logger 上的处理器 `agent_base.logqueue`：补 `request_id` → 序列化成一行 JSON → 入进程内有界队列；后台线程 `log-queue` 凑批、发布、等确认 |
+| 队列 | RabbitMQ 4.x | 持久化 direct 交换机 `agent-base.logs` —routing key `app`→ 持久化队列 `agent-base.logs.app` |
+| 消费 | `agent-base-log-consumer` | 独立进程：取一批 → 追加写 `logs/agent-base-YYYYMMDD.jsonl` → 整批确认 |
+
+启用步骤：
+
+1. 起 RabbitMQ（本机，端口只绑 127.0.0.1）：
+
+   ```bash
+   docker run -d --name agent-base-logqueue -p 127.0.0.1:5672:5672 -p 127.0.0.1:15672:15672 \
+     -e RABBITMQ_DEFAULT_USER=agentbase -e RABBITMQ_DEFAULT_PASS=agentbase \
+     -v agent-base-logqueue-data:/var/lib/rabbitmq rabbitmq:4-management
+   ```
+
+   管理界面 http://localhost:15672。`agentbase` / `agentbase` 只是本地开发的
+   占位凭据；账号环境变量只在数据卷首次初始化时生效。这条命令不带重启策略：
+   Docker 重启之后容器是停止状态，执行 `docker start agent-base-logqueue`。
+2. 装 extra：`pip install -e ".[logqueue]"`（运行时镜像已内置）。未装而开启
+   会在启动时失败并给出这条安装提示。
+3. `.env` 设 `LOG_QUEUE_ENABLED=true`，重启服务。
+4. 另开终端运行消费程序：`agent-base-log-consumer`。参数：`--out`（输出目录，
+   默认 `./logs`）、`--batch-size`（默认 100，同时作为 prefetch）、
+   `--once N`（处理满 N 条后退出）、`--quiet`（不逐条打印）。它读服务同一个
+   `.env` 里的 `LOG_QUEUE_*`。
+
+运维要点：
+
+1. **连不上不阻塞启动**（与 Redis 的"启用即承诺"刻意相反——日志是旁路
+   数据）：broker 不可达时服务照常启动、请求照常成功；`/health` 里
+   `log_queue` 为 `error`、整体 `degraded`、HTTP 仍 200；控制台每 30 秒最多
+   一条重连告警。broker 恢复后自动重连并补发。
+2. **消费程序可随时停**：停掉期间日志在队列里积压（管理界面 Queues 页的
+   Ready 数上升），重启后继续消化、文件补齐。RabbitMQ 重启期间消费程序
+   不退出——按 1、2、4… 秒（封顶 30 秒）退避重连，恢复后自动续上；要它
+   有界运行（出错即退出）用 `--once N`。
+3. **送达语义**：服务到进程内队列这一段是至多一次——队列满（持续过载）时
+   计数丢弃，进程被强杀时内存里的丢失；之后两段是至少一次——断线后整批
+   重发，JSONL 里可能出现重复行。`/metrics` 的 `log_queue_dropped_total`
+   与 `log_queue_pending` 可观测。
+4. **生产环境**：`ENV=production` 下启用时不得沿用占位密码（启动失败）——
+   用 `LOG_QUEUE_PASSWORD` 覆盖，或改 `LOG_QUEUE_URL`。含密码的 URL 不进
+   任何日志、报错或文档。
+5. **compose**：`docker compose up` 会一并起 `logqueue` 服务（RabbitMQ），
+   app 通过容器内地址覆盖 `LOG_QUEUE_URL`；app 对它只依赖"已启动"，不等
+   健康检查——队列没起来不挡服务启动。
 
 ## 4d. 对话保留期清理（perf B2，默认关闭）
 

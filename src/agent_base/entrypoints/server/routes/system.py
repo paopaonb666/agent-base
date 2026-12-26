@@ -117,6 +117,10 @@ async def health(request: Request) -> dict[str, Any]:
             components["redis"] = "ok"
         except Exception:
             components["redis"] = "error"
+    # 日志外送队列（ADR-015）：未启用即缺席（同 Redis 口径）；启用时最近
+    # 一次连接/发布失败 → error → degraded。队列不可达不阻塞请求，HTTP 仍 200。
+    if rt.log_queue is not None:
+        components["log_queue"] = rt.log_queue.health()
     # 事件触发器（ADR-007）：启用时出现；任务连续失败 → degraded。
     scheduler = getattr(request.app.state, "scheduler", None)
     if scheduler is not None:
@@ -132,10 +136,14 @@ async def health(request: Request) -> dict[str, Any]:
 @router.get("/metrics")
 async def metrics_endpoint(request: Request) -> PlainTextResponse:
     metrics: Any = request.app.state.metrics
+    rt = get_runtime(request)
     body = (
         metrics.render()
         + TOOL_METRICS.render_tool_metrics()
         + MEMORY_METRICS.render_memory_metrics()
         + LLM_METRICS.render()
     )
+    # 日志外送队列（ADR-015）：启用时追加四行无 label 计数。
+    if rt.log_queue is not None:
+        body += rt.log_queue.render_metrics()
     return PlainTextResponse(body, media_type="text/plain; version=0.0.4; charset=utf-8")
