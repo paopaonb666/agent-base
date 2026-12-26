@@ -313,8 +313,9 @@ def test_metrics_uses_route_template_labels() -> None:
     model = ScriptedChatModel([AIMessage(content="ok")])
     with _client(model) as client:
         client.get("/health")
-        with client.stream("POST", "/v1/agents/chat/invoke", json={"message": "hi"}):
-            pass
+        with client.stream("POST", "/v1/agents/chat/invoke", json={"message": "hi"}) as stream:
+            assert stream.status_code == 200
+            "".join(stream.iter_text())
         text = client.get("/metrics").text
     assert 'route="/health"' in text
     assert 'route="/v1/agents/{module}/invoke"' in text  # 模板，而非原始路径
