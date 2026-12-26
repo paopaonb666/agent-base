@@ -218,6 +218,9 @@ follow_imports_for_stubs = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# 让 `pytest` 直接运行（非 `python -m pytest`）时仓库根也在 sys.path：
+# 测试同时使用 `from tests.fakes import ...` 与 `from fakes import ...` 两种导入。
+pythonpath = ["."]
 asyncio_mode = "auto"
 markers = [
   "integration: 需要外部服务（MySQL 等）的集成测试；默认本地运行被排除，CI（带 MySQL 服务容器）用 `-m \"integration or not integration\"` 全量执行",
