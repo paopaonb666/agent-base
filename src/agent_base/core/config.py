@@ -621,6 +621,8 @@ class MemorySettings(BaseModel):
     embedding_dims: int = 1024
     embedding_batch_size: int = 16
     embedding_timeout_seconds: float = 10.0
+    # 单条查询向量的缓存条数上限（perf B3）：命中即省一次远端往返；0 = 关闭。
+    embedding_cache_size: int = 2048
     # 检索精排（ADR-004）：宽召回（recall_top_k × fetch_multiplier）→
     # /rerank 交叉重排 → 截回 recall_top_k。客户端失败返回 None 自动降级
     # 为混合分排序并进入冷却；启用但配置缺失启动即失败（启用即承诺）。
@@ -764,6 +766,14 @@ class MemorySettings(BaseModel):
     def _validate_durations(cls, value: float, info: ValidationInfo) -> float:
         if not (value > 0) or not math.isfinite(value):
             raise ValueError(f"{info.field_name} must be finite and > 0, got {value}")
+        return value
+
+    @field_validator("embedding_cache_size")
+    @classmethod
+    def _validate_embedding_cache_size(cls, value: int) -> int:
+        # 0 是合法值（关闭缓存）；负数没有意义。
+        if value < 0:
+            raise ValueError(f"MEMORY_EMBEDDING_CACHE_SIZE must be >= 0, got {value}")
         return value
 
     @field_validator("capture_every_turns", "summary_trigger_messages", "summary_min_new_messages")

@@ -16,9 +16,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
+import hashlib
 import logging
 import time
-from collections.abc import Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import httpx
@@ -188,6 +192,109 @@ class OpenAICompatibleEmbedding:
             self._client = None
 
 
+# 单条查询向量的缓存 TTL（秒）：嵌入模型不变时同文本向量不变，TTL 只防
+# 提供方静默更换模型版本。1 小时内同一会话的重复查询（召回、工具路由、
+# few-shot、画像）全部命中。
+EMBEDDING_CACHE_TTL_SECONDS = 3600.0
+
+
+class CachedEmbedding:
+    """单条查询向量的有界 LRU + TTL 缓存（perf B3），装饰任意 ``EmbeddingClient``。
+
+    ``embed`` 的调用点全部传列表、「单条」是 ``[x]`` 包裹——其中查询侧
+    （召回 / 工具路由 / few-shot / 画像）每次对话逐条远端调用，本机实测
+    单条往返 p50 约 109 ms（10 次真实调用）；而同一用户的提问、工具描述
+    与画像文本大量重复。**只缓存 ``len(texts) == 1`` 的调用**；摄取/建
+    索引的批量调用原样透传（一次性文本，缓存无益还占位）。
+
+    - 键 = ``(model, sha256(text[:MAX_INPUT_CHARS]))``：键里不落原文。
+    - 失败不缓存：底层返回 ``None``（不可用/冷却期）不入缓存，冷却期后
+      仍会真实重试——否则一次抖动让该文本在整个 TTL 内降级。
+    - 并发去重：同键进行中的调用共享同一个任务（一个等待方被取消不
+      影响其他等待方）。
+    - 有界 LRU：超容量淘汰最久未用；TTL 到期即失效。模型切换需重启，
+      重启即清空。
+    - 其余属性（``probe`` / ``aclose`` …）委托给被装饰方：/health 的
+      降级判定与资源释放不因包装而失效。
+    """
+
+    def __init__(
+        self,
+        inner: EmbeddingClient,
+        *,
+        model: str,
+        max_entries: int = 2048,
+        ttl_seconds: float = EMBEDDING_CACHE_TTL_SECONDS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._model = model
+        self._max_entries = max(1, max_entries)
+        self._ttl = ttl_seconds
+        self._clock = clock or time.monotonic
+        # key -> (过期时刻, 向量)；OrderedDict 按最近使用排序（末尾最新）。
+        self._entries: OrderedDict[str, tuple[float, list[float]]] = OrderedDict()
+        self._inflight: dict[str, asyncio.Task[list[float] | None]] = {}
+        # 协议要求的维度属性：取被装饰方构造时的值（其 dims 只在配置时
+        # 确定，_check_dims 对实际维度不符只告警、不改写）。
+        self.dims: int | None = inner.dims
+        self.hits = 0
+        self.misses = 0
+
+    def __getattr__(self, name: str) -> Any:
+        # 未在本类定义的属性（probe / aclose / …）委托给被装饰方；被装饰方
+        # 也没有时照常抛 AttributeError（getattr(..., default) 语义不变）。
+        if name == "_inner":
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+    async def embed(self, texts: Sequence[str]) -> list[list[float]] | None:
+        if len(texts) != 1:
+            return await self._inner.embed(texts)
+        text = texts[0][:MAX_INPUT_CHARS]
+        key = f"{self._model}:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+        cached = self._entries.get(key)
+        if cached is not None:
+            expires_at, vector = cached
+            if self._clock() < expires_at:
+                self._entries.move_to_end(key)
+                self.hits += 1
+                return [list(vector)]  # 副本：调用方改返回值不污染缓存
+            del self._entries[key]  # 过期
+        self.misses += 1
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.ensure_future(self._fetch(key, text))
+            self._inflight[key] = task
+            task.add_done_callback(functools.partial(self._forget, key))
+        # shield：直接 await 任务时，取消一个等待方会连带取消它正在等待的
+        # 任务（Task.cancel 取消的是 _fut_waiter）——共享的远端调用就被
+        # 第一个等待方的取消牵连了。经 shield 等待，取消只落在各自的
+        # 外层 future 上，共享调用跑完并入缓存。
+        fetched = await asyncio.shield(task)
+        return None if fetched is None else [list(fetched)]
+
+    def _forget(self, key: str, done: asyncio.Task[list[float] | None]) -> None:
+        """进行中登记在任务结束后撤掉（成功、失败、取消都一样）。"""
+        self._inflight.pop(key, None)
+
+    async def _fetch(self, key: str, text: str) -> list[float] | None:
+        try:
+            vectors = await self._inner.embed([text])
+        except Exception:
+            # 契约上 embed 不抛；万一抛了也只降级，不把异常留给共享任务。
+            logger.warning("memory: embedding 调用异常（不入缓存）", exc_info=True)
+            return None
+        if not vectors or vectors[0] is None:
+            return None  # 失败/不可用：不入缓存
+        vector = vectors[0]
+        self._entries[key] = (self._clock() + self._ttl, vector)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+        return vector
+
+
 def build_embedding_client(settings: Settings) -> EmbeddingClient:
     """按 settings 装配 embedding 客户端：未启用/未配 key 一律降级。"""
     if not settings.memory.embedding_enabled:
@@ -197,7 +304,7 @@ def build_embedding_client(settings: Settings) -> EmbeddingClient:
     if not api_key:
         logger.info("memory: 未配置 MEMORY_EMBEDDING_API_KEY，检索走关键词降级")
         return NullEmbedding()
-    return OpenAICompatibleEmbedding(
+    client = OpenAICompatibleEmbedding(
         base_url=settings.memory.embedding_base_url,
         api_key=api_key,
         model=settings.memory.embedding_model,
@@ -205,10 +312,16 @@ def build_embedding_client(settings: Settings) -> EmbeddingClient:
         batch_size=settings.memory.embedding_batch_size,
         timeout_seconds=settings.memory.embedding_timeout_seconds,
     )
+    cache_size = settings.memory.embedding_cache_size
+    if cache_size <= 0:
+        return client
+    return CachedEmbedding(client, model=settings.memory.embedding_model, max_entries=cache_size)
 
 
 __all__ = [
+    "EMBEDDING_CACHE_TTL_SECONDS",
     "MAX_INPUT_CHARS",
+    "CachedEmbedding",
     "EmbeddingClient",
     "EmbeddingError",
     "NullEmbedding",

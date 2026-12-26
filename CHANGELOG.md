@@ -10,6 +10,15 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
 数据挖掘不再走 chat 的单轮 ReAct 循环（实测 46 次搜索后产出仍是"对话
 文本"的架构级失败，见 ADR-014 背景）。
 
+### Changed（perf：嵌入查询缓存）
+
+- 记忆包 `CachedEmbedding`（0.2.1）：查询侧的单条 embedding 调用（召回 /
+  工具路由 / few-shot / 画像）经有界 LRU + TTL（1 小时）缓存，键为
+  `(model, sha256(text))`；并发同键去重；失败（None）不入缓存；批量摄取
+  不进缓存。新增配置 `MEMORY_EMBEDDING_CACHE_SIZE`（默认 2048，0 = 关闭）。
+  本机实测单条 embedding 往返 p50 108.8 ms（10 次真实调用，预热后）——
+  命中路径省掉的就是这一次往返。
+
 ### Added（对话保留期清理，默认关闭）
 
 - 调度任务类型 `thread_retention` + 配置节 `RETENTION_*`：按
