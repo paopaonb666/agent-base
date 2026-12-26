@@ -411,10 +411,10 @@ async def test_nightly_capture_yields_when_lock_held() -> None:
 
 
 async def test_sse_emit_dual_writes_local_and_mirror() -> None:
-    """_emit：事件进本地队列（主链路）并镜像发布；订阅侧可还原为契约事件。"""
+    """_emit：事件进本地队列（主链路）并投递镜像队列；订阅侧可还原为契约事件。"""
     import asyncio as aio
 
-    from agent_base.entrypoints.server.sse import _emit, sse_channel
+    from agent_base.entrypoints.server.sse import _emit, _SseMirror, sse_channel
     from agent_base.extensions.events import DeltaEvent, DoneEvent, decode_event
 
     fake = FakeRedisService()
@@ -429,10 +429,17 @@ async def test_sse_emit_dual_writes_local_and_mirror() -> None:
 
     task = aio.create_task(consume())
     await aio.sleep(0.01)
-    await _emit(queue, DeltaEvent(content="你好"), fake, sse_channel("t1"))
-    await _emit(queue, DoneEvent(thread_id="t1"), fake, sse_channel("t1"))
-    assert queue.qsize() == 2
-    await aio.wait_for(task, timeout=2.0)
+    mirror = _SseMirror(fake, sse_channel("t1"))
+    mirror.start()
+    try:
+        await _emit(queue, DeltaEvent(content="你好"), mirror)
+        await _emit(queue, DoneEvent(thread_id="t1"), mirror)
+        assert queue.qsize() == 2
+        await aio.wait_for(task, timeout=2.0)
+    finally:
+        assert mirror.task is not None
+        mirror.task.cancel()
+        await aio.gather(mirror.task, return_exceptions=True)
     assert decode_event(received[0]) == DeltaEvent(content="你好")
     assert decode_event(received[1]) == DoneEvent(thread_id="t1")
 

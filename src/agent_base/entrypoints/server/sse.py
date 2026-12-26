@@ -50,6 +50,14 @@ HEARTBEAT_SECONDS = 15.0
 # 队列满后阻塞等待——内存有界，背压自然传导到 LLM 流。ping 允许丢弃。
 SSE_QUEUE_MAXSIZE = 256
 
+# SSE 镜像队列上限（每流一个）：生产者只做 put_nowait、不等待 Redis；
+# 队列满（Redis 慢/不可用）时丢弃并计数——镜像本就是 at-most-once 的
+# best-effort 旁路，绝不能反向阻塞或拖垮主对话流（ADR-012）。
+SSE_MIRROR_QUEUE_MAXSIZE = 256
+
+# 镜像队列满丢弃告警的限频步长：第 1 次与之后每 N 次丢弃记一条 warning。
+SSE_MIRROR_DROP_WARN_EVERY = 100
+
 
 def sse_channel(thread_id: str) -> str:
     """线程的 SSE 镜像频道名（ADR-012；键前缀由 RedisService 统一拼接）。"""
@@ -84,23 +92,72 @@ async def acquire_run_lock(full_thread_id: str) -> asyncio.Lock | None:
     return lock
 
 
+class _SseMirror:
+    """单流的 SSE 镜像发布器（ADR-012）：无阻塞入队 + 单消费者保序发布。
+
+    每个流一个实例，持一条有界队列。``submit`` 只做 ``put_nowait``（满则
+    丢弃并计数，绝不阻塞主流）；``start`` 起的消费者任务按 FIFO 顺序逐条
+    ``await bus.publish``——单条失败只记 warning，后续事件照常发送。
+    """
+
+    def __init__(
+        self,
+        bus: RedisService,
+        channel: str,
+        *,
+        maxsize: int = SSE_MIRROR_QUEUE_MAXSIZE,
+    ) -> None:
+        self._bus = bus
+        self._channel = channel
+        self._queue: asyncio.Queue[str] = asyncio.Queue(maxsize=maxsize)
+        self._task: asyncio.Task[Any] | None = None
+        self.dropped = 0
+
+    @property
+    def task(self) -> asyncio.Task[Any] | None:
+        return self._task
+
+    def start(self) -> asyncio.Task[Any]:
+        """启动单消费者（经 spawn_background：强引用登记 + 异常落日志）。"""
+        if self._task is None:
+            self._task = spawn_background(self._run(), name="sse-mirror")
+        return self._task
+
+    def submit(self, payload: str) -> None:
+        """镜像入队（非阻塞）；队列满说明 Redis 跟不上，丢弃并计数。"""
+        try:
+            self._queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            self.dropped += 1
+            if self.dropped == 1 or self.dropped % SSE_MIRROR_DROP_WARN_EVERY == 0:
+                logger.warning(
+                    "sse: 镜像队列已满，已丢弃 %d 条镜像事件（at-most-once，不影响本地流）",
+                    self.dropped,
+                )
+
+    async def _run(self) -> None:
+        while True:
+            payload = await self._queue.get()
+            try:
+                await self._bus.publish(self._channel, payload)
+            except Exception:
+                logger.warning("sse: 事件镜像发布失败（不影响本地流）", exc_info=True)
+
+
 async def _emit(
     queue: asyncio.Queue[AgentEvent | None],
     event: AgentEvent,
-    bus: RedisService | None,
-    channel: str,
+    mirror: _SseMirror | None = None,
 ) -> None:
-    """事件进本地队列（主链路，唯一事实源），并 best-effort 镜像到 Redis。
+    """事件进本地队列（主链路，唯一事实源），并 best-effort 投递到镜像队列。
 
-    镜像供跨实例订阅（观察端点）；Pub/Sub 是 at-most-once，发布失败只
-    记日志——镜像丢了不影响本连接的对话流。
+    镜像（ADR-012）只在有界队列里 ``put_nowait``，由每流的单消费者顺序
+    ``publish``——主流绝不内联等待 Redis 往返。Pub/Sub 是 at-most-once：
+    镜像入队或发布失败都不影响本连接的对话流。
     """
     await queue.put(event)
-    if bus is not None:
-        try:
-            await bus.publish(channel, event.model_dump_json())
-        except Exception:
-            logger.warning("sse: 事件镜像发布失败（不影响本地流）", exc_info=True)
+    if mirror is not None:
+        mirror.submit(event.model_dump_json())
 
 
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
@@ -260,7 +317,7 @@ async def _produce(
     config: RunnableConfig,
     user_thread_id: str,
     on_complete: Coroutine[Any, Any, None] | None = None,
-    bus: RedisService | None = None,
+    mirror: _SseMirror | None = None,
 ) -> None:
     """把图事件推入队列；用哨兵值终止。
 
@@ -271,14 +328,13 @@ async def _produce(
     线）。经 ``spawn_background`` 独立调度（持强引用、异常落日志）——
     不阻塞哨兵送达，客户端中途断开或本轮出错时不会被调用。
 
-    ``bus``（ADR-012）：Redis 在场时每个契约事件镜像发布到
-    ``sse:{thread_id}`` 频道（best-effort，见 ``_emit``）。
+    ``mirror``（ADR-012）：Redis 在场时每个契约事件经镜像队列顺序发布到
+    ``sse:{thread_id}`` 频道（best-effort、不阻塞主流，见 ``_emit``）。
 
     记忆作用域（M6e）：在这里设置 ContextVar——图节点与工具都运行在
     本任务上下文里，记忆工具据此拿到 user/thread（工具池的
     ``_TimeoutTool`` 现已转发 RunnableConfig，ContextVar 是双保险）。
     """
-    channel = sse_channel(user_thread_id)
     _configurable = config.get("configurable") or {}
     _raw_user = _configurable.get("user_id")
     set_memory_scope(
@@ -300,7 +356,7 @@ async def _produce(
                 node = str(metadata.get("langgraph_node") or "")
                 if node and node not in running:
                     running.add(node)
-                    await _emit(queue, StepEvent(name=node, status="running"), bus, channel)
+                    await _emit(queue, StepEvent(name=node, status="running"), mirror)
                 # supervisor 模板（react agent）的模型节点是非流式调用，
                 # 回复以完整 AIMessage（非逐 token 的 AIMessageChunk）经
                 # messages 模式的节点输出路径到达——必须一并接收，否则
@@ -308,13 +364,11 @@ async def _produce(
                 # 对账补内容，短回复会整条丢失）。chunk 是 AIMessage 的
                 # 子类；同一消息的完整发射已被按 id 去重，不会双发。
                 if isinstance(chunk, AIMessage) and chunk.content:
-                    await _emit(
-                        queue, DeltaEvent(content=_extract_text(chunk.content)), bus, channel
-                    )
+                    await _emit(queue, DeltaEvent(content=_extract_text(chunk.content)), mirror)
             elif mode == "custom":
                 event = _decode_custom_event(payload)
                 if event is not None:
-                    await _emit(queue, event, bus, channel)
+                    await _emit(queue, event, mirror)
             elif mode == "updates":
                 # 审批门（ADR-005）：__interrupt__ 更新翻译为契约事件；
                 # 其余 __ 前缀键（如 __end__）照旧跳过。
@@ -322,12 +376,12 @@ async def _produce(
                 if interrupts:
                     approval = _decode_interrupt_event(interrupts, user_thread_id)
                     if approval is not None:
-                        await _emit(queue, approval, bus, channel)
+                        await _emit(queue, approval, mirror)
                 for node in payload:
                     if str(node).startswith("__"):
                         continue
-                    await _emit(queue, StepEvent(name=str(node), status="completed"), bus, channel)
-        await _emit(queue, DoneEvent(thread_id=user_thread_id), bus, channel)
+                    await _emit(queue, StepEvent(name=str(node), status="completed"), mirror)
+        await _emit(queue, DoneEvent(thread_id=user_thread_id), mirror)
         if on_complete is not None:
             # 独立任务：随后的哨兵与 finally 取消都不影响它跑完。
             spawn_background(on_complete, name="memory-capture")
@@ -340,7 +394,7 @@ async def _produce(
         logger.exception("sse: stream failed (base exception)")
         # error 帧同样走 _emit 双写（账本 流式-3）：观察端点/跨实例镜像
         # 必须能感知本轮已死，而不是戛然而止。
-        await _emit(queue, ErrorEvent(message=_safe_error_text(exc)), bus, channel)
+        await _emit(queue, ErrorEvent(message=_safe_error_text(exc)), mirror)
     finally:
         # 哨兵送达：正常终结时消费者会排空队列。取消路径（客户端断开）
         # 消费端已死、队列可能满——等待必须有界（账本 流式-1：此前无界
@@ -378,17 +432,23 @@ async def _event_stream(
 ) -> AsyncIterator[str]:
     """一次对话轮（或审批恢复轮）的 SSE 帧（契约事件，已编码）。
 
-    ``bus``（ADR-012）：Redis 在场时事件同时镜像发布到
-    ``sse:{thread_id}`` 频道——本地队列仍是本连接的唯一事实源，镜像
-    仅供跨实例观察端点订阅。
+    ``bus``（ADR-012）：Redis 在场时每个事件经每流一个的镜像队列交给
+    单消费者顺序发布到 ``sse:{thread_id}`` 频道——本地队列仍是本连接
+    的唯一事实源，镜像仅供跨实例观察端点订阅，且不内联等待 Redis。
 
     ``run_lock``（运行互斥）：调用方经 ``acquire_run_lock`` 认领的线程
-    运行权，在 finally 释放（取消/异常路径都覆盖）——释放前先等两个
-    内部任务终结，避免下一个流与尚在收尾的本流交叠。
+    运行权，在 finally 释放（取消/异常路径都覆盖）——释放前先等内部
+    任务（生产者、心跳、镜像消费者）终结，避免下一个流与尚在收尾的
+    本流交叠。
     """
     queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue(maxsize=SSE_QUEUE_MAXSIZE)
-    producer = asyncio.create_task(
-        _produce(queue, graph, input_value, config, user_thread_id, on_complete, bus)
+    mirror: _SseMirror | None = None
+    if bus is not None:
+        mirror = _SseMirror(bus, sse_channel(user_thread_id))
+        mirror.start()
+    producer = spawn_background(
+        _produce(queue, graph, input_value, config, user_thread_id, on_complete, mirror),
+        name="sse-producer",
     )
     heartbeat = asyncio.create_task(_heartbeat(queue))
     try:
@@ -401,17 +461,22 @@ async def _event_stream(
                 break
             yield encode_sse(event)
     finally:
-        # 客户端断开会走到这里：取消两个任务，使正在进行的 LLM 请求
-        # 中止（token 消耗停止）。
+        # 客户端断开会走到这里：取消内部任务，使正在进行的 LLM 请求
+        # 中止（token 消耗停止）；镜像消费者一并取消（at-most-once：
+        # 未发布的残余镜像随流终结丢弃，绝不拖住 run lock 释放）。
         for task in (producer, heartbeat):
             task.cancel()
+        internal: list[asyncio.Task[Any]] = [producer, heartbeat]
+        if mirror is not None and mirror.task is not None:
+            mirror.task.cancel()
+            internal.append(mirror.task)
         # 二次取消防护（R3-2）：uvicorn 关停/anyio 双重取消域会在本 await
         # 上再投一次 CancelledError——裸 gather 被击穿后 release 永不执行，
         # 线程 run lock 永久泄漏（此后一直 409）。shield + 抑制：任何取消
         # 序都先走到 release。图执行已被取消，先释放是安全的（producer
         # 残余只是有界哨兵自旋）。
         with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.shield(asyncio.gather(producer, heartbeat, return_exceptions=True))
+            await asyncio.shield(asyncio.gather(*internal, return_exceptions=True))
         if run_lock is not None:
             run_lock.release()
             # 无主锁清理（账本 流式-9）：_RUN_LOCKS 条目随线程数无界累积。

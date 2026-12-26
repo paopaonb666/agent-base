@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.config import get_stream_writer
@@ -23,16 +25,25 @@ from agent_base.core.bootstrap import AgentRuntime
 from agent_base.core.config import Settings
 from agent_base.entrypoints.server import (
     _decode_custom_event,
+    _event_stream,
     _serialize_message,
     create_app,
 )
-from agent_base.extensions.events import PlanEvent, SourcesEvent, StepEvent
+from agent_base.entrypoints.server.sse import _emit, _SseMirror, sse_channel
+from agent_base.extensions.events import (
+    DeltaEvent,
+    DoneEvent,
+    PlanEvent,
+    SourcesEvent,
+    StepEvent,
+    decode_event,
+)
 from agent_base.extensions.filestore import MemoryUploadedFileStore, UploadedFileInfo
 from agent_base.extensions.toollog import MemoryToolCallRecorder, ToolCallRecord
 from agent_base.modules.chat.module import ChatModule
 from agent_base.modules.planner.streaming import emit_plan
 from agent_base.tools.streaming import emit_sources, emit_step
-from fakes import ScriptedChatModel
+from fakes import FakeRedisService, ScriptedChatModel
 
 
 @tool
@@ -562,3 +573,158 @@ def test_invoke_mixed_doc_and_image() -> None:
     human_out = next(m for m in history["messages"] if m["role"] == "human")
     assert human_out["content"] == "对比一下"
     assert [a["format"] for a in human_out["attachments"]] == ["pdf", "jpeg"]
+
+
+# ── SSE 镜像发布：异步、有序且不阻塞（ADR-012 / 性能优化 B4） ──────────
+
+
+class _FailingPublishRedis(FakeRedisService):
+    """publish 恒抛异常的 Redis 替身（镜像失败只告警、不影响主流）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.attempts = 0
+
+    async def publish(self, channel: str, message: str) -> int:
+        self.attempts += 1
+        raise RuntimeError("fake redis: publish failed")
+
+
+class _GatedPublishRedis(FakeRedisService):
+    """publish 卡在闸门上的 Redis 替身：直到 release 才记录并返回。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.published: list[tuple[str, str]] = []
+
+    async def publish(self, channel: str, message: str) -> int:
+        self.started.set()
+        await self.release.wait()
+        self.published.append((channel, message))
+        return 0
+
+
+def _stream_for(redis: Any, thread_id: str) -> AsyncIterator[str]:
+    runtime = _runtime()
+    config: dict[str, Any] = {"configurable": {"thread_id": f"chat:{thread_id}"}}
+    return _event_stream(
+        runtime.graph("chat"),
+        {"messages": [HumanMessage(content="hi")]},
+        config,
+        thread_id,
+        bus=redis,
+    )
+
+
+async def _collect(stream: AsyncIterator[str]) -> list[str]:
+    return [frame async for frame in stream]
+
+
+async def _wait_until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
+    async def poll() -> None:
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+    await asyncio.wait_for(poll(), timeout=timeout)
+
+
+async def test_sse_mirror_publish_failure_does_not_break_main_stream(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(a) Redis 镜像 publish 抛异常：主流仍正常完成并发出 done 帧。"""
+    redis = _FailingPublishRedis()
+    with caplog.at_level(logging.WARNING, logger="agent_base.entrypoints.server.sse"):
+        frames = await asyncio.wait_for(_collect(_stream_for(redis, "t-mirror-fail")), timeout=5.0)
+    events = _frames("".join(frames))
+    assert events[0]["event"] == "ping"
+    assert events[-1]["event"] == "done"
+    assert any(e["event"] == "delta" for e in events)
+    assert redis.attempts > 0
+    assert "事件镜像发布失败" in caplog.text
+
+
+async def test_sse_mirror_slow_publish_does_not_block_main_stream() -> None:
+    """(b) publish 卡住时主流事件照常送达完毕：事件路径不等待镜像发布。"""
+    redis = _GatedPublishRedis()
+    stream = _stream_for(redis, "t-mirror-slow")
+    frames: list[str] = []
+    finished = asyncio.Event()
+
+    async def consume() -> None:
+        async for frame in stream:
+            frames.append(frame)
+        finished.set()
+
+    consumer = asyncio.create_task(consume())
+    try:
+        # 镜像消费者已开始 publish 并卡在闸门上。
+        await asyncio.wait_for(redis.started.wait(), timeout=5.0)
+        # 若事件路径内联等待 publish，这里永远等不到 finished。
+        await asyncio.wait_for(finished.wait(), timeout=5.0)
+        # 主流消费完所有事件时，慢 publish 一次都还没完成。
+        assert redis.published == []
+        assert not redis.release.is_set()
+    finally:
+        redis.release.set()
+        await asyncio.wait_for(consumer, timeout=5.0)
+    events = _frames("".join(frames))
+    assert events[0]["event"] == "ping"
+    assert events[-1]["event"] == "done"
+
+
+async def test_sse_mirror_preserves_emit_order_under_slow_publish() -> None:
+    """(c) 单消费者保序：慢 publish 下镜像仍按事件发出顺序 FIFO 发布。"""
+    redis = _GatedPublishRedis()
+    channel = sse_channel("t-mirror-order")
+    mirror = _SseMirror(redis, channel)
+    task = mirror.start()
+    events = [
+        DeltaEvent(content="a"),
+        DeltaEvent(content="b"),
+        DoneEvent(thread_id="t-mirror-order"),
+    ]
+    try:
+        local: asyncio.Queue[Any] = asyncio.Queue()
+        for event in events:
+            await _emit(local, event, mirror)
+        # 第一条 publish 被闸住时后续事件已排队；放行后仍按 FIFO 逐条发布。
+        await asyncio.wait_for(redis.started.wait(), timeout=5.0)
+        redis.release.set()
+        await _wait_until(lambda: len(redis.published) == len(events))
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert [ch for ch, _ in redis.published] == [channel] * len(events)
+    assert [decode_event(payload) for _, payload in redis.published] == events
+
+
+async def test_sse_mirror_queue_full_drops_and_counts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """(d) 镜像队列有界：满时 put_nowait 丢弃并计数，不阻塞、不抛异常。"""
+
+    class _RecordingRedis(FakeRedisService):
+        def __init__(self) -> None:
+            super().__init__()
+            self.published: list[str] = []
+
+        async def publish(self, channel: str, message: str) -> int:
+            self.published.append(message)
+            return 0
+
+    redis = _RecordingRedis()
+    mirror = _SseMirror(redis, sse_channel("t-mirror-drop"), maxsize=2)
+    with caplog.at_level(logging.WARNING, logger="agent_base.entrypoints.server.sse"):
+        for i in range(5):
+            mirror.submit(f'{{"n":{i}}}')
+    assert mirror.dropped == 3
+    assert "镜像队列已满" in caplog.text
+    task = mirror.start()
+    try:
+        await _wait_until(lambda: len(redis.published) == 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert redis.published == ['{"n":0}', '{"n":1}']

@@ -4,6 +4,10 @@
 - 日期：2026-11-02
 - 注记：成本计数器（原决策 4）已随成本治理模块整体下线而移除（见
   CHANGELOG Unreleased 的 Removed 节），本 ADR 其余内容不变。
+- 注记（2026-12-26，性能优化 B4）：决策 6 的 SSE 镜像发布不再在事件路径上
+  内联等待 `PUBLISH`——每流一个有界镜像队列 + 单消费者协程按事件发出顺序
+  逐条发布（队列满丢弃并计数、发布异常只记 warning，主流不被 Redis 往返
+  阻塞）；Pub/Sub at-most-once / best-effort 语义不变。
 - 相关：ADR-007 进程内调度器（否决过消息队列——本 ADR 回应其边界）、
   `docs/deployment.md` §4（单进程口径表与部署要点，本 ADR 兑现其中
   nonce 防重放与 SSE 镜像两项）、ADR-004 记忆精排（memory 包依赖收敛的

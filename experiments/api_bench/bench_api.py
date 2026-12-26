@@ -47,7 +47,20 @@ os.environ["CHECKPOINTER_BACKEND"] = "mysql"
 for _key, _default in (("HOST", "127.0.0.1"), ("PORT", "3306"), ("USER", "root"), ("PASSWORD", "")):
     os.environ.setdefault(f"CHECKPOINTER_MYSQL_{_key}", _default)
 os.environ["CHECKPOINTER_MYSQL_DATABASE"] = _BENCH_DATABASE
-os.environ["REDIS_ENABLED"] = "false"
+# BENCH_REDIS=1：开启 Redis 共享状态层（SSE 事件镜像、nonce、锁……），
+# 测"含镜像发布"的形态（perf B4）。键前缀换成 bench 专属，不污染真实
+# 键空间；连接串取环境 REDIS_URL（默认本机）。
+_REDIS_ON = os.environ.get("BENCH_REDIS", "").strip().lower() in ("1", "true", "yes")
+# BENCH_STREAM_TOKENS=N（>0）：模型逐 token 流式输出 N 个分块——每次调用
+# 仍是同一条回复，但一轮 SSE 流上有 N 个 delta 事件（真实 LLM 的形态）。
+# 默认 0 = 每轮一个分块（与既有基线同口径）。SSE 镜像发布的开销与事件数
+# 成正比，要量它必须用流式形态（perf B4）。
+_STREAM_TOKENS = max(0, int(os.environ.get("BENCH_STREAM_TOKENS", "0") or 0))
+if _REDIS_ON:
+    os.environ["REDIS_ENABLED"] = "true"
+    os.environ["REDIS_KEY_PREFIX"] = "agent-base-bench:"
+else:
+    os.environ["REDIS_ENABLED"] = "false"
 os.environ["LOG_QUEUE_ENABLED"] = "false"
 os.environ["SCHEDULER_ENABLED"] = "false"
 
@@ -55,7 +68,8 @@ sys.path.insert(0, str(_REPO_ROOT / "src"))
 sys.path.insert(0, str(_REPO_ROOT / "tests"))
 
 import httpx  # noqa: E402
-from langchain_core.messages import AIMessage  # noqa: E402
+from langchain_core.messages import AIMessage, AIMessageChunk  # noqa: E402
+from langchain_core.outputs import ChatGenerationChunk  # noqa: E402
 
 from agent_base.core.bootstrap import AgentRuntime  # noqa: E402
 from agent_base.core.config import Settings  # noqa: E402
@@ -115,10 +129,24 @@ def mysql_version() -> str:
 
 
 class EndlessChatModel(ScriptedChatModel):
-    """永不耗尽的脚本化模型：每次调用返回固定短回复（零网络）。"""
+    """永不耗尽的脚本化模型：每次调用返回固定短回复（零网络）。
+
+    ``BENCH_STREAM_TOKENS=N`` 时同一轮对话改为逐 token 流式输出 N 个分块
+    （见 ``_STREAM_TOKENS``）。
+    """
 
     def _next(self) -> AIMessage:
         return AIMessage(content="好的，这是一条基准回复。")
+
+    async def _astream(
+        self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any
+    ) -> Any:
+        self._received.append(list(messages))
+        if _STREAM_TOKENS > 0:
+            for _ in range(_STREAM_TOKENS):
+                yield ChatGenerationChunk(message=AIMessageChunk(content="好"))
+            return
+        yield ChatGenerationChunk(message=AIMessageChunk(content=str(self._next().content)))
 
 
 async def _build_runtime() -> AgentRuntime:
@@ -126,6 +154,11 @@ async def _build_runtime() -> AgentRuntime:
     checkpointer = await build_checkpointer(settings)
     core_store = await build_core_store(settings)
     file_store = await build_uploaded_file_store(settings)
+    redis_service = None
+    if settings.redis.enabled:
+        from agent_base.extensions.redissvc import RedisService
+
+        redis_service = await RedisService.create(settings.redis)
     return AgentRuntime(
         settings=settings,
         llm=EndlessChatModel([]),
@@ -135,6 +168,7 @@ async def _build_runtime() -> AgentRuntime:
         thread_index=core_store,
         plan_store=core_store,
         file_store=file_store,
+        redis=redis_service,
     )
 
 
@@ -445,10 +479,14 @@ async def _bench(args: argparse.Namespace, version: str, rt: AgentRuntime) -> No
                 "iters": args.iters_sql,
             },
             {
-                "name": "GET /threads/{tid}/events（SSE 重放）",
+                "name": "GET /threads/{tid}/events（SSE 重放，首帧）",
                 "method": "GET",
                 "url": f"/v1/agents/chat/threads/{tid}/events",
                 "stream": True,
+                # Redis 开启时这是一条永不终止的观察流，而 httpx 的
+                # ASGITransport 不支持流式（它把应用跑到结束、把响应体
+                # 攒齐再返回）——在它上面永远等不到返回，只能跳过。
+                "skip_when_redis": True,
                 "iters": args.iters_sql,
             },
             {
@@ -518,6 +556,9 @@ async def _bench(args: argparse.Namespace, version: str, rt: AgentRuntime) -> No
         bench = Bench(client)
         results = []
         for spec in specs:
+            if spec.get("skip_when_redis") and _REDIS_ON:
+                print(f"skipped (ASGITransport 不支持流式): {spec['name']}")
+                continue
             if "pool" in spec:
                 pool: list[str] = spec.pop("pool")
 
@@ -634,6 +675,8 @@ async def _bench(args: argparse.Namespace, version: str, rt: AgentRuntime) -> No
             "generated_at": time.time(),
             "mysql_version": version,
             "schema": args.schema,
+            "redis": _REDIS_ON,
+            "stream_tokens": _STREAM_TOKENS,
             "results": results,
         }
         out_path = args.out or str(Path(__file__).parent / f"results-{args.tag}.json")
@@ -651,7 +694,10 @@ async def _bench(args: argparse.Namespace, version: str, rt: AgentRuntime) -> No
             for r in results
         )
         # 元数据以 HTML 注释落在表格前：渲染不可见，又与数字同行同文件。
-        meta = f"<!-- mysql={version} schema={args.schema} tag={args.tag} -->\n"
+        meta = (
+            f"<!-- mysql={version} schema={args.schema} redis={_REDIS_ON} "
+            f"stream_tokens={_STREAM_TOKENS} tag={args.tag} -->\n"
+        )
         report = meta + header + rows
         Path(out_path).with_suffix(".md").write_text(report, encoding="utf-8")
         print(meta.strip())
