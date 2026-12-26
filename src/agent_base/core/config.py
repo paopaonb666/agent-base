@@ -112,6 +112,14 @@ def _parse_csv_or_json_list(value: object, field_name: str) -> object:
     return value
 
 
+def _validate_path_prefixes(value: list[str], field_name: str) -> list[str]:
+    """路径前缀列表校验：每项必须以 ``/`` 开头（限流 / 幂等共用）。"""
+    invalid = [prefix for prefix in value if not prefix.startswith("/")]
+    if invalid:
+        raise ValueError(f"{field_name} entries must start with '/': {invalid}")
+    return value
+
+
 def _parse_int_list(value: object, field_name: str) -> object:
     """把整数列表字段从逗号字符串 / JSON 数组 / 序列解析出来。
 
@@ -360,12 +368,44 @@ class RateLimitSettings(BaseModel):
     @field_validator("protected_prefixes")
     @classmethod
     def _validate_prefixes(cls, value: list[str]) -> list[str]:
-        invalid = [prefix for prefix in value if not prefix.startswith("/")]
-        if invalid:
-            raise ValueError(
-                f"RATE_LIMIT_PROTECTED_PREFIXES entries must start with '/': {invalid}"
-            )
+        return _validate_path_prefixes(value, "RATE_LIMIT_PROTECTED_PREFIXES")
+
+
+class IdempotencySettings(BaseModel):
+    """幂等键配置节：env 前缀 ``IDEMPOTENCY_``（WP1，默认关闭）。
+
+    默认关闭（``IDEMPOTENCY_ENABLED=false``）：关闭时不读 ``Idempotency-Key``
+    头、不产生 Redis 往返。开启后对受保护路径的请求按 ``Idempotency-Key``
+    做 ``SET NX EX`` 占位（值 = 请求指纹），重复键返回 409 或等待结果指针；
+    完成后写结果指针（短 TTL）。开启即纳入测试矩阵与部署文档。
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", validate_default=True)
+
+    enabled: bool = False
+    # 幂等键占位与结果指针的 TTL（秒）。
+    ttl_seconds: int = 300
+    # 受保护的路径前缀（默认覆盖 /v1/agents/ 下的 invoke/continue/resume）。
+    protected_prefixes: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["/v1/agents/"]
+    )
+
+    @field_validator("ttl_seconds")
+    @classmethod
+    def _validate_positive_int(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError(f"IDEMPOTENCY_TTL_SECONDS must be >= 1, got {value}")
         return value
+
+    @field_validator("protected_prefixes", mode="before")
+    @classmethod
+    def _parse_prefixes(cls, value: object) -> object:
+        return _parse_csv_or_json_list(value, "IDEMPOTENCY_PROTECTED_PREFIXES")
+
+    @field_validator("protected_prefixes")
+    @classmethod
+    def _validate_prefixes(cls, value: list[str]) -> list[str]:
+        return _validate_path_prefixes(value, "IDEMPOTENCY_PROTECTED_PREFIXES")
 
 
 # 基座知道如何装配的日志外送队列后端（ADR-015）。
@@ -658,8 +698,12 @@ class RetentionSettings(BaseModel):
     max_idle_days: int = 90
     # 单次运行最多处理的线程数：分批推进，避免一次占锁过久。
     batch_size: int = 50
+    # 审计/版本表保留期（WP2 条目 19）：默认关闭 + 默认 dry_run，按天清理
+    # tool_call_records / memory_ops / memory_versions。
+    audit_enabled: bool = False
+    audit_days: int = 90
 
-    @field_validator("max_idle_days", "batch_size")
+    @field_validator("max_idle_days", "batch_size", "audit_days")
     @classmethod
     def _validate_positive_int(cls, value: int, info: ValidationInfo) -> int:
         # 下限 1：0 天等于"一切即时过期"，等于把删除开关交给一个手滑值。
@@ -1472,6 +1516,7 @@ _SECTION_NAMES: frozenset[str] = frozenset(
         "checkpointer",
         "redis",
         "rate_limit",
+        "idempotency",
         "log_queue",
         "task_queue",
         "mysql_pool",
@@ -1600,6 +1645,7 @@ class Settings(BaseSettings):
     checkpointer: CheckpointerSettings = Field(default_factory=CheckpointerSettings)
     redis: RedisSettings = Field(default_factory=RedisSettings)
     rate_limit: RateLimitSettings = Field(default_factory=RateLimitSettings)
+    idempotency: IdempotencySettings = Field(default_factory=IdempotencySettings)
     log_queue: LogQueueSettings = Field(default_factory=LogQueueSettings)
     task_queue: TaskQueueSettings = Field(default_factory=TaskQueueSettings)
     mysql_pool: MysqlPoolSettings = Field(default_factory=MysqlPoolSettings)
@@ -1668,6 +1714,7 @@ class Settings(BaseSettings):
             "checkpointer_": "checkpointer",
             "redis_": "redis",
             "rate_limit_": "rate_limit",
+            "idempotency_": "idempotency",
             "log_queue_": "log_queue",
             "task_queue_": "task_queue",
             "mysql_pool_": "mysql_pool",
@@ -1782,6 +1829,8 @@ class Settings(BaseSettings):
             return getattr(self.redis, name[len("redis_") :])
         elif name.startswith("rate_limit_"):
             return getattr(self.rate_limit, name[len("rate_limit_") :])
+        elif name.startswith("idempotency_"):
+            return getattr(self.idempotency, name[len("idempotency_") :])
         elif name.startswith("task_queue_"):
             return getattr(self.task_queue, name[len("task_queue_") :])
         elif name.startswith("mysql_pool_"):

@@ -19,6 +19,10 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
     组件级覆盖（core / toollog / memory / filestore）。
   - `RATE_LIMIT_*`（`RateLimitSettings`）：`RATE_LIMIT_ENABLED=false` 默认
     关闭；每分钟令牌数、突发桶容量、`fail_open` 口径、受保护路径前缀。
+  - `IDEMPOTENCY_*`（`IdempotencySettings`）：`IDEMPOTENCY_ENABLED=false`
+    默认关闭；TTL 与受保护路径前缀。
+  - `RETENTION_AUDIT_ENABLED` / `RETENTION_AUDIT_DAYS`（`RetentionSettings`）：
+    审计/版本表保留期，默认关闭（WP2 条目 19 使用）。
   - `TASK_QUEUE_*`（`TaskQueueSettings`）：`TASK_QUEUE_ENABLED=false` 默认
     关闭；RabbitMQ 连接串 / vhost、tasks/events/dlx 交换机与四个任务队列、
     任务类型白名单、重试退避（默认 30/120/600 秒）、最大尝试次数、预取数、

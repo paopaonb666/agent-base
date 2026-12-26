@@ -19,9 +19,11 @@ import pytest
 from pydantic import ValidationError
 
 from agent_base.core.config import (
+    IdempotencySettings,
     LogQueueSettings,
     MysqlPoolSettings,
     RateLimitSettings,
+    RetentionSettings,
     Settings,
     SettingsError,
     TaskQueueSettings,
@@ -41,7 +43,9 @@ def test_middleware_sections_default_disabled() -> None:
     """默认关闭纪律：限流 / 任务队列默认 enabled=false；池配置不覆盖既有默认。"""
     s = _settings()
     assert s.rate_limit.enabled is False
+    assert s.idempotency.enabled is False
     assert s.task_queue.enabled is False
+    assert s.retention.audit_enabled is False
     assert s.mysql_pool.size == 0
     assert s.mysql_pool.min_size == 0
 
@@ -65,6 +69,19 @@ def test_rate_limit_defaults() -> None:
     assert rl.burst == 10
     assert rl.fail_open is True
     assert rl.protected_prefixes == ["/v1/agents/"]
+
+
+def test_idempotency_defaults() -> None:
+    idem = _settings().idempotency
+    assert idem.enabled is False
+    assert idem.ttl_seconds == 300
+    assert idem.protected_prefixes == ["/v1/agents/"]
+
+
+def test_retention_audit_defaults() -> None:
+    retention = _settings().retention
+    assert retention.audit_enabled is False
+    assert retention.audit_days == 90
 
 
 def test_task_queue_defaults() -> None:
@@ -128,6 +145,24 @@ def test_rate_limit_env_lift(monkeypatch: pytest.MonkeyPatch) -> None:
     assert rl.burst == 20
     assert rl.fail_open is False
     assert rl.protected_prefixes == ["/v1/agents/", "/v1/memory/"]
+
+
+def test_idempotency_env_lift(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("IDEMPOTENCY_ENABLED", "true")
+    monkeypatch.setenv("IDEMPOTENCY_TTL_SECONDS", "600")
+    monkeypatch.setenv("IDEMPOTENCY_PROTECTED_PREFIXES", "/v1/agents/chat/invoke")
+    idem = _settings().idempotency
+    assert idem.enabled is True
+    assert idem.ttl_seconds == 600
+    assert idem.protected_prefixes == ["/v1/agents/chat/invoke"]
+
+
+def test_retention_audit_env_lift(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RETENTION_AUDIT_ENABLED", "true")
+    monkeypatch.setenv("RETENTION_AUDIT_DAYS", "30")
+    retention = _settings().retention
+    assert retention.audit_enabled is True
+    assert retention.audit_days == 30
 
 
 def test_task_queue_env_lift(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,9 +248,15 @@ def test_new_sections_accept_section_kwargs_and_dotted_keys() -> None:
 
 
 def test_new_sections_legacy_flat_read_proxy() -> None:
-    s = _settings(task_queue_enabled=True, rate_limit_burst=5, mysql_pool_size=7)
+    s = _settings(
+        task_queue_enabled=True,
+        rate_limit_burst=5,
+        idempotency_enabled=True,
+        mysql_pool_size=7,
+    )
     assert s.task_queue_enabled is True
     assert s.rate_limit_burst == 5
+    assert s.idempotency_enabled is True
     assert s.mysql_pool_size == 7
 
 
@@ -247,6 +288,9 @@ def test_mysql_pool_validation_rejects(kwargs: dict[str, Any]) -> None:
         {"rate_limit": {"requests_per_minute": 0}},
         {"rate_limit": {"burst": 0}},
         {"rate_limit": {"protected_prefixes": ["v1/agents"]}},
+        {"idempotency": {"ttl_seconds": 0}},
+        {"idempotency": {"protected_prefixes": ["v1/agents"]}},
+        {"retention": {"audit_days": 0}},
     ],
 )
 def test_rate_limit_validation_rejects(kwargs: dict[str, Any]) -> None:
@@ -306,6 +350,7 @@ def test_task_queue_invalid_url_does_not_echo_password() -> None:
     [
         ("MYSQL_POOL_", MysqlPoolSettings, {"min_size": "MIN"}),
         ("RATE_LIMIT_", RateLimitSettings, {}),
+        ("IDEMPOTENCY_", IdempotencySettings, {}),
         ("TASK_QUEUE_", TaskQueueSettings, {}),
     ],
 )
@@ -324,8 +369,18 @@ def test_env_example_new_features_default_disabled() -> None:
     text = Path(".env.example").read_text(encoding="utf-8")
     defaults = {m.group(1): m.group(2) for m in re.finditer(r"(?m)^([A-Z_]+)=(.*)$", text)}
     assert defaults["RATE_LIMIT_ENABLED"] == "false"
+    assert defaults["IDEMPOTENCY_ENABLED"] == "false"
     assert defaults["TASK_QUEUE_ENABLED"] == "false"
+    assert defaults["RETENTION_AUDIT_ENABLED"] == "false"
     assert defaults["MYSQL_POOL_SIZE"] == "0"
+
+
+def test_retention_settings_audit_defaults_and_validation() -> None:
+    section = RetentionSettings()
+    assert section.audit_enabled is False
+    assert section.audit_days == 90
+    with pytest.raises(ValidationError, match="RETENTION_AUDIT_DAYS"):
+        RetentionSettings(audit_days=0)
 
 
 # ── production 占位密码校验（与 LOG_QUEUE 同口径） ────────────────────
