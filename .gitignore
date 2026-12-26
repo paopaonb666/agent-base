@@ -83,3 +83,8 @@ Thumbs.db
 # 本地工具产物（安全扫描 hook 状态 / 文档抓取草稿）
 .mimosa/
 .qqdoc_extract/
+
+# Cosmic Ray 变异测试本地产物（会话库与配置）及临时 diff
+cosmic-ray.*.session.sqlite
+cr-config-*.toml
+diff_llm.txt
