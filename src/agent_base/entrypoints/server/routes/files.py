@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from typing import Any, cast
 from urllib.parse import quote
@@ -32,9 +33,39 @@ from agent_base.tools.parsing import DocumentParseError, parse_document
 
 router = APIRouter(prefix="/v1", tags=["files"])
 
+logger = logging.getLogger(__name__)
+
 # 上传读取的分块大小：流式读取 + 边读边判大小（M5），声明的上限
 # 真正挡住内存/磁盘压力，而不是"先全量读入再判"。
 _UPLOAD_CHUNK_BYTES = 1 << 20
+
+
+def _task_queue_supports(rt: Any, task_type: str) -> bool:
+    task_queue = getattr(rt, "task_queue", None)
+    if task_queue is None:
+        return False
+    supports = getattr(task_queue, "supports", None)
+    return True if supports is None else bool(supports(task_type))
+
+
+async def _enqueue_task(rt: Any, task_type: str, payload: dict[str, Any]) -> bool:
+    """尝试把任务入队（ADR-017）；未启用或失败返回 False 由调用方回退。"""
+    task_queue = getattr(rt, "task_queue", None)
+    if task_queue is None or not _task_queue_supports(rt, task_type):
+        return False
+    try:
+        await task_queue.publish(task_type, payload)
+        return True
+    except Exception:
+        logger.warning("taskqueue: %s 入队失败，回退进程内执行", task_type, exc_info=True)
+        return False
+
+
+async def _schedule_purge(rt: Any) -> None:
+    if await _enqueue_task(rt, "retention", {"action": "purge_orphans"}):
+        return
+    if rt.file_store is not None:
+        spawn_background(rt.file_store.purge_orphans(), name="purge-orphans")
 
 
 async def _owned_file(
@@ -125,7 +156,7 @@ async def upload_file(
             user_id=user_id,
         )
         await file_store.save(info)
-        spawn_background(file_store.purge_orphans(), name="purge-orphans")
+        await _schedule_purge(rt)
         return info.meta()
     try:
         # 解析移出事件循环（perf B1）：parse_document 是同步纯 CPU 函数
@@ -158,18 +189,30 @@ async def upload_file(
     memory = memory_or_none(rt)
     # 知识库摄取（M6e）：文档文本切块 + 向量化入 doc_chunks（用户级
     # 知识资产，独立于线程存活）。fire-and-forget，失败不影响上传。
+    # ADR-017：开启任务队列时只发引用（worker 回查文件文本），否则进程内。
     if memory is not None and info.extracted_text.strip():
-        spawn_background(
-            memory.ingest_document(
-                file_id=info.file_id,
-                user_id=user_id,
-                agent_id=module,
-                text=info.extracted_text,
-            ),
-            name="memory-ingest",
+        enqueued = await _enqueue_task(
+            rt,
+            "ingest",
+            {
+                "file_id": info.file_id,
+                "user_id": user_id,
+                "agent_id": module,
+                "thread_id": "",
+            },
         )
+        if not enqueued:
+            spawn_background(
+                memory.ingest_document(
+                    file_id=info.file_id,
+                    user_id=user_id,
+                    agent_id=module,
+                    text=info.extracted_text,
+                ),
+                name="memory-ingest",
+            )
     # 机会式清理 24h 未绑定的孤儿附件（fire-and-forget）。
-    spawn_background(file_store.purge_orphans(), name="purge-orphans")
+    await _schedule_purge(rt)
     return info.meta()
 
 
@@ -198,7 +241,7 @@ async def revoke_file(
     chunks_removed = 0
     if memory is not None:
         chunks_removed = await memory.revoke_document(file_id=file_id, user_id=user_id)
-    spawn_background(rt.file_store.purge_orphans(), name="purge-orphans")
+    await _schedule_purge(rt)
     return {"deleted": deleted, "chunks_removed": chunks_removed}
 
 

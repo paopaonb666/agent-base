@@ -936,3 +936,33 @@ def test_fake_pika_matches_real_pika_shape() -> None:
     assert properties.delivery_mode == 2
     assert isinstance(pika.spec.Basic.Nack, type)
     assert isinstance(pika.spec.Basic.Ack, type)
+
+
+# ── WP3：消息属性与队列深度指标 ──────────────────────────────────────────
+
+
+def test_publisher_sets_timestamp_and_headers_from_json(broker: FakeAmqpBroker) -> None:
+    publisher = _connected(broker)
+    publisher.publish(
+        [
+            json.dumps({"request_id": "rid-1", "trace_id": "tr-1", "message": "m"}),
+            "not-json",
+        ]
+    )
+    first, second = (props for _, _, _, props in broker.published)
+    assert isinstance(first.timestamp, int)
+    assert first.headers == {"request_id": "rid-1", "trace_id": "tr-1"}
+    assert second.headers is None
+    publisher.close()
+
+
+def test_publisher_queue_depth_and_forwarder_metric(broker: FakeAmqpBroker) -> None:
+    broker.queue_depths["agent-base.logs.app"] = (5, 1)
+    publisher = _connected(broker)
+    assert publisher.queue_depth() == 5
+    forwarder = LogQueueForwarder(LogQueueSettings(enabled=True), publisher, start_thread=False)
+    forwarder._healthy = True
+    assert "log_queue_ready 5\n" in forwarder.render_metrics()
+    publisher.close()
+    with pytest.raises(LogQueueError, match="not connected"):
+        RabbitMqPublisher(LogQueueSettings(enabled=True)).queue_depth()

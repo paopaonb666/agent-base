@@ -472,6 +472,9 @@ class LogQueueSettings(BaseModel):
     flush_interval_seconds: float = 0.5
     reconnect_max_seconds: float = 30.0
     drain_timeout_seconds: float = 5.0
+    # 日志文件保留天数（WP3 条目 73）：0 = 关闭（默认）；>0 时清理早于
+    # 该天数的 agent-base-YYYYMMDD.jsonl。
+    retention_days: int = 0
 
     @property
     def effective_password(self) -> str:
@@ -536,6 +539,13 @@ class LogQueueSettings(BaseModel):
         # inf / nan 一并拒绝：外送线程的等待与排空被配成"永不超时"等于关停卡死。
         if value <= 0 or not math.isfinite(value):
             raise ValueError(f"{name} must be finite and > 0")
+        return value
+
+    @field_validator("retention_days")
+    @classmethod
+    def _validate_retention_days(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError(f"LOG_QUEUE_RETENTION_DAYS must be >= 0, got {value}")
         return value
 
 

@@ -41,6 +41,7 @@ from agent_base.extensions.events import (
     encode_sse,
 )
 from agent_base.extensions.metrics import LOCK_METRICS, SERVER_METRICS
+from agent_base.extensions.observability import get_request_id
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.extensions.redissvc import RedisService
@@ -382,6 +383,11 @@ def _decode_interrupt_event(interrupts: Any, user_thread_id: str) -> ApprovalReq
     return None
 
 
+def _task_queue_supports(task_queue: Any, task_type: str) -> bool:
+    supports = getattr(task_queue, "supports", None)
+    return True if supports is None else bool(supports(task_type))
+
+
 def _build_capture_hook(
     runtime_memory: MemoryServicePort | None,
     module: str,
@@ -393,6 +399,7 @@ def _build_capture_hook(
     full_thread_id: str = "",
     turn_node_id: str | None = None,
     redis: Any = None,
+    task_queue: Any = None,
 ) -> Coroutine[Any, Any, None] | None:
     """构造轮次完成后的回调（M6c + ADR-013）；两条管线都不可用时 None。
 
@@ -446,10 +453,27 @@ def _build_capture_hook(
                     logger.warning("tree: 会话树写锁等待超时，本轮回写自弃（下轮物化自愈）")
                     leaf_node_id = turn_node_id
             if memory is not None and memory_ready:
+                full_tid = str(ThreadId(module=module, raw=user_thread_id))
+                if task_queue is not None and _task_queue_supports(task_queue, "memory_capture"):
+                    try:
+                        await task_queue.publish(
+                            "memory_capture",
+                            {
+                                "user_id": user_id,
+                                "agent_id": module,
+                                "thread_id": full_tid,
+                                "turn_node_id": leaf_node_id,
+                                "covered": covered,
+                            },
+                            headers={"request_id": get_request_id()},
+                        )
+                        return
+                    except Exception:
+                        logger.warning("memory: capture 入队失败，回退进程内执行", exc_info=True)
                 await memory.capture_turn(
                     user_id=user_id,
                     agent_id=module,
-                    thread_id=str(ThreadId(module=module, raw=user_thread_id)),
+                    thread_id=full_tid,
                     messages=messages,
                     summary_node=leaf_node_id,
                     prior_summary_nodes=prior_nodes,

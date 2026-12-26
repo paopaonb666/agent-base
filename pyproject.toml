@@ -98,6 +98,8 @@ Documentation = "https://github.com/paopaonb666/agent-base/tree/main/docs"
 agent-base = "agent_base.entrypoints.cli:main"
 # 日志外送队列（ADR-015）的独立消费程序：从 RabbitMQ 取日志写 JSONL。
 agent-base-log-consumer = "agent_base.entrypoints.logconsumer:main"
+# 异步任务队列（ADR-017，WP3）的 worker 进程入口：消费 tasks.* 队列。
+agent-base-worker = "agent_base.entrypoints.worker:main"
 
 [project.optional-dependencies]
 # 网络搜索扩展（DuckDuckGo 引擎）。未安装时 web_search 的 DDG 引擎

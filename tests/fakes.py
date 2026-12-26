@@ -716,6 +716,13 @@ class _FakeFrame:
         self.method = method
 
 
+class _FakeDeclareOk:
+    """``queue_declare`` 返回值替身：带 message_count / consumer_count。"""
+
+    def __init__(self, message_count: int = 0, consumer_count: int = 0) -> None:
+        self.method = SimpleNamespace(message_count=message_count, consumer_count=consumer_count)
+
+
 class FakePlainCredentials:
     def __init__(self, username: str, password: str) -> None:
         self.username = username
@@ -773,6 +780,8 @@ class FakeAmqpBroker:
         self.close_error: Exception | None = None
         self.nack_next = False
         self.withhold_confirm = False
+        # 队列名 → (ready, consumers)：passive declare 返回的深度（WP3 指标测试）。
+        self.queue_depths: dict[str, tuple[int, int]] = {}
         # 队列名 → 消费回调（由 FakePikaChannel.basic_consume 登记）。
         self._consumers: dict[str, Callable[..., None]] = {}
 
@@ -826,12 +835,19 @@ class FakePikaChannel:
         auto_delete: bool = False,
         arguments: Any = None,
         timeout: Any = None,
-    ) -> None:
+    ) -> Any:
         if self.broker.declare_error is not None:
             raise self.broker.declare_error
-        self.declared_queues.append((queue, {"durable": durable}))
-        self.broker.queues[queue] = {"durable": durable}
+        if passive:
+            ready, consumers = self.broker.queue_depths.get(queue, (0, 0))
+            return _FakeDeclareOk(ready, consumers)
+        record: dict[str, Any] = {"durable": durable}
+        if arguments is not None:
+            record["arguments"] = arguments
+        self.declared_queues.append((queue, record))
+        self.broker.queues[queue] = record
         self.broker.backlog.setdefault(queue, [])
+        return _FakeDeclareOk(0, 0)
 
     def queue_bind(
         self,

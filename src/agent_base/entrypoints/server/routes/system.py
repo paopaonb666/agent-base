@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -126,6 +128,14 @@ async def health(request: Request) -> dict[str, Any]:
     # 一次连接/发布失败 → error → degraded。队列不可达不阻塞请求，HTTP 仍 200。
     if rt.log_queue is not None:
         components["log_queue"] = rt.log_queue.health()
+    # 任务队列/事件总线（ADR-017）：启用时探活（连接 + 队列 passive declare）；
+    # 不可达报 error → degraded，但不阻塞请求。
+    if rt.task_queue is not None:
+        try:
+            await asyncio.wait_for(rt.task_queue.ping(), timeout=1.0)
+            components["rabbitmq"] = "ok"
+        except Exception:
+            components["rabbitmq"] = "error"
     # 事件触发器（ADR-007）：启用时出现；任务连续失败 → degraded。
     scheduler = getattr(request.app.state, "scheduler", None)
     if scheduler is not None:
@@ -156,4 +166,9 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
     # 日志外送队列（ADR-015）：启用时追加四行无 label 计数。
     if rt.log_queue is not None:
         body += rt.log_queue.render_metrics()
+    # 任务队列深度（ADR-017，WP3 条目 64）：启用时刷新并追加 rabbitmq_queue_*。
+    if rt.task_queue is not None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(rt.task_queue.refresh_depths(), timeout=1.0)
+        body += rt.task_queue.render_metrics()
     return PlainTextResponse(body, media_type="text/plain; version=0.0.4; charset=utf-8")

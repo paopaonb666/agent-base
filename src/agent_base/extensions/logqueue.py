@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import queue
@@ -284,12 +285,17 @@ class LogQueueForwarder:
     def render_metrics(self) -> str:
         """Prometheus 文本（不带 label，风格同 extensions/metrics.py）。"""
         stats = self.stats()
-        return (
+        body = (
             f"log_queue_published_total {stats.published}\n"
             f"log_queue_dropped_total {stats.dropped}\n"
             f"log_queue_publish_failures_total {stats.failures}\n"
             f"log_queue_pending {stats.pending}\n"
         )
+        depth_fn = getattr(self._publisher, "queue_depth", None)
+        if depth_fn is not None and self.health() == "ok":
+            with contextlib.suppress(Exception):
+                body += f"log_queue_ready {int(depth_fn())}\n"
+        return body
 
     # -- 生命周期 ------------------------------------------------------------
 
@@ -540,11 +546,23 @@ class RabbitMqPublisher:
             raise LogQueueError("log-queue: publisher is not connected")
         pika = self._pika
         for line in messages:
+            headers: dict[str, str] = {}
+            with contextlib.suppress(ValueError, TypeError):
+                payload = json.loads(line)
+                if isinstance(payload, dict):
+                    rid = payload.get("request_id")
+                    if isinstance(rid, str) and rid and rid != "-":
+                        headers["request_id"] = rid
+                    trace = payload.get("trace_id")
+                    if isinstance(trace, str) and trace:
+                        headers["trace_id"] = trace
             properties = pika.BasicProperties(
                 delivery_mode=2,  # 持久化
                 content_type="application/json",
                 app_id="agent-base",
                 message_id=uuid.uuid4().hex,
+                timestamp=int(time.time()),
+                headers=headers or None,
             )
             channel.basic_publish(self._settings.exchange, ROUTING_KEY, line, properties=properties)
             try:
@@ -564,6 +582,15 @@ class RabbitMqPublisher:
         """
         if self._conn is None or not self._conn.is_open:
             raise ConnectionError("log-queue: connection to broker is closed")
+
+    def queue_depth(self) -> int:
+        """查询日志队列 Ready 数（passive declare；WP3 条目 74）。"""
+        channel = self._channel
+        if channel is None:
+            raise LogQueueError("log-queue: publisher is not connected")
+        frame = channel.queue_declare(self._settings.queue, passive=True, timeout=1.0)
+        method = getattr(frame, "method", frame)
+        return int(getattr(method, "message_count", 0) or 0)
 
     def close(self) -> None:
         """关闭信道和连接；幂等，不抛。"""

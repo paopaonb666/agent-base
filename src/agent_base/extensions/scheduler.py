@@ -754,8 +754,32 @@ class Scheduler:
 
     async def _execute(self, state: _JobState) -> None:
         job = state.job
-        runner = JOB_RUNNERS[job.type]
         state.last_run_at = time.time()
+        task_queue = getattr(self._rt, "task_queue", None)
+        if task_queue is not None:
+            task_type = (
+                "retention" if job.type in ("thread_retention", "audit_retention") else "scheduler"
+            )
+            supports = getattr(task_queue, "supports", None)
+            if supports is None or supports(task_type):
+                payload: dict[str, Any] = (
+                    {"action": job.type, "params": job.params}
+                    if task_type == "retention"
+                    else {"job_name": job.name, "job_type": job.type, "params": job.params}
+                )
+                try:
+                    await task_queue.publish(task_type, payload)
+                except Exception:
+                    logger.warning(
+                        "scheduler: 任务 %s 入队失败，回退进程内执行", job.name, exc_info=True
+                    )
+                else:
+                    state.consecutive_failures = 0
+                    state.last_outcome = "ok"
+                    state.last_error = ""
+                    logger.info("scheduler: 任务 %s 已入队（%s）", job.name, task_type)
+                    return
+        runner = JOB_RUNNERS[job.type]
         try:
             result = await runner(self._rt, job.params)
         except Exception as exc:

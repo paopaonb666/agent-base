@@ -340,6 +340,102 @@ mysql -h 127.0.0.1 -u root -p agent_base_restore -e \
 历史线程；⑤ 记录 RTO（恢复耗时）与备份文件保留策略。升级前必须先做一次
 备份（见「升级」）。
 
+## 4g. 异步任务队列与 worker（ADR-017，WP3，默认关闭）
+
+RabbitMQ 在日志外送之外新增**任务队列 + 领域事件总线**定位。默认关闭
+（`TASK_QUEUE_ENABLED=false`）：不导入 pika、不连 broker，capture / ingest /
+scheduler / retention 全部保留进程内 `spawn_background` 回退。开启后按
+`TASK_QUEUE_TASK_TYPES`（默认四类全开）选择走队列的任务类型，未列出的类型
+仍走进程内。
+
+| 环节 | 组件 | 说明 |
+| --- | --- | --- |
+| 发布 | `extensions/taskqueue.py` | `TaskQueuePublisher`：持久化消息 + publisher confirm；payload 经 `sanitize_task_payload` 脱敏/截断，上限 16 KB |
+| 拓扑 | RabbitMQ 4.x | `agent-base.tasks`（direct）→ `tasks.memory_capture` / `tasks.ingest` / `tasks.scheduler` / `tasks.retention`；`agent-base.dlx` → `dlq.<task_type>`；`retry.<task_type>.<delay>s`（TTL + DLX 回主交换机）；`agent-base.events`（topic） |
+| 消费 | `agent-base-worker` | 独立进程：取消息 → `task_idempotency` 占位 → 执行（超时）→ ack / 重试 / 死信 |
+
+启用步骤：
+
+1. 起 RabbitMQ（compose 的 `logqueue` 服务，或本机 `docker run` 见 §4c）。
+2. 装 extra：`pip install -e ".[logqueue]"`（worker 与日志外送共用 pika）。
+3. `.env` 设 `TASK_QUEUE_ENABLED=true`（可选 `TASK_QUEUE_TASK_TYPES` 灰度）。
+4. 启动 worker：`agent-base-worker`（参数：`--once N` 有界运行、`--queues`
+   逗号分隔队列名或 task type）。compose 下：
+   ```bash
+   docker compose --profile worker up -d --build
+   ```
+   `worker` 服务默认不随 `docker compose up` 启动（任务队列默认关闭，worker
+   在 `TASK_QUEUE_ENABLED=false` 时会直接退出）；profile 启用后 worker 强制
+   `TASK_QUEUE_ENABLED=true`，并等待 MySQL / Redis / RabbitMQ 健康。
+5. 验证：`/health` 出现 `components["rabbitmq"]`；`/metrics` 出现
+   `rabbitmq_queue_ready{queue=...}` / `rabbitmq_queue_consumers{queue=...}`；
+   管理界面 http://localhost:15672 查看队列与 DLQ。
+
+运行语义：
+
+- **至少一次 + 幂等**：发布端等 publisher confirm；消费端成功 ack，失败按
+  `TASK_QUEUE_RETRY_DELAYS_SECONDS`（默认 30/120/600 秒）投递到 TTL 重试
+  队列，超过 `TASK_QUEUE_MAX_ATTEMPTS`（默认 3）用 `nack(requeue=False)` 经
+  DLX 进 `dlq.<task_type>`。消费前用 `message_id` 在 `task_idempotency` 表
+  占位，已完成直接 ack，失败释放占位。
+- **超时**：单任务 `TASK_QUEUE_TASK_TIMEOUT_SECONDS`（默认 300 秒），超时按
+  失败处理（重试/死信）。
+- **优雅停机**：SIGINT/SIGTERM 置停止事件，当前消息处理完后退出；未 ack
+  消息由 broker 重投。断线按指数退避重连（上限
+  `TASK_QUEUE_RECONNECT_MAX_SECONDS`，默认 30 秒）。
+- **调度器**：触发仍在 API 进程内（ADR-007 修订）；`Scheduler._execute` 在
+  队列支持时把 `thread_retention` / `audit_retention` 发 `retention` 队列，
+  其他任务发 `scheduler` 队列；worker 侧仍用 Redis 全局锁
+  `lock:scheduler:<job>` 去重；入队失败回退进程内执行。
+- **发布失败回退**：capture / ingest / scheduler / retention 入队失败时回退
+  进程内 `spawn_background`，不阻塞请求；`/health` 的 `rabbitmq` 报 `error`。
+- **消息只带引用**：payload 只放 `user_id` / `agent_id` / `thread_id` /
+  `turn_node_id` / `file_id` 等；worker 回查 checkpointer / filestore / MySQL
+  重建输入。敏感键（password/secret/token/api_key 等）在发布前剥离。
+
+**积压告警（条目 65）**：建议阈值——主队列 `Ready > 1000` 持续 5 分钟，或
+`dlq.*` 出现任意消息（>0）立即告警；`rabbitmq_queue_consumers{queue}` 为 0
+且 Ready 持续增长说明 worker 掉线。排查顺序：
+
+```bash
+# 管理 API（默认 guest 仅本机；生产用独立只读账号）
+curl -u agentbase:agentbase http://localhost:15672/api/queues/%2F | jq '.[] | {name, messages_ready, messages_unacknowledged, consumers}'
+# 容器内 CLI
+docker compose exec logqueue rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers
+# 查看死信（管理界面 Queues → dlq.* → Get messages；或重放前先导出）
+```
+
+`/metrics` 的 `rabbitmq_queue_ready` / `rabbitmq_queue_consumers` 可直接接
+Prometheus 告警规则（`rabbitmq_queue_ready{queue=~"tasks\\..*"} > 1000` 持续
+5m；`rabbitmq_queue_ready{queue=~"dlq\\..*"} > 0`）。DLQ 重放 API（条目 68）
+本轮未实现，重放需人工经管理界面/CLI 将消息重新发布到 `agent-base.tasks`
+对应 routing key，并先确认幂等表状态。
+
+**多环境 vhost/用户隔离（条目 71）**：dev / staging / prod 各自使用独立
+vhost 与用户，避免队列/交换机同名串环境。示例：
+
+```bash
+rabbitmqctl add_vhost agent-base-prod
+rabbitmqctl add_user agent_base_prod '***'
+rabbitmqctl set_permissions -p agent-base-prod agent_base_prod ".*" ".*" ".*"
+# 应用侧：TASK_QUEUE_VHOST=agent-base-prod（或 URL 内嵌 /agent-base-prod）
+#        LOG_QUEUE_VHOST=agent-base-prod
+```
+
+生产环境启用任务队列/日志外送时不得沿用占位密码（`ENV=production` 下启动
+失败）；`TASK_QUEUE_PASSWORD` / `LOG_QUEUE_PASSWORD` 优先于 URL 内嵌密码。
+
+**日志消费程序（条目 58/73）**：`agent-base-log-consumer` 写盘失败按
+`delivery_tag` 计数，连续失败达到 `--max-write-failures`（默认 5）后 ack
+丢弃并告警，避免磁盘满时无限 requeue；`LOG_QUEUE_RETENTION_DAYS>0` 时启动
+及每日清理早于保留天数的 `agent-base-YYYYMMDD.jsonl`（默认 0 = 关闭）。
+
+**集群/HA（条目 76）**：当前 compose 为单节点 RabbitMQ，节点故障期间任务
+发布失败会回退进程内执行（API 侧），但 worker 消费暂停、重试队列消息滞留；
+恢复后自动续上。生产高可用后续方案：RabbitMQ 3 节点集群 + quorum queue
+（任务队列改为 `x-queue-type=quorum`，DLX/TTL 参数需复核）+ 负载均衡/独立
+vhost；本轮不实现，部署时需接受单节点风险并监控 `/health` 的 `rabbitmq`。
+
 ## 5. 数据库迁移（MySQL）
 
 表结构由 Alembic 版本化管理，**两条独立的链**：
