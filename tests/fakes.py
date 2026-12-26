@@ -295,6 +295,242 @@ class FakeRedisService:
         return False
 
 
+# WP1 起新测试统一用 FakeRedis 这个名字（与 FakeRedisService 同一实现）。
+FakeRedis = FakeRedisService
+
+
+class FakeMySQLCursor:
+    """aiomysql Cursor 替身：记录 execute 调用，按队列返回预置结果。"""
+
+    def __init__(self, pool: FakeMySQLPool) -> None:
+        self._pool = pool
+        self.rowcount = 0
+        self.lastrowid = 0
+        self.closed = False
+        self._result: Any = None
+
+    async def __aenter__(self) -> FakeMySQLCursor:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.closed = True
+
+    def __await__(self) -> Any:
+        async def _self() -> FakeMySQLCursor:
+            return self
+
+        return _self().__await__()
+
+    async def execute(self, sql: str, params: Any = None) -> int:
+        normalized = tuple(params) if isinstance(params, (list, tuple)) else params
+        self._pool.executed.append((sql, normalized))
+        if self._pool.fail_execute is not None:
+            raise self._pool.fail_execute
+        self.rowcount = self._pool.next_rowcount
+        self._result = self._pool.next_result()
+        return self.rowcount
+
+    async def executemany(self, sql: str, seq: Sequence[Any]) -> int:
+        self._pool.executed.append((sql, [tuple(item) for item in seq]))
+        if self._pool.fail_execute is not None:
+            raise self._pool.fail_execute
+        self.rowcount = len(seq)
+        self._result = self._pool.next_result()
+        return self.rowcount
+
+    async def fetchone(self) -> Any:
+        result = self._result
+        if isinstance(result, list):
+            return result[0] if result else None
+        return result
+
+    async def fetchall(self) -> list[Any]:
+        result = self._result
+        if isinstance(result, list):
+            return list(result)
+        if result is None:
+            return []
+        return [result]
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FakeMySQLConnection:
+    """aiomysql Connection 替身：cursor / commit / rollback / ping。"""
+
+    def __init__(self, pool: FakeMySQLPool) -> None:
+        self._pool = pool
+        self.closed = False
+
+    async def __aenter__(self) -> FakeMySQLConnection:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self._pool.release(self)
+
+    def cursor(self, *args: Any, **kwargs: Any) -> FakeMySQLCursor:
+        return FakeMySQLCursor(self._pool)
+
+    async def commit(self) -> None:
+        self._pool.commits += 1
+
+    async def rollback(self) -> None:
+        self._pool.rollbacks += 1
+
+    async def ping(self, reconnect: bool = True) -> None:
+        if self._pool.fail_acquire is not None:
+            raise self._pool.fail_acquire
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeAcquireContext:
+    """``pool.acquire()`` 的异步上下文 / awaitable 双形态替身。"""
+
+    def __init__(self, pool: FakeMySQLPool) -> None:
+        self._pool = pool
+        self._conn: FakeMySQLConnection | None = None
+
+    async def __aenter__(self) -> FakeMySQLConnection:
+        self._conn = await self._pool._acquire()
+        return self._conn
+
+    async def __aexit__(self, *exc: object) -> None:
+        if self._conn is not None:
+            await self._pool.release(self._conn)
+            self._conn = None
+
+    def __await__(self) -> Any:
+        async def _acquire() -> FakeMySQLConnection:
+            self._conn = await self._pool._acquire()
+            return self._conn
+
+        return _acquire().__await__()
+
+
+class FakeMySQLPool:
+    """手写 aiomysql Pool 替身（WP2 统一池工厂 / 池指标测试用）。
+
+    与 ``aiomysql.Pool`` 同形：``acquire()`` 异步上下文（也支持 await）、
+    ``release()``、``size`` / ``freesize`` / ``maxsize`` / ``minsize`` /
+    ``waiters`` / ``closed``、``close()`` / ``wait_closed()`` / ``terminate()``。
+    记录每次 execute 的 SQL 与参数；``results`` 队列按 execute 顺序弹出
+    （列表 = fetchall 的行集，标量 = fetchone 的单行，None = 空）。
+    """
+
+    def __init__(self, *, maxsize: int = 10, minsize: int = 0, name: str = "fake") -> None:
+        self.name = name
+        self.maxsize = maxsize
+        self.minsize = minsize
+        self.closed = False
+        self.executed: list[tuple[str, Any]] = []
+        self.results: list[Any] = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.acquire_count = 0
+        self.release_count = 0
+        self.next_rowcount = 1
+        self.fail_acquire: Exception | None = None
+        self.fail_execute: Exception | None = None
+        self._size = 0
+        self._in_use = 0
+        self._waiters = 0
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    @property
+    def freesize(self) -> int:
+        return max(self._size - self._in_use, 0)
+
+    @property
+    def used(self) -> int:
+        return self._in_use
+
+    @property
+    def waiters(self) -> int:
+        return self._waiters
+
+    def acquire(self) -> _FakeAcquireContext:
+        return _FakeAcquireContext(self)
+
+    async def _acquire(self) -> FakeMySQLConnection:
+        if self.closed:
+            raise RuntimeError("fake mysql pool: pool is closed")
+        if self.fail_acquire is not None:
+            raise self.fail_acquire
+        # 空闲连接优先复用；没有空闲且未达上限时才新建（对齐 aiomysql 池语义）。
+        if self._size - self._in_use <= 0 and self._size < self.maxsize:
+            self._size += 1
+        self._in_use += 1
+        self.acquire_count += 1
+        return FakeMySQLConnection(self)
+
+    async def release(self, conn: FakeMySQLConnection) -> None:
+        if not conn.closed:
+            conn.closed = True
+            self._in_use = max(self._in_use - 1, 0)
+            self.release_count += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+    async def terminate(self) -> None:
+        self.closed = True
+
+    def next_result(self) -> Any:
+        return self.results.pop(0) if self.results else None
+
+
+class FakeTaskQueue:
+    """手写任务队列发布端替身（WP3 任务队列测试用）。
+
+    与 ``TaskQueuePublisher`` 同一异步发布面：``publish(task_type, payload,
+    *, headers=None, message_id=None)`` 记录到 ``published``；``close()``
+    置 ``closed``。``fail_publish`` 置非 None 后 publish 抛它（驱动回退 /
+    重试路径）。
+    """
+
+    def __init__(self, *, fail_publish: Exception | None = None) -> None:
+        self.published: list[dict[str, Any]] = []
+        self.fail_publish = fail_publish
+        self.closed = False
+
+    async def publish(
+        self,
+        task_type: str,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+        message_id: str | None = None,
+    ) -> str:
+        if self.fail_publish is not None:
+            raise self.fail_publish
+        mid = message_id or f"fake-{len(self.published) + 1}"
+        self.published.append(
+            {
+                "task_type": task_type,
+                "payload": dict(payload),
+                "headers": dict(headers or {}),
+                "message_id": mid,
+            }
+        )
+        return mid
+
+    async def close(self) -> None:
+        self.closed = True
+
+    @property
+    def task_types(self) -> list[str]:
+        return [item["task_type"] for item in self.published]
+
+
 class FakeLogQueuePublisher:
     """手写 RabbitMQ 发布端替身（ADR-015 测试用）。
 

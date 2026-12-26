@@ -10,6 +10,28 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
 数据挖掘不再走 chat 的单轮 ReAct 循环（实测 46 次搜索后产出仍是"对话
 文本"的架构级失败，见 ADR-014 背景）。
 
+### Added（中间件 WP0：配置节、测试替身与默认关闭纪律）
+
+- 新增三个配置节（默认关闭 / 不覆盖既有默认，全部带 pydantic 校验器与
+  `.env.example` 契约键）：
+  - `MYSQL_POOL_*`（`MysqlPoolSettings`）：统一池上限 `MYSQL_POOL_SIZE`
+    （默认 0 = 各组件沿用既有默认）、`MYSQL_POOL_MIN`、取连接/建连超时与
+    组件级覆盖（core / toollog / memory / filestore）。
+  - `RATE_LIMIT_*`（`RateLimitSettings`）：`RATE_LIMIT_ENABLED=false` 默认
+    关闭；每分钟令牌数、突发桶容量、`fail_open` 口径、受保护路径前缀。
+  - `TASK_QUEUE_*`（`TaskQueueSettings`）：`TASK_QUEUE_ENABLED=false` 默认
+    关闭；RabbitMQ 连接串 / vhost、tasks/events/dlx 交换机与四个任务队列、
+    任务类型白名单、重试退避（默认 30/120/600 秒）、最大尝试次数、预取数、
+    单任务超时与重连退避；production 下启用时拒绝占位密码（与 `LOG_QUEUE`
+    同口径）。
+  - `LOG_QUEUE_VHOST`：日志外送队列支持覆盖 URL 内嵌的 vhost。
+- 测试替身扩展（`tests/fakes.py`）：`FakeMySQLPool`（aiomysql Pool 同形，
+  记录 SQL / 结果队列 / 失败注入 / 池指标）、`FakeTaskQueue`（记录发布任务、
+  失败注入）、`FakeRedis`（`FakeRedisService` 别名）。
+- 默认关闭纪律与交付前评审门写入 `CONTRIBUTING.md`，并在 ADR-012 / ADR-015
+  补充注记；新增回归锁 `tests/test_config_middleware.py` 与
+  `tests/test_middleware_fakes.py`。
+
 ### Changed（perf：嵌入查询缓存）
 
 - 记忆包 `CachedEmbedding`（0.2.1）：查询侧的单条 embedding 调用（召回 /
