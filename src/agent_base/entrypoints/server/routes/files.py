@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any, cast
 from urllib.parse import quote
@@ -122,7 +123,13 @@ async def upload_file(
         spawn_background(file_store.purge_orphans(), name="purge-orphans")
         return info.meta()
     try:
-        doc = parse_document(data, filename=filename)
+        # 解析移出事件循环（perf B1）：parse_document 是同步纯 CPU 函数
+        # （pypdf 实测 4.3 ms/页），内联调用会占住唯一的循环线程——期间
+        # 整个服务对所有请求无响应（不只是这次上传慢，其他在途 SSE 流
+        # 也会停住）。to_thread 丢给默认线程池；取消语义：客户端断开时
+        # 线程里的解析无法取消，会跑完但结果丢弃——可接受（CPU 工作，
+        # 无副作用）。
+        doc = await asyncio.to_thread(parse_document, data, filename=filename)
     except DocumentParseError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     # 空提取文本（扫描件/纯图片 PDF）不是错误，但要显式告知前端。

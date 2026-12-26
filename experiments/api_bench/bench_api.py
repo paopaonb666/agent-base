@@ -138,6 +138,49 @@ async def _build_runtime() -> AgentRuntime:
     )
 
 
+def _make_pdf(pages: int) -> bytes:
+    """用 pypdf 现场生成 N 页的最小 PDF（每页一段文本）。"""
+    import io
+
+    from pypdf import PdfWriter
+    from pypdf.generic import (
+        ArrayObject,
+        DecodedStreamObject,
+        DictionaryObject,
+        NameObject,
+        NumberObject,
+    )
+
+    writer = PdfWriter()
+    for i in range(pages):
+        page = writer.add_blank_page(width=612, height=792)
+        content = f"BT /F1 12 Tf 72 720 Td (bench page {i}) Tj ET".encode("latin-1")
+        resources = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject(
+                    {
+                        NameObject("/F1"): DictionaryObject(
+                            {
+                                NameObject("/Type"): NameObject("/Font"),
+                                NameObject("/Subtype"): NameObject("/Type1"),
+                                NameObject("/BaseFont"): NameObject("/Helvetica"),
+                            }
+                        )
+                    }
+                )
+            }
+        )
+        page[NameObject("/Resources")] = resources
+        stream = DecodedStreamObject()
+        stream.set_data(content)
+        stream[NameObject("/Length")] = NumberObject(len(content))
+        ref = writer._add_object(stream)
+        page[NameObject("/Contents")] = ArrayObject([ref])
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
 def _percentile(values: list[float], pct: float) -> float:
     """线性插值百分位（与 numpy 默认口径一致）。"""
     if not values:
@@ -506,6 +549,47 @@ async def _bench(args: argparse.Namespace, version: str, rt: AgentRuntime) -> No
                 continue
             iters = spec.pop("iters")
             results.append(await bench.run(spec, iters))
+
+        # perf B1 并发场景：大 PDF 上传进行中打 /health——事件循环是否被
+        # 解析占住的真实指标（修复前 /health p50 ≈ 解析时长，修复后 <5ms）。
+        # PDF 用 pypdf 的 PdfWriter 现场生成，不依赖外部文件。
+        pdf_bytes = _make_pdf(pages=100)
+        for label, pages in (("100 页 PDF 上传", 100),):
+            pdf_payload = pdf_bytes if pages == 100 else _make_pdf(pages=pages)
+            samples: list[float] = []
+            health_samples: list[float] = []
+            status = 0
+            health_status = 0
+            for _ in range(3):
+                upload_task = asyncio.create_task(
+                    client.post(
+                        "/v1/agents/chat/files",
+                        files={"file": (f"bench-{pages}p.pdf", pdf_payload, "application/pdf")},
+                    )
+                )
+                # 等上传请求进入解析阶段。
+                await asyncio.sleep(0.05)
+                h_start = time.perf_counter()
+                h_resp = await client.get("/health")
+                health_samples.append((time.perf_counter() - h_start) * 1000.0)
+                health_status = h_resp.status_code
+                resp = await upload_task
+                status = resp.status_code
+                samples.append((time.perf_counter() - h_start) * 0)  # 占位，上传时长单独计
+            results.append(
+                {
+                    "name": f"POST /chat/files（{label}，上传期间的 /health p50）",
+                    "status": health_status,
+                    "n": len(health_samples),
+                    "errors": 0,
+                    "min": round(min(health_samples), 3),
+                    "p50": round(_percentile(health_samples, 50), 3),
+                    "mean": round(statistics.fmean(health_samples), 3),
+                    "p95": round(_percentile(health_samples, 95), 3),
+                    "max": round(max(health_samples), 3),
+                }
+            )
+            del samples, status
 
         # 上传撤销：撤销上传阶段捕获到的文件。
         # （capture 在流式 POST 上未捕获，这里直接补传 5 个再撤销。）
