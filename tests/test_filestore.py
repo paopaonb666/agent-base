@@ -229,7 +229,7 @@ async def test_mysql_uploaded_file_store_semantics() -> None:
     try:
         store = MysqlUploadedFileStore(settings)
         await store.save(_info("f1"))
-        rows = await store.get_many(["f1"])
+        rows = await store.get_many(["f1"], mode="full")
         assert len(rows) == 1
         assert rows[0].content == b"%PDF-1.7 fake bytes"
         assert rows[0].pages == 2

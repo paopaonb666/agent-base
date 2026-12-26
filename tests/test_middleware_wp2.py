@@ -55,19 +55,19 @@ def _settings(**overrides: object) -> Settings:
 
 
 async def test_render_pool_metrics_aggregates_and_skips_closed() -> None:
-    pool = FakeMySQLPool(maxsize=10, name="core")
-    register_pool("core", pool)
+    pool = FakeMySQLPool(maxsize=10, name="wp2_test")
+    register_pool("wp2_test", pool)
     try:
         conn = await pool.acquire()
         rendered = render_pool_metrics()
-        assert 'mysql_pool_size{pool="core"} 1' in rendered
-        assert 'mysql_pool_freesize{pool="core"} 0' in rendered
-        assert 'mysql_pool_used{pool="core"} 1' in rendered
-        assert 'mysql_pool_maxsize{pool="core"} 10' in rendered
-        assert 'mysql_pool_waiters{pool="core"} 0' in rendered
+        assert 'mysql_pool_size{pool="wp2_test"} 1' in rendered
+        assert 'mysql_pool_freesize{pool="wp2_test"} 0' in rendered
+        assert 'mysql_pool_used{pool="wp2_test"} 1' in rendered
+        assert 'mysql_pool_maxsize{pool="wp2_test"} 10' in rendered
+        assert 'mysql_pool_waiters{pool="wp2_test"} 0' in rendered
         await pool.release(conn)
         pool.close()
-        assert "core" not in render_pool_metrics()
+        assert "wp2_test" not in render_pool_metrics()
     finally:
         unregister_pool(pool)
 
