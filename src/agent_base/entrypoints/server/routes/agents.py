@@ -11,13 +11,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import logging
 import time
 from collections.abc import AsyncGenerator
 from dataclasses import replace
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
@@ -50,6 +51,8 @@ from agent_base.entrypoints.server.sse import (
 from agent_base.extensions.events import AgentEvent, PingEvent, decode_event, encode_sse
 from agent_base.extensions.filestore import UploadedFileInfo
 from agent_base.extensions.observability import new_request_id
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/agents", tags=["agents"])
 
@@ -493,7 +496,17 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
         file_store = rt.file_store
         if file_store is None:
             raise HTTPException(status_code=503, detail="附件存储未启用（存储后端不可用）")
-        attachment_infos = await file_store.get_many(effective_attachments)
+        # 列裁剪（WP2 条目 16/85）：文本附件只取 extracted_text（不传 content
+        # BLOB）；图片需要原始字节做多模态注入，再按需补取 full。
+        attachment_infos = await file_store.get_many(effective_attachments, mode="text")
+        image_ids = [
+            info.file_id for info in attachment_infos if info.format in IMAGE_STORED_FORMATS
+        ]
+        if image_ids:
+            full_infos = {
+                info.file_id: info for info in await file_store.get_many(image_ids, mode="full")
+            }
+            attachment_infos = [full_infos.get(info.file_id, info) for info in attachment_infos]
         missing = set(effective_attachments) - {info.file_id for info in attachment_infos}
         # 附件属主校验（S1）：他人的 file_id 不能注入自己的对话（IDOR
         # 组合链的入口）。缺失与越权同文案同状态码——不给第三方探测
@@ -593,23 +606,26 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
         claimed_fresh = False
         if rt.thread_index is not None:
             now = time.time()
-            # 新插 vs 刷新的区分（账本 C7）：run lock 已按线程串行化，认领前
-            # 读一次在席性即可判定——树写入失败时只回滚本次新插的行，不动
-            # 既有线程的属主行。
-            preexisting = await rt.thread_index.get_thread_index(full_thread_id)
-            claimed = await rt.thread_index.claim_thread_index(
-                ThreadIndex(
-                    thread_id=full_thread_id,
-                    user_id=user_id,
-                    module=module,
-                    title=body.message[:60],
-                    created_at=now,
-                    updated_at=now,
-                )
+            entry = ThreadIndex(
+                thread_id=full_thread_id,
+                user_id=user_id,
+                module=module,
+                title=body.message[:60],
+                created_at=now,
+                updated_at=now,
             )
+            # 新插 vs 刷新的区分（账本 C7）：WP2 条目 9/77 合并为一次
+            # claim_or_get_thread_index（INSERT IGNORE 的 rowcount 直接给
+            # created 标志，省一次预检 SELECT）；旧 fake 无此方法时回退两步。
+            claim_or_get = getattr(rt.thread_index, "claim_or_get_thread_index", None)
+            if claim_or_get is not None:
+                claimed, claimed_fresh = await claim_or_get(entry)
+            else:
+                preexisting = await rt.thread_index.get_thread_index(full_thread_id)
+                claimed = await rt.thread_index.claim_thread_index(entry)
+                claimed_fresh = preexisting is None
             if claimed.user_id != user_id:
                 raise HTTPException(status_code=404, detail=f"线程不存在：{user_thread_id}")
-            claimed_fresh = preexisting is None
         if store is not None:
             # 树写临界区（ADR-013）：落 human 节点 + 推指针。Redis 在场用
             # 分布式锁，缺席退化进程内锁（本地开发 / 测试语义）。
@@ -682,24 +698,31 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
         # 会话索引原子认领已前移到树写入之前（见上方：属主权威行先落定，
         # 树写入只发生在认领成功的路径上——审查 P1-1 的顺序修复）。
         if memory is not None:
-            context_block = await memory.compose_context(
-                user_id=user_id,
-                agent_id=module,
-                thread_id=full_thread_id,
+            # 三段记忆上下文并行组装（WP2 条目 78）：互不依赖，失败各自
+            # 降级 None；注入顺序保持 frozen → summary → recall 不变。
+            gathered = await asyncio.gather(
+                memory.compose_context(
+                    user_id=user_id,
+                    agent_id=module,
+                    thread_id=full_thread_id,
+                ),
+                memory.summary_context(
+                    user_id=user_id,
+                    agent_id=module,
+                    thread_id=full_thread_id,
+                    summary_nodes=summary_nodes,
+                ),
+                memory.recall_context(user_id=user_id, query=body.message),
+                return_exceptions=True,
             )
-            # 会话摘要贴尾块（目录 #19）：从冻结段挪出——摘要每 ~12 条
-            # 消息推进一次新节点，留在 frozen 里会让头部缓存周期性整体
-            # 重建。现在 frozen 只留画像/记忆块（线程内真不变），摘要走
-            # 独立贴尾块（注入顺序：frozen → summary → recall → 附件 →
-            # human——回溯收集 summary/recall/attachment 连续段后停在
-            # frozen，全部保留）。
-            summary_block = await memory.summary_context(
-                user_id=user_id,
-                agent_id=module,
-                thread_id=full_thread_id,
-                summary_nodes=summary_nodes,
-            )
-            recall_block = await memory.recall_context(user_id=user_id, query=body.message)
+            memory_blocks: list[str | None] = []
+            for result in gathered:
+                if isinstance(result, BaseException):
+                    logger.warning("memory: 上下文段组装异常（本轮跳过该段）", exc_info=result)
+                    memory_blocks.append(None)
+                else:
+                    memory_blocks.append(result)
+            context_block, summary_block, recall_block = memory_blocks
             for block in (context_block, summary_block, recall_block):
                 if block:
                     messages_input.insert(-1, SystemMessage(content=block))
@@ -892,6 +915,8 @@ async def get_thread_history(
     thread_id: _ThreadPathParam,
     request: Request,
     user_id: str = Depends(get_current_user),
+    after_seq: int | None = Query(default=None, ge=0),
+    limit: int | None = Query(default=None, ge=1, le=1000),
 ) -> dict[str, Any]:
     """返回某会话沿当前活跃分支的消息历史（供前端恢复会话显示）。
 
@@ -924,12 +949,27 @@ async def get_thread_history(
                 path = tree_mod.build_path(nodes, pointer)
             except tree_mod.TreeError:
                 path = []
+        next_cursor: int | None = None
+        if after_seq is not None:
+            path = [node for node in path if node.seq > after_seq]
+        if limit is not None:
+            page_size = max(1, limit)
+            if len(path) > page_size:
+                next_cursor = int(path[page_size - 1].seq)
+                path = path[:page_size]
         messages = [
             serialized
             for serialized in (tree_mod.serialize_history_node(node) for node in path)
             if serialized is not None
         ]
-        return {"thread_id": thread_id, "module": module, "messages": messages}
+        response: dict[str, Any] = {
+            "thread_id": thread_id,
+            "module": module,
+            "messages": messages,
+        }
+        if limit is not None:
+            response["next_cursor"] = next_cursor
+        return response
     snapshot = await graph.aget_state(config)
     raw_messages = (snapshot.values or {}).get("messages", []) if snapshot else []
     messages = [

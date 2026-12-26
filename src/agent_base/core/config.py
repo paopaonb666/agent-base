@@ -172,6 +172,16 @@ class LlmSettings(BaseModel):
     # ResilientLLM 包装最坏 3×600s。300s 足够长输出；SDK 内部重试已在
     # build_llm 关闭（X2），超时不叠加。
     request_timeout_seconds: float = 300.0
+    # 后台管线并发上限（WP2 条目 90）：ResilientLLM 信号量默认值；与
+    # LLM_FAST_CONCURRENCY 同时配置时取较小值（尊重供应商配额）。
+    max_concurrency: int = 2
+
+    @field_validator("max_concurrency")
+    @classmethod
+    def _validate_max_concurrency(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError(f"LLM_MAX_CONCURRENCY must be >= 1, got {value}")
+        return value
 
     @field_validator("provider")
     @classmethod

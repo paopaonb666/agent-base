@@ -275,7 +275,11 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
         fast_llm = ResilientLLM(
             primary=build_llm(resolved, profile="fast"),
             fallback=llm,
-            max_concurrency=resolved.llm_fast.concurrency,
+            # 全局上限与快档覆盖取较小值（WP2 条目 90）：尊重供应商配额。
+            max_concurrency=min(
+                resolved.llm_fast.concurrency,
+                resolved.llm.max_concurrency,
+            ),
         )
     # 记忆服务（M6）经 entry point 发现（0.3.0 拆分）：基座源码不 import
     # 记忆包；MEMORY_ENABLED=true 而发行包缺失时 fail-fast 提示安装。

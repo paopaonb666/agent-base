@@ -210,7 +210,34 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
         )
 
     # -- memories --------------------------------------------------------------
-    async def upsert_memory(self, record: MemoryRecord) -> None:
+    _MEMORY_INSERT_COLUMNS = (
+        "memory_id",
+        "user_id",
+        "agent_id",
+        "kind",
+        "content",
+        "tags_json",
+        "embedding",
+        "embedding_dim",
+        "salience",
+        "status",
+        "source_thread_id",
+        "source_refs_json",
+        "created_at",
+        "updated_at",
+        "last_accessed_at",
+        "access_count",
+    )
+    _MEMORY_BATCH_SIZE = 200
+    _MEMORY_PREFIX = (
+        "REPLACE INTO memories (memory_id, user_id, agent_id, kind, content, tags_json,"
+        " embedding, embedding_dim, salience, status, source_thread_id, source_refs_json,"
+        " created_at, updated_at, last_accessed_at, access_count) VALUES "
+    )
+    _MEMORY_ROW_PLACEHOLDER = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
+    @staticmethod
+    def _validate_memory(record: MemoryRecord) -> None:
         if record.kind not in KNOWN_MEMORY_KINDS:
             raise MemoryStoreError(
                 f"unknown memory kind {record.kind!r}; expected one of {KNOWN_MEMORY_KINDS}"
@@ -219,37 +246,38 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
             raise MemoryStoreError(
                 f"unknown memory status {record.status!r}; expected one of {KNOWN_MEMORY_STATUSES}"
             )
-        columns = (
-            "memory_id",
-            "user_id",
-            "agent_id",
-            "kind",
-            "content",
-            "tags_json",
-            "embedding",
-            "embedding_dim",
-            "salience",
-            "status",
-            "source_thread_id",
-            "source_refs_json",
-            "created_at",
-            "updated_at",
-            "last_accessed_at",
-            "access_count",
-        )
-        values = (*self._record_params(record),)
+
+    def _memory_row_params(self, record: MemoryRecord) -> tuple[Any, ...]:
         # 时间戳列与 access_count 不在 _record_params 里：它们由后端的
         # 时间格式决定，逐个追加（None 的 last_accessed_at 保持 NULL）。
-        await self._execute(
-            self._replace_into("memories", columns),
-            (
-                *values,
-                self._to_sql_ts(record.created_at),
-                self._to_sql_ts(record.updated_at),
-                self._to_sql_ts(record.last_accessed_at) if record.last_accessed_at else None,
-                record.access_count,
-            ),
+        return (
+            *self._record_params(record),
+            self._to_sql_ts(record.created_at),
+            self._to_sql_ts(record.updated_at),
+            self._to_sql_ts(record.last_accessed_at) if record.last_accessed_at else None,
+            record.access_count,
         )
+
+    async def upsert_memory(self, record: MemoryRecord) -> None:
+        self._validate_memory(record)
+        await self._execute(
+            self._replace_into("memories", self._MEMORY_INSERT_COLUMNS),
+            self._memory_row_params(record),
+        )
+
+    async def upsert_memories(self, records: Sequence[MemoryRecord]) -> None:
+        """批量写入记忆（WP2 条目 13）：多行 REPLACE，每批 ≤200 行。"""
+        if not records:
+            return
+        for record in records:
+            self._validate_memory(record)
+        for start in range(0, len(records), self._MEMORY_BATCH_SIZE):
+            batch = records[start : start + self._MEMORY_BATCH_SIZE]
+            values_clause = ", ".join(self._MEMORY_ROW_PLACEHOLDER for _ in batch)
+            params: list[Any] = []
+            for record in batch:
+                params.extend(self._memory_row_params(record))
+            await self._execute("".join((self._MEMORY_PREFIX, values_clause)), params)
 
     async def get_memory(self, memory_id: str) -> MemoryRecord | None:
         rows = await self._fetch_all(
@@ -351,6 +379,16 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
         )
         return [self._block_from_row(row) for row in rows]
 
+    async def list_blocks_for(self, user_id: str, agent_id: str) -> list[MemoryBlock]:
+        """一次查询取 global（``*``）+ 当前 agent 的 blocks（WP2 条目 99）。"""
+        rows = await self._fetch_all(
+            f"SELECT {self._BLOCK_COLUMNS} FROM memory_blocks"
+            " WHERE user_id = ? AND agent_id IN ('*', ?)"
+            " ORDER BY CASE WHEN agent_id = '*' THEN 0 ELSE 1 END, label ASC",
+            (user_id, agent_id),
+        )
+        return [self._block_from_row(row) for row in rows]
+
     async def delete_block(self, user_id: str, agent_id: str, label: str) -> bool:
         rowcount = await self._execute(
             "DELETE FROM memory_blocks WHERE user_id = ? AND agent_id = ? AND label = ?",
@@ -398,6 +436,21 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
         )
         return self._node_summary_from_row(rows[0]) if rows else None
 
+    async def get_node_summaries(
+        self, user_id: str, node_ids: Sequence[str]
+    ) -> dict[str, NodeSummary]:
+        """一次 IN 查询取多个节点的摘要（WP2 条目 98）；返回 node_id → 摘要。"""
+        if not node_ids:
+            return {}
+        marks = ", ".join("?" for _ in node_ids)
+        rows = await self._fetch_all(
+            f"SELECT {self._NODE_SUMMARY_COLUMNS} FROM node_summaries"
+            f" WHERE user_id = ? AND node_id IN ({marks})",
+            (user_id, *node_ids),
+        )
+        summaries = [self._node_summary_from_row(row) for row in rows]
+        return {summary.node_id: summary for summary in summaries}
+
     async def upsert_node_summary(self, summary: NodeSummary) -> None:
         await self._execute(
             self._replace_into(
@@ -432,39 +485,38 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
         )
 
     # -- doc chunks ----------------------------------------------------------------
+    _CHUNK_BATCH_SIZE = 200
+    _CHUNK_PREFIX = (
+        "REPLACE INTO doc_chunks (chunk_id, file_id, thread_id, user_id, agent_id,"
+        " ordinal, text, offsets_json, embedding, embedding_dim, created_at) VALUES "
+    )
+    _CHUNK_ROW_PLACEHOLDER = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
     async def put_chunks(self, chunks: Sequence[DocChunk]) -> None:
-        for chunk in chunks:
-            await self._execute(
-                self._replace_into(
-                    "doc_chunks",
+        """批量写入分块（WP2 条目 12/110）：多行 REPLACE，每批 ≤200 行。"""
+        if not chunks:
+            return
+        for start in range(0, len(chunks), self._CHUNK_BATCH_SIZE):
+            batch = chunks[start : start + self._CHUNK_BATCH_SIZE]
+            values_clause = ", ".join(self._CHUNK_ROW_PLACEHOLDER for _ in batch)
+            params: list[Any] = []
+            for chunk in batch:
+                params.extend(
                     (
-                        "chunk_id",
-                        "file_id",
-                        "thread_id",
-                        "user_id",
-                        "agent_id",
-                        "ordinal",
-                        "text",
-                        "offsets_json",
-                        "embedding",
-                        "embedding_dim",
-                        "created_at",
-                    ),
-                ),
-                (
-                    chunk.chunk_id,
-                    chunk.file_id,
-                    chunk.thread_id,
-                    chunk.user_id,
-                    chunk.agent_id,
-                    chunk.ordinal,
-                    chunk.text,
-                    self._encode_offsets(chunk.offsets),
-                    chunk.embedding,
-                    chunk.embedding_dim,
-                    self._to_sql_ts(chunk.created_at),
-                ),
-            )
+                        chunk.chunk_id,
+                        chunk.file_id,
+                        chunk.thread_id,
+                        chunk.user_id,
+                        chunk.agent_id,
+                        chunk.ordinal,
+                        chunk.text,
+                        self._encode_offsets(chunk.offsets),
+                        chunk.embedding,
+                        chunk.embedding_dim,
+                        self._to_sql_ts(chunk.created_at),
+                    )
+                )
+            await self._execute("".join((self._CHUNK_PREFIX, values_clause)), params)
 
     async def list_chunks(
         self,
@@ -515,21 +567,51 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
     # 记忆包不建该表，plan 三方法已摘除（R4-8）：documented 入口
     # 调用即 OperationalError，属带雷遗留接口。
     # -- 操作审计 --------------------------------------------------------------------
+    _OP_BATCH_SIZE = 200
+    _OP_PREFIX = (
+        "INSERT INTO memory_ops (op_id, op, user_id, agent_id, thread_id, detail_json,"
+        " status, error_text, duration_ms, created_at) VALUES "
+    )
+    _OP_ROW_PLACEHOLDER = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
     async def record_op(self, op: MemoryOp) -> None:
-        await self._execute(
-            f"INSERT INTO memory_ops ({self._OP_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                op.op_id,
-                op.op,
-                op.user_id,
-                op.agent_id,
-                op.thread_id,
-                json.dumps(op.detail, ensure_ascii=False, default=str),
-                op.status,
-                op.error_text,
-                op.duration_ms,
-                self._to_sql_ts(op.created_at),
-            ),
+        await self.record_ops([op])
+
+    async def record_ops(self, ops: Sequence[MemoryOp]) -> None:
+        """批量写操作审计（WP2 条目 14/101）：多行 INSERT，每批 ≤200 行。"""
+        if not ops:
+            return
+        for start in range(0, len(ops), self._OP_BATCH_SIZE):
+            batch = ops[start : start + self._OP_BATCH_SIZE]
+            values_clause = ", ".join(self._OP_ROW_PLACEHOLDER for _ in batch)
+            params: list[Any] = []
+            for op in batch:
+                params.extend(
+                    (
+                        op.op_id,
+                        op.op,
+                        op.user_id,
+                        op.agent_id,
+                        op.thread_id,
+                        json.dumps(op.detail, ensure_ascii=False, default=str),
+                        op.status,
+                        op.error_text,
+                        op.duration_ms,
+                        self._to_sql_ts(op.created_at),
+                    )
+                )
+            await self._execute("".join((self._OP_PREFIX, values_clause)), params)
+
+    async def delete_old_ops(self, cutoff: float) -> int:
+        """删除 ``created_at < cutoff`` 的操作审计（WP2 条目 19）。"""
+        return await self._execute(
+            "DELETE FROM memory_ops WHERE created_at < ?", (self._to_sql_ts(cutoff),)
+        )
+
+    async def delete_old_versions(self, cutoff: float) -> int:
+        """删除 ``created_at < cutoff`` 的版本史（WP2 条目 19）。"""
+        return await self._execute(
+            "DELETE FROM memory_versions WHERE created_at < ?", (self._to_sql_ts(cutoff),)
         )
 
     # 同一秒内多条 op 的稳定次序：MySQL 用自增 seq。

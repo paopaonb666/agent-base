@@ -715,6 +715,8 @@ class MemoryPipeline:
             "forced": force,
         }
 
+        pending_ops: list[dict[str, Any]] = []
+
         async def _run(op: str, coro: Any) -> Any:
             started = time.perf_counter()
             try:
@@ -722,15 +724,17 @@ class MemoryPipeline:
             except Exception as exc:
                 duration_ms = int((time.perf_counter() - started) * 1000)
                 logger.warning("memory: %s 失败（不影响对话）：%s", op, exc)
-                await self._service.record_op(
-                    op=op,
-                    user_id=user_id,
-                    agent_id=agent_id,
-                    thread_id=thread_id,
-                    status="error",
-                    error_text=f"{type(exc).__name__}: {exc}"[:300],
-                    duration_ms=duration_ms,
-                    detail={"human_count": human_count},
+                pending_ops.append(
+                    {
+                        "op": op,
+                        "user_id": user_id,
+                        "agent_id": agent_id,
+                        "thread_id": thread_id,
+                        "status": "error",
+                        "error_text": f"{type(exc).__name__}: {exc}"[:300],
+                        "duration_ms": duration_ms,
+                        "detail": {"human_count": human_count},
+                    }
                 )
                 MEMORY_METRICS.observe(op, "error", time.perf_counter() - started)
                 return None
@@ -742,13 +746,15 @@ class MemoryPipeline:
                 detail = {"result": [getattr(item, "content", str(item))[:120] for item in result]}
             else:
                 detail = {"result": result}
-            await self._service.record_op(
-                op=op,
-                user_id=user_id,
-                agent_id=agent_id,
-                thread_id=thread_id,
-                duration_ms=duration_ms,
-                detail=detail,
+            pending_ops.append(
+                {
+                    "op": op,
+                    "user_id": user_id,
+                    "agent_id": agent_id,
+                    "thread_id": thread_id,
+                    "duration_ms": duration_ms,
+                    "detail": detail,
+                }
             )
             MEMORY_METRICS.observe(op, "ok", time.perf_counter() - started)
             return result
@@ -797,6 +803,7 @@ class MemoryPipeline:
                 ),
             )
             detail["summary_updated"] = bool(summary_updated)
+        await self._service.record_ops(pending_ops)
         return detail
 
 

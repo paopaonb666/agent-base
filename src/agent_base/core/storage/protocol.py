@@ -45,6 +45,14 @@ class ThreadIndexRepo(Protocol):
         属主校验 + 并发首发抢占都收敛在这一个原语里）。"""
         ...
 
+    async def claim_or_get_thread_index(self, entry: ThreadIndex) -> tuple[ThreadIndex, bool]:
+        """原子认领并返回 ``(权威行, 是否本次新建)``（WP2 条目 9）。
+
+        合并调用方的 ``get_thread_index`` 预检与 ``claim_thread_index``：
+        ``created=True`` 表示本次新插（原预检为 None）；属主永不翻转语义不变。
+        """
+        ...
+
 
 @runtime_checkable
 class PlanRepo(Protocol):
@@ -87,7 +95,12 @@ class MessageNodeRepo(Protocol):
     async def get_node(self, thread_id: str, node_id: str) -> MessageNode | None: ...
 
     async def list_nodes(
-        self, thread_id: str, *, include_deleted: bool = False
+        self,
+        thread_id: str,
+        *,
+        include_deleted: bool = False,
+        after_seq: int | None = None,
+        limit: int | None = None,
     ) -> list[MessageNode]: ...
 
     async def update_node_meta(
@@ -111,7 +124,42 @@ class MessageNodeRepo(Protocol):
     async def delete_nodes_for_thread(self, thread_id: str) -> None: ...
 
 
-class CoreStore(ThreadIndexRepo, PlanRepo, MessageNodeRepo, Protocol):
-    """基座存储：线程索引 + 计划快照，外加连接释放。"""
+@runtime_checkable
+class OutboxRepo(Protocol):
+    """outbox 事件表（WP2 条目 23；WP3 relay 消费）。"""
+
+    async def insert_outbox_event(
+        self, event_id: str, event_type: str, payload_json: str
+    ) -> None: ...
+
+    async def list_pending_outbox_events(self, limit: int = 100) -> list[dict[str, Any]]: ...
+
+    async def mark_outbox_published(self, event_id: str) -> None: ...
+
+    async def mark_outbox_failed(self, event_id: str) -> None: ...
+
+
+@runtime_checkable
+class TaskIdempotencyRepo(Protocol):
+    """任务消费幂等表（WP2 条目 24；WP3 worker 消费幂等）。"""
+
+    async def claim_task_idempotency(self, task_id: str) -> bool: ...
+
+    async def complete_task_idempotency(self, task_id: str, result_ref: str = "") -> None: ...
+
+    async def release_task_idempotency(self, task_id: str) -> None: ...
+
+    async def get_task_idempotency(self, task_id: str) -> str | None: ...
+
+
+class CoreStore(
+    ThreadIndexRepo, PlanRepo, MessageNodeRepo, OutboxRepo, TaskIdempotencyRepo, Protocol
+):
+    """基座存储：线程索引 + 计划快照 + 消息树 + outbox/任务幂等，外加连接释放。
+
+    读方法（get/list）未来可路由只读副本（WP2 条目 26 预留）：写方法必须
+    走主库；拆分 ``ReadStore``/``WriteStore`` 等读 QPS 或主库 CPU 触发条件
+    满足后再做，当前协议不拆。
+    """
 
     async def aclose(self) -> None: ...

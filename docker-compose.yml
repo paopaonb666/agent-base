@@ -21,6 +21,10 @@ services:
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
+      # 慢查询基线（WP2 条目 20）：>200ms 记入 slow.log，部署文档有审计步骤。
+      - --slow_query_log=1
+      - --long_query_time=0.2
+      - --slow_query_log_file=/var/lib/mysql/slow.log
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-agent_base}

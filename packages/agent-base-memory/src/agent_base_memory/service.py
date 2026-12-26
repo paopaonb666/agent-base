@@ -138,6 +138,16 @@ class MemoryService:
             duration_ms=duration_ms,
         )
 
+    async def record_ops(self, entries: list[dict[str, Any]]) -> None:
+        """批量写操作审计（WP2 条目 14/101）；失败只记日志。"""
+        await self._audit.record_many(entries)
+
+    async def purge_audit(self, cutoff: float) -> dict[str, int]:
+        """删除 ``created_at < cutoff`` 的记忆审计与版本史（WP2 条目 19）。"""
+        ops = await self.store.delete_old_ops(cutoff)
+        versions = await self.store.delete_old_versions(cutoff)
+        return {"memory_ops": ops, "memory_versions": versions}
+
     # -- 写路径 -----------------------------------------------------------------
     async def _embed_one(self, text: str) -> list[float] | None:
         vectors = await self.embedder.embed([text])
@@ -542,15 +552,17 @@ class MemoryService:
             if vectors is None:
                 logger.warning("memory: embedding 服务不可用，回填中断（已回填 %s 条）", total)
                 break
-            for record, vector in zip(records, vectors, strict=True):
-                await self.store.upsert_memory(
+            await self.store.upsert_memories(
+                [
                     replace(
                         record,
                         embedding=encode_embedding(vector),
                         embedding_dim=self.embedder.dims,
                     )
-                )
-                total += 1
+                    for record, vector in zip(records, vectors, strict=True)
+                ]
+            )
+            total += len(records)
             if len(records) < batch:
                 break
         # doc_chunks 同样回填：换 embedding 模型后知识库向量失效的修复路径。
@@ -562,17 +574,17 @@ class MemoryService:
             if vectors is None:
                 logger.warning("memory: embedding 服务不可用，分块回填中断（已回填 %s 条）", total)
                 break
-            for chunk, vector in zip(chunks, vectors, strict=True):
-                await self.store.put_chunks(
-                    [
-                        replace(
-                            chunk,
-                            embedding=encode_embedding(vector),
-                            embedding_dim=self.embedder.dims,
-                        )
-                    ]
-                )
-                total += 1
+            await self.store.put_chunks(
+                [
+                    replace(
+                        chunk,
+                        embedding=encode_embedding(vector),
+                        embedding_dim=self.embedder.dims,
+                    )
+                    for chunk, vector in zip(chunks, vectors, strict=True)
+                ]
+            )
+            total += len(chunks)
             if len(chunks) < batch:
                 break
         logger.info("memory: 向量回填完成，共 %s 条（含知识库分块）", total)

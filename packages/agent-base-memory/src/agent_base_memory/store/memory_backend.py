@@ -46,6 +46,10 @@ class MemoryMemoryStore:
             )
         self._memories[record.memory_id] = record
 
+    async def upsert_memories(self, records: Sequence[MemoryRecord]) -> None:
+        for record in records:
+            await self.upsert_memory(record)
+
     async def get_memory(self, memory_id: str) -> MemoryRecord | None:
         return self._memories.get(memory_id)
 
@@ -126,6 +130,15 @@ class MemoryMemoryStore:
         blocks.sort(key=lambda b: b.label)
         return blocks
 
+    async def list_blocks_for(self, user_id: str, agent_id: str) -> list[MemoryBlock]:
+        blocks = [
+            block
+            for (uid, aid, _), block in self._blocks.items()
+            if uid == user_id and aid in ("*", agent_id)
+        ]
+        blocks.sort(key=lambda b: (0 if b.agent_id == "*" else 1, b.label))
+        return blocks
+
     async def delete_block(self, user_id: str, agent_id: str, label: str) -> bool:
         return self._blocks.pop((user_id, agent_id, label), None) is not None
 
@@ -137,6 +150,16 @@ class MemoryMemoryStore:
 
     async def get_node_summary(self, user_id: str, node_id: str) -> NodeSummary | None:
         return self._node_summaries.get((user_id, node_id))
+
+    async def get_node_summaries(
+        self, user_id: str, node_ids: Sequence[str]
+    ) -> dict[str, NodeSummary]:
+        found: dict[str, NodeSummary] = {}
+        for node_id in node_ids:
+            summary = self._node_summaries.get((user_id, node_id))
+            if summary is not None:
+                found[node_id] = summary
+        return found
 
     async def upsert_node_summary(self, summary: NodeSummary) -> None:
         self._node_summaries[(summary.user_id, summary.node_id)] = summary
@@ -198,8 +221,22 @@ class MemoryMemoryStore:
         }
 
     async def record_op(self, op: MemoryOp) -> None:
-        self._op_counter += 1
-        self._ops.append((op, self._op_counter))
+        await self.record_ops([op])
+
+    async def record_ops(self, ops: Sequence[MemoryOp]) -> None:
+        for op in ops:
+            self._op_counter += 1
+            self._ops.append((op, self._op_counter))
+
+    async def delete_old_ops(self, cutoff: float) -> int:
+        before = len(self._ops)
+        self._ops = [(op, seq) for op, seq in self._ops if op.created_at >= cutoff]
+        return before - len(self._ops)
+
+    async def delete_old_versions(self, cutoff: float) -> int:
+        before = len(self._versions)
+        self._versions = [(v, seq) for v, seq in self._versions if v.created_at >= cutoff]
+        return before - len(self._versions)
 
     async def list_ops(self, user_id: str | None = None, limit: int = 100) -> list[MemoryOp]:
         pairs = [(op, seq) for op, seq in self._ops if user_id is None or op.user_id == user_id]

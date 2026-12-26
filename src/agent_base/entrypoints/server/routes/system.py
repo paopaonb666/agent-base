@@ -11,6 +11,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse
 
 from agent_base.core.bootstrap import SUPERVISOR_MODULE
+from agent_base.core.storage.mysql_pool import render_pool_metrics
 from agent_base.entrypoints.server.deps import get_runtime, memory_or_none
 from agent_base.extensions.metrics import (
     CACHE_METRICS,
@@ -150,6 +151,7 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         + REDIS_METRICS.render()
         + LOCK_METRICS.render()
         + SERVER_METRICS.render()
+        + render_pool_metrics()
     )
     # 日志外送队列（ADR-015）：启用时追加四行无 label 计数。
     if rt.log_queue is not None:

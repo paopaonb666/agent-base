@@ -94,11 +94,21 @@ class _CoreSqlStoreBase:
         return self._thread_from_row(rows[0]) if rows else None
 
     async def claim_thread_index(self, entry: ThreadIndex) -> ThreadIndex:
+        row, _created = await self.claim_or_get_thread_index(entry)
+        return row
+
+    async def claim_or_get_thread_index(self, entry: ThreadIndex) -> tuple[ThreadIndex, bool]:
+        """原子认领并返回 ``(权威行, 是否本次新建)``（WP2 条目 9/77）。
+
+        合并了调用方原先的 ``get_thread_index`` 预检与 ``claim_thread_index``：
+        ``INSERT IGNORE`` 的 rowcount 直接给出 created 标志（1=新插，0=已存在），
+        省一次 SELECT 往返；属主永不翻转的语义与 ``claim_thread_index`` 一致。
+        """
         # 三条单语句各自原子（_execute/_fetch_all 每语句独立提交）：并发
         # 首发同一线程时 INSERT OR IGNORE 只有一家生效，输家的 UPDATE 匹配
         # 0 行、SELECT 读到赢家的行——属主永远不会被翻转。
         for _attempt in range(2):
-            await self._execute(
+            inserted = await self._execute(
                 self._insert_ignore_into(
                     "thread_index",
                     ("thread_id", "user_id", "module", "title", "created_at", "updated_at"),
@@ -121,7 +131,7 @@ class _CoreSqlStoreBase:
                 (entry.thread_id,),
             )
             if rows:
-                return self._thread_from_row(rows[0])
+                return self._thread_from_row(rows[0]), bool(inserted)
             # SELECT 读空（账本 T3，2026-11-22）：并发删除落在 INSERT 与
             # SELECT 之间——此前防御性回退返回调用方 entry 冒充权威行，
             # 属主校验（claimed.user_id != user_id）被穿透、已删线程被写入
@@ -281,13 +291,32 @@ class _CoreSqlStoreBase:
         return self._node_from_row(rows[0]) if rows else None
 
     async def list_nodes(
-        self, thread_id: str, *, include_deleted: bool = False
+        self,
+        thread_id: str,
+        *,
+        include_deleted: bool = False,
+        after_seq: int | None = None,
+        limit: int | None = None,
     ) -> list[MessageNode]:
-        sql = f"SELECT {self._NODE_COLUMNS} FROM message_nodes WHERE thread_id = ?"
-        if not include_deleted:
-            sql += " AND deleted_at IS NULL"
-        sql += " ORDER BY seq"
-        rows = await self._fetch_all(sql, (thread_id,))
+        """按 seq 升序列出节点；``after_seq``/``limit`` 支持分页（WP2 条目 11/81）。"""
+        sql = (
+            "SELECT node_id, seq, thread_id, parent_id, msg_id, role, content, content_json,"
+            " tool_calls_json, tool_call_id, name, status, attachments_json, label, starred,"
+            " archived, created_at, deleted_at FROM message_nodes WHERE thread_id = ?"
+            " AND (? = 1 OR deleted_at IS NULL)"
+            " AND (? IS NULL OR seq > ?)"
+            " ORDER BY seq LIMIT ?"
+        )
+        rows = await self._fetch_all(
+            sql,
+            (
+                thread_id,
+                1 if include_deleted else 0,
+                after_seq,
+                after_seq,
+                max(1, int(limit)) if limit is not None else 2**63 - 1,
+            ),
+        )
         return [self._node_from_row(row) for row in rows]
 
     async def update_node_meta(
@@ -355,3 +384,69 @@ class _CoreSqlStoreBase:
     async def delete_nodes_for_thread(self, thread_id: str) -> None:
         await self._execute("DELETE FROM message_nodes WHERE thread_id = ?", (thread_id,))
         await self._execute("DELETE FROM tree_pointers WHERE thread_id = ?", (thread_id,))
+
+    # -- outbox（WP2 条目 23；WP3 relay 消费） ---------------------------------
+    async def insert_outbox_event(self, event_id: str, event_type: str, payload_json: str) -> None:
+        await self._execute(
+            "INSERT INTO outbox_events"
+            " (event_id, event_type, payload_json, status, attempts, created_at)"
+            " VALUES (?, ?, ?, 'pending', 0, ?)",
+            (event_id, event_type, payload_json, self._to_sql_ts(time.time())),
+        )
+
+    async def list_pending_outbox_events(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows = await self._fetch_all(
+            "SELECT event_id, event_type, payload_json, attempts, created_at FROM outbox_events"
+            " WHERE status = 'pending' ORDER BY created_at, event_id LIMIT ?",
+            (max(1, limit),),
+        )
+        return [
+            {
+                "event_id": row[0],
+                "event_type": row[1],
+                "payload_json": row[2],
+                "attempts": int(row[3] or 0),
+                "created_at": self._from_sql_ts(row[4]),
+            }
+            for row in rows
+        ]
+
+    async def mark_outbox_published(self, event_id: str) -> None:
+        await self._execute(
+            "UPDATE outbox_events SET status = 'published', published_at = ? WHERE event_id = ?",
+            (self._to_sql_ts(time.time()), event_id),
+        )
+
+    async def mark_outbox_failed(self, event_id: str) -> None:
+        await self._execute(
+            "UPDATE outbox_events SET attempts = attempts + ? WHERE event_id = ?",
+            (1, event_id),
+        )
+
+    # -- task_idempotency（WP2 条目 24；WP3 worker 消费幂等） -------------------
+    async def claim_task_idempotency(self, task_id: str) -> bool:
+        now = self._to_sql_ts(time.time())
+        inserted = await self._execute(
+            self._insert_ignore_into(
+                "task_idempotency",
+                ("task_id", "status", "result_ref", "created_at", "updated_at"),
+            ),
+            (task_id, "pending", "", now, now),
+        )
+        return bool(inserted)
+
+    async def complete_task_idempotency(self, task_id: str, result_ref: str = "") -> None:
+        await self._execute(
+            "UPDATE task_idempotency SET status = 'done', result_ref = ?, updated_at = ?"
+            " WHERE task_id = ?",
+            (result_ref[:255], self._to_sql_ts(time.time()), task_id),
+        )
+
+    async def release_task_idempotency(self, task_id: str) -> None:
+        await self._execute("DELETE FROM task_idempotency WHERE task_id = ?", (task_id,))
+
+    async def get_task_idempotency(self, task_id: str) -> str | None:
+        rows = await self._fetch_all(
+            "SELECT status FROM task_idempotency WHERE task_id = ?", (task_id,)
+        )
+        return str(rows[0][0]) if rows else None
