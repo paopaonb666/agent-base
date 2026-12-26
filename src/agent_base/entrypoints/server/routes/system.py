@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import logging
 import time
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import PlainTextResponse
 
 from agent_base.core.bootstrap import SUPERVISOR_MODULE
 from agent_base.core.storage.mysql_pool import render_pool_metrics
-from agent_base.entrypoints.server.deps import get_runtime, memory_or_none
+from agent_base.entrypoints.server.deps import get_current_user, get_runtime, memory_or_none
 from agent_base.extensions.metrics import (
     CACHE_METRICS,
     LLM_METRICS,
@@ -97,6 +98,22 @@ async def health(request: Request) -> dict[str, Any]:
             components["checkpointer"] = "ok"
         except Exception:
             components["checkpointer"] = "error"
+    # MySQL 共享池（WP4 条目 113）：checkpointer 使用 MySQL 时显式探活，
+    # 让连接池/数据库故障在 /health 中可见（1s 超时，不阻塞探针）。
+    if rt.settings.checkpointer.backend == "mysql":
+        if rt.mysql_pool is not None:
+            try:
+
+                async def _ping_mysql() -> None:
+                    async with rt.mysql_pool.acquire() as conn, conn.cursor() as cur:
+                        await cur.execute("SELECT 1")
+
+                await asyncio.wait_for(_ping_mysql(), timeout=1.0)
+                components["mysql"] = "ok"
+            except Exception:
+                components["mysql"] = "error"
+        else:
+            components["mysql"] = components.get("checkpointer", "error")
     key = rt.settings.llm.api_key.get_secret_value().strip()
     if not key:
         components["model"] = "unconfigured"
@@ -148,10 +165,64 @@ async def health(request: Request) -> dict[str, Any]:
     return {"status": status, "components": components}
 
 
+@router.get("/v1/ops/status")
+async def ops_status(
+    request: Request,
+    user_id: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    """运维只读状态（WP4 条目 117）：队列深度、outbox 积压、缓存/锁指标。
+
+    需要身份鉴权（与其它用户作用域端点一致）；只读、不触发任何写操作。
+    """
+    rt = get_runtime(request)
+    queues: dict[str, Any] = {"enabled": rt.task_queue is not None, "depths": {}}
+    if rt.task_queue is not None:
+        try:
+            depths = await asyncio.wait_for(rt.task_queue.refresh_depths(), timeout=1.0)
+            queues["depths"] = {
+                name: {"ready": depth.ready, "consumers": depth.consumers}
+                for name, depth in depths.items()
+            }
+        except Exception as exc:
+            queues["error"] = f"{type(exc).__name__}: {exc}"
+    outbox: dict[str, Any] = {"pending": None}
+    store = rt.thread_index
+    count_fn = getattr(store, "count_pending_outbox_events", None)
+    if count_fn is not None:
+        try:
+            outbox["pending"] = await count_fn()
+        except Exception as exc:
+            outbox["error"] = f"{type(exc).__name__}: {exc}"
+    return {
+        "status": "ok",
+        "user_id": user_id,
+        "queues": queues,
+        "outbox": outbox,
+        "cache": CACHE_METRICS.snapshot(),
+        "locks": LOCK_METRICS.snapshot(),
+        "redis": {"enabled": rt.redis is not None},
+        "task_queue": {"enabled": rt.task_queue is not None},
+    }
+
+
 @router.get("/metrics")
 async def metrics_endpoint(request: Request) -> PlainTextResponse:
     metrics: Any = request.app.state.metrics
     rt = get_runtime(request)
+    # /metrics 鉴权（WP4 条目 119）：METRICS_TOKEN 非空时要求 Bearer 令牌；
+    # 未配置保持现状（不鉴权），避免破坏既有部署与测试。
+    expected_token = rt.settings.observability.metrics_token.get_secret_value()
+    if expected_token:
+        header = request.headers.get("authorization", "")
+        scheme, _, supplied = header.partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(
+            supplied.strip().encode("utf-8"), expected_token.encode("utf-8")
+        ):
+            return PlainTextResponse(
+                "unauthorized",
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     body = (
         metrics.render()
         + TOOL_METRICS.render_tool_metrics()

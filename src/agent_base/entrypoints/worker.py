@@ -35,6 +35,7 @@ from typing import Any, Protocol
 from agent_base.core.bootstrap import AgentRuntime, create_runtime
 from agent_base.core.config import Settings
 from agent_base.core.storage.tree import tree_turn_context
+from agent_base.extensions.observability import log_context, request_id, trace_id
 from agent_base.extensions.scheduler import (
     JOB_RUNNERS,
     run_audit_retention,
@@ -283,9 +284,18 @@ class TaskWorker:
             await asyncio.to_thread(self._source.nack, message, requeue=True)
             return "in_progress"
         try:
-            result = await asyncio.wait_for(
-                handler(self._rt, message.payload), timeout=self._timeout
-            )
+            headers = message.headers or {}
+            with (
+                request_id(str(headers.get("request_id") or "") or None),
+                trace_id(str(headers.get("trace_id") or "") or None),
+                log_context(
+                    thread_id=str(message.payload.get("thread_id") or "") or None,
+                    user_id=str(message.payload.get("user_id") or "") or None,
+                ),
+            ):
+                result = await asyncio.wait_for(
+                    handler(self._rt, message.payload), timeout=self._timeout
+                )
         except Exception as exc:
             await self._release_idempotency(message.message_id)
             logger.warning(

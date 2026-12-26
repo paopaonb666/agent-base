@@ -90,9 +90,14 @@ AOF 持久化，健康检查，命名卷——承载治理状态共享，ADR-012
 | 组件 | 取值 | 含义 |
 | --- | --- | --- |
 | `checkpointer` | `ok` / `error` / `unconfigured` | 探一次 `aget_tuple` |
+| `mysql` | `ok` / `error` | 仅 `CHECKPOINTER_BACKEND=mysql` 时出现；共享池 `SELECT 1`（1s 超时），池缺席时回退 checkpointer 结果 |
 | `model` | `ok` / `error` / `unconfigured` / `misconfigured` | 默认只做配置检查；`LLM_HEALTH_PROBE_MODEL=true` 才真实探活（30s 缓存） |
-| `memory` | `ok` / `degraded` / `error` | 仅 `MEMORY_ENABLED=true` 时出现；缺席不算降级 |
+| `memory` | `ok` / `degraded` / `error` | 仅 `MEMORY_ENABLED=true` 时出现；缺席不算降级；探针结果缓存 5s（WP4 条目 105） |
 | `redis` | `ok` / `error` | 仅 `REDIS_ENABLED=true` 时出现（ADR-012）；ping 失败算 degraded |
+| `log_queue` | `ok` / `error` | 仅 `LOG_QUEUE_ENABLED=true` 时出现（ADR-015） |
+| `rabbitmq` | `ok` / `error` | 仅 `TASK_QUEUE_ENABLED=true` 时出现（ADR-017）；1s 超时 ping |
+| `scheduler` | `ok` / `error` | 仅调度器启用时出现（ADR-007） |
+| `tool_resilience` | `ok` / `degraded` | 工具冷却/全局熔断时 degraded（ADR-009） |
 
 容器 `HEALTHCHECK` 只验证 HTTP 可应答（存活探针）。**就绪探针**应解析
 响应体并判断 `status == "ok"`——数据库断连时服务仍应被摘流，而不是继续接请求。
@@ -102,14 +107,53 @@ AOF 持久化，健康检查，命名卷——承载治理状态共享，ADR-012
 Prometheus 文本格式，主要指标：
 
 - `http_requests_total{method,route,status}` / `http_request_duration_seconds`（route 用模板，避免基数爆炸）
-- `tool_calls_total{tool,outcome}`、`memory_operations_total{op,outcome}`
+- `tool_calls_total{tool,outcome}`、`memory_operations_total{op,outcome}`（op 封闭集：add/update/delete/search/ingest/revoke/extract/consolidate/profile/summary/rerank，WP4 条目 112）
 - `cache_hits_total{cache}` / `cache_misses_total{cache}` / `cache_errors_total{cache}`（cache 封闭集：embedding / snapshot / bm25 / tool_vectors）
 - `redis_commands_total{cmd,status}` / `redis_command_duration_seconds{cmd}`（Redis 原语层埋点）
 - `lock_wait_seconds{lock}` / `lock_hold_seconds{lock}` / `lock_timeouts_total{lock}`（lock 封闭集：run / tree / capture）
-- `auth_nonce_replay_total` / `auth_nonce_redis_fallback_total` / `sse_mirror_dropped_total` / `rate_limit_rejected_total` / `idempotency_conflicts_total`
+- `auth_nonce_replay_total` / `auth_nonce_redis_fallback_total` / `sse_mirror_dropped_total` / `rate_limit_rejected_total` / `rate_limit_redis_fallback_total` / `idempotency_conflicts_total` / `idempotency_redis_fallback_total`
+- `mysql_pool_size/freesize/used/maxsize/waiters{pool}`（WP2 条目 4）
+- `rabbitmq_queue_ready{queue}` / `rabbitmq_queue_consumers{queue}`（WP3 条目 64；仅任务队列启用时出现）
 - `log_queue_*`（仅在 `LOG_QUEUE_ENABLED=true` 时出现，见 §4c）
 
+**鉴权（WP4 条目 119）**：`METRICS_TOKEN` 为空时保持现状（不鉴权）；非空时
+要求 `Authorization: Bearer <token>`，失败返回 401。生产环境建议配置令牌并
+仅允许监控系统访问。
+
+**慢请求告警（WP4 条目 115）**：`SLOW_REQUEST_THRESHOLD_SECONDS`（默认 1.0s）
+以上的非 SSE 请求会打一条 `slow request: method=... route=... status=...
+duration_ms=... request_id=... trace_id=...` WARNING 日志；SSE 长连接不告警。
+
+**追踪（WP4 条目 94/118）**：请求头 `traceparent`（W3C 格式）的 trace-id 会
+写入响应头 `X-Trace-ID`、日志字段 `trace_id` 以及任务/事件消息 headers；
+日志 JSON 同时带 `thread_id` / `user_id`（未知时为 `-`）。`X-Request-ID`
+仍按原契约回显与记录。
+
+**响应压缩（WP4 条目 92）**：客户端带 `Accept-Encoding: gzip` 且响应为
+JSON/文本类、体积 ≥ 1024 字节时自动 gzip；`text/event-stream` 明确不压缩。
+
+**CORS（WP4 条目 91）**：允许方法收紧为 `GET/POST/PATCH/DELETE/OPTIONS`，
+允许请求头为白名单（`Authorization`、`Content-Type`、`Accept`、
+`X-Request-ID`、`X-User-*`、`Idempotency-Key`、`Last-Event-ID`）。
+
 指标是**进程内聚合**：多 worker 时需在采集侧按 instance 聚合，不能假设单点数值。
+Prometheus 采集配置示例：
+
+```yaml
+scrape_configs:
+  - job_name: agent-base
+    metrics_path: /metrics
+    authorization:
+      credentials: <METRICS_TOKEN>
+    static_configs:
+      - targets: ["app-1:8000", "app-2:8000"]
+```
+
+多 worker 聚合口径：`*_total` 计数器用 `sum by (route,status) (rate(...[5m]))`；
+直方图 bucket 用 `sum by (le) (...)` 后计算分位数；`mysql_pool_*` 与
+`rabbitmq_queue_*` 是瞬时 gauge，按 instance 看或取 `max`/`sum`（按队列语义）。
+不要对 `*_count` 直接求 rate——它是滑动窗口样本数，不是累计计数（见
+`extensions/metrics.py` 模块 docstring）。
 
 ## 4. 单进程口径表（REDIS_ENABLED=false 时）
 
@@ -436,6 +480,218 @@ rabbitmqctl set_permissions -p agent-base-prod agent_base_prod ".*" ".*" ".*"
 （任务队列改为 `x-queue-type=quorum`，DLX/TTL 参数需复核）+ 负载均衡/独立
 vhost；本轮不实现，部署时需接受单节点风险并监控 `/health` 的 `rabbitmq`。
 
+## 4h. 中间件运维、容量与安全（WP4）
+
+### 4h.1 指标口径与多 worker 聚合（条目 114）
+
+- 所有指标都是**单进程口径**：`*_total` 是进程启动以来的累计计数，
+  `*_count`/bucket 是最近 1000 个样本的滑动窗口；`/metrics` 的
+  `METRICS_TOKEN` 非空时要求 Bearer 令牌（见 §3）。
+- 多 worker / 多副本部署：Prometheus 按 `instance` 抓取，计数器用
+  `sum by (...)` 聚合，直方图先 `sum by (le)` 再算分位数；不要对
+  `*_count` 求 `rate()`（它不是累计值）。
+- 关键告警建议：
+  - `http_request_duration_seconds` p95 持续超过 `SLOW_REQUEST_THRESHOLD_SECONDS`；
+  - `rabbitmq_queue_ready{queue=~"tasks\\..*"} > 1000` 持续 5m；
+  - `rabbitmq_queue_ready{queue=~"dlq\\..*"} > 0`；
+  - `mysql_pool_waiters{pool=...} > 0` 持续 1m（池耗尽）；
+  - `cache_errors_total` / `redis_commands_total{status="error"}` 增长；
+  - `lock_timeouts_total` 增长（锁竞争/死锁风险）；
+  - `memory_operations_total{outcome="error"}` 增长（记忆管线失败）。
+
+### 4h.2 容量规划基线（条目 122）
+
+本机基线（Windows、MySQL 5.7.44、`--schema runtime`、单进程、无 Redis；
+`experiments/api_bench/results-wp4-after2.md`，p50 毫秒）：
+
+| 场景 | p50 (ms) | 说明 |
+| --- | ---: | --- |
+| `GET /health` | 0.69 | 含 checkpointer + mysql 探活 |
+| `GET /v1/modules` | 0.29 | 纯内存 |
+| `GET /metrics` | 0.65 | 指标渲染 |
+| `GET /threads/{tid}`（历史 4 消息） | 2.19 | MySQL checkpointer |
+| `GET /threads/{tid}/tree` | 2.37 | 树查询 |
+| `POST /chat/invoke`（既有线程，SSE 全消费） | 61.17 | 脚本模型，无真实 LLM 延迟 |
+| `POST /chat/invoke`（新线程冷启动） | 44.02 | 同上 |
+| `POST /chat/files`（2KB 文档） | 4.50 | 解析 + 入库 |
+| `GET /files/{fid}/raw` | 0.79 | 列裁剪 + 池化 |
+| `DELETE /threads/{tid}` | 17.56 | 级联删除 |
+
+Redis 开启场景（`--redis`，`results-wp4-redis.md`）：`/health` p50 1.52ms、
+`/chat/invoke` 既有线程 146.67ms（含 SSE 事件镜像发布，事件越多开销越明显）、
+新线程 65.55ms、`/files/{fid}/raw` 0.72ms。两次无 Redis 复测的 invoke 波动
+较大（`results-wp4-after.md` 85.92ms vs `after2` 61.17ms），说明单机 bench
+受本机负载影响明显；容量规划应以生产同规格压测为准，本表只作回归基线。
+
+规划建议：单 worker 以 p95 < 200ms（不含真实 LLM）为基线；每增加 1 个 API
+worker 需同步评估 MySQL 连接池总上限（`MYSQL_POOL_SIZE × 组件数 × worker 数`
+不超过 MySQL `max_connections` 的 70%）、Redis 连接数与 RabbitMQ 预取数；
+worker 进程数按任务队列积压（`rabbitmq_queue_ready`）水平扩容，而不是按 API
+QPS 扩容。
+
+### 4h.3 中间件故障模式、降级、扩容与备份恢复（条目 123）
+
+| 依赖 | 故障表现 | 应用行为 | 恢复 |
+| --- | --- | --- | --- |
+| MySQL | 连接失败/超时/主从切换 | `/health` 的 `mysql`/`checkpointer` 为 `error`，整体 `degraded`；读请求失败返回 5xx；写请求不静默成功 | 连接池自动重连（`run_with_mysql_retry` 对瞬时错误退避重试）；恢复后无需重启 |
+| Redis | 连接失败/超时 | 启用即承诺：启动时连不上拒绝启动；运行中 nonce/锁/快照/限流/幂等按 ADR-012 分级回退进程内或 fail-open/fail-closed，`/health` 的 `redis` 为 `error` | 恢复后自动重连；多 worker 下回退期间防重放/锁语义降级为单进程 |
+| RabbitMQ | 连接失败/发布失败/队列积压 | 任务发布失败回退进程内执行（API 侧）；日志外送后台重连；`/health` 的 `rabbitmq`/`log_queue` 为 `error`；worker 断线指数退避重连 | 恢复后自动续上；积压看 `rabbitmq_queue_ready`，DLQ 人工重放（条目 68 未实现） |
+| 磁盘/上传 | 磁盘满/解析失败 | 上传 4xx/5xx 可读错误；日志消费写盘失败达到上限后 ack 丢弃并告警 | 清理卷/扩容；日志保留期见 §4c |
+
+扩容顺序：先确认 MySQL 连接池与慢查询（§4f），再扩 API worker（需 Redis
+共享层）；任务型负载优先扩 `agent-base-worker`；RabbitMQ 单节点是当前 HA
+边界（§4g）。备份恢复沿用 §4f 的 `scripts/backup_mysql.sh` 与恢复演练步骤，
+恢复后核对两条 Alembic 链版本与关键表行数。
+
+### 4h.4 MySQL 最小权限账号（条目 125）
+
+生产不要用 `root`。应用账号只需业务表 DML；迁移账号额外需要 DDL：
+
+```sql
+-- 应用账号（API / worker 共用；密码用密钥管理系统注入，勿写进仓库）
+CREATE USER 'agent_base_app'@'%' IDENTIFIED BY '***';
+GRANT SELECT, INSERT, UPDATE, DELETE ON agent_base.* TO 'agent_base_app'@'%';
+
+-- 迁移账号（仅部署/升级时使用）
+CREATE USER 'agent_base_migrate'@'%' IDENTIFIED BY '***';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES
+  ON agent_base.* TO 'agent_base_migrate'@'%';
+```
+
+应用侧配置 `CHECKPOINTER_MYSQL_USER=agent_base_app` 与对应密码；迁移时临时
+使用 `agent_base_migrate`。不要授予 `GRANT OPTION`、`FILE`、`SUPER` 或全局
+`*.*` 权限；只读报表另建只读账号。生产启动时 `ensure_production_ready`
+会拒绝占位密码（`agent`）与缺失连接参数。
+
+### 4h.5 密钥轮换窗口（条目 126）
+
+`MEMORY_AUTH_SECRET` 支持逗号分隔多个密钥（新密钥放首位，旧密钥保留到
+轮换窗口结束）：
+
+```bash
+# 1) 双密钥窗口：新密钥签发，旧密钥仍可验证
+MEMORY_AUTH_SECRET="new-secret,old-secret"
+# 2) 客户端切到新密钥并观察 401 归零
+# 3) 窗口结束后只保留新密钥
+MEMORY_AUTH_SECRET="new-secret"
+```
+
+签名校验对每个候选密钥做常量时间比较，任一匹配即通过；nonce 防重放只在
+签名通过后记账。轮换期间旧密钥仍可重放窗口内的请求，窗口长度由
+`MEMORY_AUTH_REPLAY_WINDOW_SECONDS` 控制，建议轮换后至少等待 2×窗口再移除旧密钥。
+
+### 4h.6 SQL 注入审计锁（条目 127）
+
+`scripts/audit_sql_injection.py` 用 AST 扫描 `src` 与 `packages` 中的
+f-string SQL：SQL 片段里只允许静态标识符常量（列名/占位符/表名白名单）
+插值，任何用户输入或动态变量都会报错退出 1。CI 与本地交付前运行：
+
+```bash
+python scripts/audit_sql_injection.py
+```
+
+新增 SQL 必须参数化（`%s` / `?`）；表名/列名只能来自代码常量，不能拼接
+请求参数。审计脚本本身由 `tests/test_scripts.py` 做导入与坏样例回归。
+
+### 4h.7 工具沙箱与执行边界（条目 128）
+
+- `python_repl` 默认关闭（exec 级能力）；开启前必须确认部署隔离边界；
+- 工具执行有超时、重试/黑名单/全局熔断（ADR-009）与全量审计（`tool_call_records`）；
+- 工具审批（ADR-005）对高风险工具/安全级别生效，审批前不执行；
+- 容器以非 root（uid/gid 10001）运行，只挂载必要卷；不要把 Docker socket、
+  宿主机目录或云凭据挂进应用容器；
+- MCP/外部工具按可信来源配置，工具参数校验与输出截断由基座统一处理；
+- 上传文件解析在独立线程池执行并受大小上限约束（§6）。
+
+### 4h.8 上传扫描钩子（条目 129）
+
+默认 no-op；部署可在应用启动时注入同步或异步扫描钩子：
+
+```python
+from agent_base.entrypoints.server.routes.files import set_upload_scan_hook
+
+async def scan(filename: str, data: bytes) -> None:
+    if await clamav_scan_bytes(data) != "clean":
+        raise ValueError("infected")
+
+set_upload_scan_hook(scan)
+```
+
+钩子抛异常时上传返回 400（`上传文件未通过安全扫描`），文件不会落库；钩子
+在图片 magic 校验与文档解析之前执行。扫描失败/超时应按拒绝处理（fail-closed），
+不要把异常吞掉。
+
+### 4h.9 敏感配置检查（条目 134）
+
+`Settings.ensure_production_ready()` 在启动时快速失败：
+
+- `CORS_ORIGINS="*"` 任何环境都拒绝；
+- `ENV=production` 时要求 `LLM_API_KEY` 非空；`MEMORY_ENABLED=true` 时要求
+  `MEMORY_AUTH_SECRET` 非空；
+- `CHECKPOINTER_BACKEND=mysql` 时要求 user/database/password 非空，且拒绝
+  占位密码 `agent`；
+- `LOG_QUEUE_ENABLED=true` / `TASK_QUEUE_ENABLED=true` 时拒绝占位密码
+  `agentbase`；
+- `METRICS_TOKEN` 建议生产非空；`SLOW_REQUEST_THRESHOLD_SECONDS` 必须为有限正数。
+
+日志与错误信息不打印密钥/密码原文；`.env` 不提交仓库，生产用密钥管理或
+容器 secret 注入。
+
+### 4h.10 降级演练清单（条目 131）
+
+建议每季度在 staging 演练并记录：
+
+1. **Redis 故障**：停 Redis → 新请求应回退进程内（或按配置 fail-open/closed），
+   `/health` 的 `redis=error`、整体 `degraded`；恢复后自动重连。
+2. **MySQL 故障**：停 MySQL → `/health` 的 `mysql/checkpointer=error`，读请求
+   返回 5xx 而非静默空数据；恢复后连接池自愈。
+3. **RabbitMQ 故障**：停 RabbitMQ → 任务发布回退进程内、日志外送后台重连，
+   `/health` 的 `rabbitmq/log_queue=error`；恢复后队列继续消费。
+4. **指标鉴权**：配置 `METRICS_TOKEN` 后无令牌 401、正确 Bearer 200；确认
+   Prometheus 采集配置已带令牌。
+5. **备份恢复**：按 §4f 从备份恢复临时库，核对两条 Alembic 链版本与关键表
+   行数，再切换演练流量。
+6. **慢请求/追踪**：调低 `SLOW_REQUEST_THRESHOLD_SECONDS` 验证告警日志带
+   `request_id`/`trace_id`；带 `traceparent` 请求验证响应 `X-Trace-ID`。
+
+### 4h.11 依赖健康（条目 143）
+
+- `pymysql>=1.1,<1.2.1`：aiomysql 0.3.2 在模块导入时依赖
+  `pymysql.converters.escape_string`；pymysql 1.2.1 移除该符号后导入失败，
+  且 BLOB 参数（记忆向量）会抛 `TypeError`。aiomysql 修复前保持上限，升级
+  时需同时验证记忆向量读写与迁移链。
+- `pika>=1.5.2`：任务队列/日志外送使用其阻塞连接与 publisher confirm；
+  低于该版本缺少所需 API/类型标注。
+- `redis>=5.0`：使用 `redis.asyncio` 与 Lua 脚本；`REDIS_ENABLED=false` 时
+  不导入客户端。
+- `langgraph-checkpoint-mysql[aiomysql]>=2.0`：MySQL checkpointer；升级时
+  同步跑两条迁移链与 `tests/test_storage_mysql_ddl.py`。
+
+### 4h.12 bench 场景扩展（条目 139）
+
+`experiments/api_bench/bench_api.py` 支持：
+
+- `--schema runtime`：运行时自举 DDL（MySQL 5.7 兼容路径）；
+- `--redis`（等价 `BENCH_REDIS=1`）：开启 Redis 共享层，测 SSE 镜像/锁/
+  nonce 开销；键前缀 `agent-base-bench:` 隔离；
+- `BENCH_STREAM_TOKENS=N`：模型逐 token 流式输出 N 个分块（测 SSE 镜像开销）；
+- `--tag`：结果写入 `results-<tag>.{json,md}`。
+
+多 worker/队列场景需在真实 compose/集群环境压测（本机 bench 为单进程）；
+结果文件：`results-wp4-after.md`、`results-wp4-after2.md`、
+`results-wp4-redis.md`。
+
+### 4h.13 文档索引（条目 144）
+
+- 部署与运维：`docs/deployment.md`（本文件，§3 健康/指标、§4b Redis、
+  §4c 日志外送、§4f 慢查询/备份、§4g 任务队列、§4h 中间件运维与安全）；
+- 架构决策：`docs/adr/012-redis-shared-state.md`、
+  `docs/adr/015-log-queue-shipping.md`、
+  `docs/adr/017-rabbitmq-task-queue.md`；
+- 本地计划/审计文档（`docs/plans/` 被 `.gitignore` 忽略，不随仓库发布）：
+  `2026-12-26-middleware-core-plan.md`、`2026-12-26-middleware-implementation-handoff.md`、
+  `2026-12-26-middleware-optimization-audit.md`。
+
 ## 5. 数据库迁移（MySQL）
 
 表结构由 Alembic 版本化管理，**两条独立的链**：
@@ -507,6 +763,8 @@ python -m alembic -c packages/agent-base-memory/alembic.ini downgrade base
 - `X-User-Timestamp`：unix 秒，须落在 `now ± MEMORY_AUTH_REPLAY_WINDOW_SECONDS`
   （默认 300s）内，否则 401；
 - `X-User-Nonce`：可选；在同一窗口内重复出现即 401（重放拒绝），缓存按进程持有。
+- `MEMORY_AUTH_SECRET` 支持逗号分隔多密钥（新密钥在前、旧密钥保留至轮换窗口结束），
+  任一匹配即通过；轮换步骤见 §4h.5。
 
 签名生成：
 
@@ -521,9 +779,14 @@ production 且 `MEMORY_ENABLED=true` 时未配 `MEMORY_AUTH_SECRET` 会**拒绝�
 
 ### 其它边界
 
-- 上传文件按 magic bytes 校验图片、文档解析有输入/输出上限；
-- 工具执行有超时与全量审计；`python_repl` 默认关闭（exec 级能力）；
-- 日志中的 key/secret 不进明文；`/metrics` 不暴露身份；
+- 上传文件按 magic bytes 校验图片、文档解析有输入/输出上限；可注入病毒/内容
+  扫描钩子（§4h.8），拒绝时不落库；
+- 工具执行有超时与全量审计；`python_repl` 默认关闭（exec 级能力）；沙箱边界见 §4h.7；
+- 日志中的 key/secret 不进明文；`/metrics` 不暴露身份；`METRICS_TOKEN` 非空时
+  `/metrics` 要求 Bearer 令牌（§3）；
+- MySQL 使用最小权限账号（§4h.4）；SQL 注入由 `scripts/audit_sql_injection.py`
+  静态审计锁把关（§4h.6）；
+- 生产启动检查拒绝占位密码/缺失密钥/通配 CORS（§4h.9）；
 - nonce 缓存是单进程口径，多 worker 必须由网关兜底（见口径表）。
 
 ## 7. 容器用法
@@ -566,5 +829,9 @@ docker compose up --build
 
 - `docs/adr/001-langgraph-as-runtime.md`：运行时选型与 CVE 地板；
 - `docs/adr/002-module-contract.md`：显式清单与 fail-fast；
+- `docs/adr/012-redis-shared-state.md`：Redis 共享状态层与分级降级；
+- `docs/adr/015-log-queue-shipping.md`：日志外送队列；
+- `docs/adr/017-rabbitmq-task-queue.md`：RabbitMQ 任务队列与事件总线；
 - `docs/module-guide.md`：新增模块；
-- `docs/design-review.md`：已知边界（H2–H6）与质量门。
+- `docs/design-review.md`：已知边界（H2–H6）与质量门；
+- 中间件运维/容量/安全：本文件 §4h。

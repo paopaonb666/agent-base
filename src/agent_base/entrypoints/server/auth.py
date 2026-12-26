@@ -99,7 +99,10 @@ class HmacHeaderAuth:
         else:
             user_id = raw
         secret = settings.memory.auth_secret.get_secret_value().strip()
-        if secret:
+        # 密钥轮换窗口（WP4 条目 126）：MEMORY_AUTH_SECRET 支持逗号分隔多个
+        # 密钥，任一匹配即通过；新密钥放首位、旧密钥保留至窗口结束。
+        secrets = [part.strip() for part in secret.split(",") if part.strip()]
+        if secrets:
             window = settings.memory.auth_replay_window_seconds
             timestamp = ""
             nonce = ""
@@ -133,12 +136,18 @@ class HmacHeaderAuth:
             else:
                 message = user_id
             sig = request.headers.get("X-User-Sig") or ""
-            expected = hmac.new(
-                secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256
-            ).hexdigest()
             # 非 ASCII 签名头（代理/原始字节按 latin-1 解码）会让
             # compare_digest 抛 TypeError——按 401 拒绝而非 500（R2-01）。
-            if not sig.isascii() or not hmac.compare_digest(sig, expected):
+            matched = False
+            if sig.isascii():
+                for candidate in secrets:
+                    expected = hmac.new(
+                        candidate.encode("utf-8"), message.encode("utf-8"), hashlib.sha256
+                    ).hexdigest()
+                    if hmac.compare_digest(sig, expected):
+                        matched = True
+                        break
+            if not matched:
                 raise HTTPException(
                     status_code=401,
                     detail="X-User-Sig 缺失或不正确：该部署已启用记忆身份鉴权",

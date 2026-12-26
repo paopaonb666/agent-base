@@ -43,6 +43,21 @@ TOOL_OUTCOMES: tuple[str, ...] = ("ok", "timeout", "error", "blocked", "cancelle
 # 同一个封闭集。
 MEMORY_OUTCOMES: tuple[str, ...] = ("ok", "error", "degraded")
 
+# 记忆操作名的封闭枚举（WP4 条目 112）：label 不接纳任意字符串，防基数爆炸。
+MEMORY_OPS: tuple[str, ...] = (
+    "add",
+    "update",
+    "delete",
+    "search",
+    "ingest",
+    "revoke",
+    "extract",
+    "consolidate",
+    "profile",
+    "summary",
+    "rerank",
+)
+
 
 class _LabeledHistogram:
     """计数器 + 滑动窗口延迟直方图的公共基类（M1）。
@@ -168,7 +183,9 @@ class MemoryMetrics(_LabeledHistogram):
         self.bucket_prefix = "memory_duration_seconds"
 
     def observe(self, op: str, outcome: str, duration: float) -> None:
-        """记录一次已完成的记忆操作；outcome 必须属于 MEMORY_OUTCOMES。"""
+        """记录一次已完成的记忆操作；op/outcome 必须属于封闭枚举。"""
+        if op not in MEMORY_OPS:
+            raise ValueError(f"unknown memory op {op!r}; expected {MEMORY_OPS}")
         if outcome not in MEMORY_OUTCOMES:
             raise ValueError(f"unknown memory outcome {outcome!r}; expected {MEMORY_OUTCOMES}")
         self._record((op, outcome), op, duration)
@@ -277,6 +294,17 @@ class CacheMetrics:
         self._check(cache)
         self._errors[cache] = self._errors.get(cache, 0) + 1
 
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        """当前各缓存的命中/未命中/错误计数（运维只读 API 用）。"""
+        return {
+            cache: {
+                "hits": self._hits.get(cache, 0),
+                "misses": self._misses.get(cache, 0),
+                "errors": self._errors.get(cache, 0),
+            }
+            for cache in CACHE_NAMES
+        }
+
     def render(self) -> str:
         lines: list[str] = []
         for cache in CACHE_NAMES:
@@ -378,6 +406,24 @@ class LockMetrics:
             lines.append(f'{name}_sum{{lock="{lock}"}} {sum(durations):.6f}')
             lines.append(f'{name}_count{{lock="{lock}"}} {len(durations)}')
         return lines
+
+    @staticmethod
+    def _snapshot_series(series: dict[str, deque[float]]) -> dict[str, dict[str, float]]:
+        return {
+            lock: {
+                "count": len(durations),
+                "avg_seconds": (sum(durations) / len(durations)) if durations else 0.0,
+            }
+            for lock, durations in sorted(series.items())
+        }
+
+    def snapshot(self) -> dict[str, object]:
+        """当前锁等待/持有样本与超时计数（运维只读 API 用）。"""
+        return {
+            "waits": self._snapshot_series(self._waits),
+            "holds": self._snapshot_series(self._holds),
+            "timeouts": dict(sorted(self._timeouts.items())),
+        }
 
     def render(self) -> str:
         lines = self._render_histogram("lock_wait_seconds", self._waits)

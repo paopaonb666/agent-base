@@ -185,6 +185,9 @@ class CoreMemoryStore:
         pending.sort(key=lambda item: (item["created_at"], item["event_id"]))
         return pending[: max(1, limit)]
 
+    async def count_pending_outbox_events(self) -> int:
+        return sum(1 for item in self._outbox.values() if item["status"] == "pending")
+
     async def mark_outbox_published(self, event_id: str) -> None:
         item = self._outbox.get(event_id)
         if item is not None:

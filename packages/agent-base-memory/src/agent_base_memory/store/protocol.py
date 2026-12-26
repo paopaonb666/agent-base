@@ -125,7 +125,15 @@ class AuditRepo(Protocol):
 
     async def record_ops(self, ops: Sequence[MemoryOp]) -> None: ...
 
-    async def list_ops(self, user_id: str | None = None, limit: int = 100) -> list[MemoryOp]: ...
+    async def list_ops(
+        self,
+        user_id: str | None = None,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+    ) -> list[MemoryOp]: ...
 
     async def delete_old_ops(self, cutoff: float) -> int: ...
 

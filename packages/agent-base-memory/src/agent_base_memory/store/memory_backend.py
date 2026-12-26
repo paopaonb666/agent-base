@@ -238,10 +238,25 @@ class MemoryMemoryStore:
         self._versions = [(v, seq) for v, seq in self._versions if v.created_at >= cutoff]
         return before - len(self._versions)
 
-    async def list_ops(self, user_id: str | None = None, limit: int = 100) -> list[MemoryOp]:
-        pairs = [(op, seq) for op, seq in self._ops if user_id is None or op.user_id == user_id]
+    async def list_ops(
+        self,
+        user_id: str | None = None,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+    ) -> list[MemoryOp]:
+        pairs = [
+            (op, seq)
+            for op, seq in self._ops
+            if (user_id is None or op.user_id == user_id)
+            and (since_ts is None or op.created_at >= since_ts)
+            and (until_ts is None or op.created_at <= until_ts)
+        ]
         pairs.sort(key=lambda pair: (pair[0].created_at, pair[1]), reverse=True)
-        return [op for op, _ in pairs[: max(1, limit)]]
+        start = max(0, offset)
+        return [op for op, _ in pairs[start : start + max(1, limit)]]
 
     async def record_version(self, version: MemoryVersion) -> None:
         self._op_counter += 1

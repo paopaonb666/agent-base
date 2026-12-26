@@ -64,6 +64,9 @@ if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
 
 logger = logging.getLogger(__name__)
 
+# /health 探针结果缓存（WP4 条目 105）：LB 高频轮询下避免每次打存储/embedding。
+HEALTH_PROBE_TTL_SECONDS = 5.0
+
 
 class MemoryService:
     """记忆系统门面：一个实例服务整个运行时（三种后端一致）。"""
@@ -82,6 +85,7 @@ class MemoryService:
         self.store = store
         self.embedder = embedder
         self._settings = settings
+        self._health_probe_cache: tuple[float, str] | None = None
         self._llm = llm
         # 检索精排（ADR-004）：默认按 settings 装配（未启用 → NullReranker）；
         # 参数注入供测试与自定义实现替换。
@@ -567,14 +571,21 @@ class MemoryService:
         降级 BM25，服务仍在但能力受损）。embedding 探测带 TTL 缓存，
         不会被 LB 轮询打爆。
         """
+        now = time.monotonic()
+        cached = self._health_probe_cache
+        if cached is not None and now - cached[0] < HEALTH_PROBE_TTL_SECONDS:
+            return cached[1]
         try:
             await self.store.list_ops(limit=1)
         except Exception:
             logger.warning("memory: health probe failed", exc_info=True)
+            self._health_probe_cache = (now, "error")
             return "error"
         probe = getattr(self.embedder, "probe", None)
         if probe is not None and await probe() == "error":
+            self._health_probe_cache = (now, "degraded")
             return "degraded"
+        self._health_probe_cache = (now, "ok")
         return "ok"
 
     async def backfill_embeddings(self, *, batch: int = 32) -> int:

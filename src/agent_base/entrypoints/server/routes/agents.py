@@ -990,19 +990,45 @@ async def list_tool_calls(
     request: Request,
     user_id: str = Depends(get_current_user),
     limit: int = 100,
+    offset: int = 0,
+    since: float | None = None,
+    until: float | None = None,
 ) -> dict[str, Any]:
-    """返回某会话的工具调用审计记录（按时间升序，最新在末尾）。"""
+    """返回某会话的工具调用审计记录（按时间升序，最新在末尾）。
+
+    支持 ``offset`` 分页与 ``since``/``until``（unix 秒）时间窗；
+    响应附 ``total`` 与 ``next_offset``（无更多时为 null）。
+    """
     rt = get_runtime(request)
     if not known_module(rt, module):
         raise HTTPException(status_code=404, detail=f"unknown module {module!r}")
+    if since is not None and until is not None and until < since:
+        raise HTTPException(status_code=400, detail="until must be >= since")
     await _thread_owner_or_404(rt, module, thread_id, user_id)
     recorder = rt.tool_recorder
     if recorder is None:
         return {"tool_calls": []}
-    records = await recorder.list_for_thread(
-        str(ThreadId(module=module, raw=thread_id)), limit=max(1, min(limit, 500))
+    full_thread_id = str(ThreadId(module=module, raw=thread_id))
+    page_limit = max(1, min(limit, 500))
+    page_offset = max(0, offset)
+    count_fn = getattr(recorder, "count_for_thread", None)
+    total = (
+        await count_fn(full_thread_id, since_ts=since, until_ts=until)
+        if count_fn is not None
+        else None
     )
-    return {"tool_calls": records}
+    records = await recorder.list_for_thread(
+        full_thread_id,
+        limit=page_limit,
+        offset=page_offset,
+        since_ts=since,
+        until_ts=until,
+    )
+    if total is not None:
+        next_offset = page_offset + page_limit if page_offset + page_limit < total else None
+    else:
+        next_offset = page_offset + page_limit if len(records) >= page_limit else None
+    return {"tool_calls": records, "total": total, "next_offset": next_offset}
 
 
 @router.get("/{module}/threads/{thread_id}/plan")

@@ -42,6 +42,7 @@ from agent_base.extensions.amqp import (
     declare_queue,
     import_pika,
 )
+from agent_base.extensions.observability import get_trace_id, new_trace_id
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.core.config import TaskQueueSettings
@@ -331,6 +332,7 @@ class TaskQueuePublisher:
             "task_type": task_type,
             "attempt": 0,
             "message_id": mid,
+            "trace_id": get_trace_id() or new_trace_id(),
         }
         for key, value in (headers or {}).items():
             if value:
@@ -377,7 +379,11 @@ class TaskQueuePublisher:
                 event_type,
                 body,
                 message_id=mid,
-                headers={"event_type": event_type, "message_id": mid},
+                headers={
+                    "event_type": event_type,
+                    "message_id": mid,
+                    "trace_id": get_trace_id() or new_trace_id(),
+                },
             )
         except Exception as exc:
             self._last_error = f"{type(exc).__name__}: {exc}"

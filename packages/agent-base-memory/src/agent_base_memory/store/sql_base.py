@@ -617,14 +617,43 @@ class _SqlMemoryStoreBase(_CoreSqlStoreBase):
     # 同一秒内多条 op 的稳定次序：MySQL 用自增 seq。
     _OPS_TIEBREAK = "seq DESC"
 
-    async def list_ops(self, user_id: str | None = None, limit: int = 100) -> list[MemoryOp]:
-        sql = f"SELECT {self._OP_COLUMNS} FROM memory_ops"
-        params: list[Any] = []
-        if user_id is not None:
-            sql += " WHERE user_id = ?"
-            params.append(user_id)
-        sql += f" ORDER BY created_at DESC, {self._OPS_TIEBREAK} LIMIT ?"
-        params.append(max(1, limit))
+    async def list_ops(
+        self,
+        user_id: str | None = None,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+    ) -> list[MemoryOp]:
+        if offset <= 0 and since_ts is None and until_ts is None:
+            sql = f"SELECT {self._OP_COLUMNS} FROM memory_ops"
+            params: list[Any] = []
+            if user_id is not None:
+                sql += " WHERE user_id = ?"
+                params.append(user_id)
+            sql += f" ORDER BY created_at DESC, {self._OPS_TIEBREAK} LIMIT ?"
+            params.append(max(1, limit))
+        else:
+            clauses: list[str] = []
+            params = []
+            if user_id is not None:
+                clauses.append("user_id = ?")
+                params.append(user_id)
+            if since_ts is not None:
+                clauses.append("created_at >= ?")
+                params.append(self._to_sql_ts(since_ts))
+            if until_ts is not None:
+                clauses.append("created_at <= ?")
+                params.append(self._to_sql_ts(until_ts))
+            sql = (
+                "SELECT op_id, op, user_id, agent_id, thread_id, detail_json, status,"
+                " error_text, duration_ms, created_at FROM memory_ops"
+            )
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY created_at DESC, seq DESC LIMIT ? OFFSET ?"
+            params.extend([max(1, limit), max(0, offset)])
         rows = await self._fetch_all(sql, params)
         return [self._op_from_row(row) for row in rows]
 
