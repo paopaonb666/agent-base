@@ -190,6 +190,23 @@ async def test_core_mysql_store_bootstraps_and_round_trips() -> None:
             await store.delete_nodes_for_thread("ddl:t1")
             assert await store.get_current_node("ddl:t1") is None
 
+            # 保留期清理的候选枚举（perf B2）：真实时间列上的严格小于、
+            # 最久未活跃在前、LIMIT 封顶。
+            ancient = time.time() - 200 * 86400
+            for tid, owner, ts in (
+                ("ddl:t0", "alice", ancient),
+                ("ddl:t2", "bob", ancient + 100 * 86400),  # 100 天前：介于两者之间
+            ):
+                await store.claim_thread_index(
+                    ThreadIndex(
+                        thread_id=tid, user_id=owner, module="chat", created_at=ts, updated_at=ts
+                    )
+                )
+            cutoff = time.time() - 30 * 86400
+            assert await store.list_idle_threads(cutoff, 10) == ["ddl:t0", "ddl:t2"]
+            assert await store.list_idle_threads(cutoff, 1) == ["ddl:t0"]
+            assert await store.list_idle_threads(ancient - 1.0, 10) == []  # 没有更早的
+
             pool = await store._get_pool()
             async with pool.acquire() as conn, conn.cursor() as cur:
                 await cur.execute(

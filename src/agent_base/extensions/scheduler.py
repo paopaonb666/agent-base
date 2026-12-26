@@ -28,6 +28,9 @@ from typing import TYPE_CHECKING, Any
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 
+from agent_base.core.storage.tree import TreeBusyError
+from agent_base.core.threads import purge_thread_data
+
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.core.bootstrap import AgentRuntime
     from agent_base.core.config import Settings
@@ -374,9 +377,141 @@ async def _run_miner_batch(rt: AgentRuntime, params: dict[str, Any]) -> dict[str
     return await run_miner_batch(rt, goals=goals, user_id=user_id)
 
 
+# ─────────────────────────── 对话保留期清理（perf B2） ───────────────────────────
+
+RETENTION_LOCK = "lock:thread_retention"
+
+
+async def _renew_lock_heartbeat(redis: Any, name: str, token: str, ttl_seconds: int) -> None:
+    """持锁期间每 TTL/3 续租（compare-and-expire），直到被取消。"""
+    interval = max(1.0, ttl_seconds / 3.0)
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            renewed = await redis.renew_lock(name, token, ttl_seconds=ttl_seconds)
+        except Exception:
+            logger.warning("scheduler: 锁续租请求失败（%s，下个心跳重试）", name, exc_info=True)
+            continue
+        if not renewed:
+            logger.warning(
+                "scheduler: 锁续租失败（%s，锁已易主）——另一实例可能已接手，"
+                "本实例继续完成当前批（下轮触发按新锁仲裁）",
+                name,
+            )
+
+
+async def run_thread_retention(rt: AgentRuntime, *, force_dry_run: bool = False) -> dict[str, Any]:
+    """删除超过 ``max_idle_days`` 未活跃的线程及其全部数据。
+
+    状态库只增不减：langgraph 每个超级步写一份全量 checkpoint，体积随
+    对话轮数线性增长，此前没有任何保留/清理机制。候选来自
+    ``thread_index.updated_at``（invoke 每轮经 ``claim_thread_index`` 刷新，
+    是准确的最后活跃时间）；每轮至多 ``batch_size`` 条，单条失败不中断
+    批次；多实例经 Redis 全局锁去重（抢不到即让位），持锁期间心跳续租。
+
+    两道闸（``RetentionSettings``）：``enabled`` 默认 False——删数据的功能
+    必须显式打开；``dry_run`` 默认 True——首次运行只逐条打日志（线程 id
+    与闲置天数），确认无误再关。``force_dry_run`` 只能把运行推向只读
+    （任务参数 ``{"dry_run": true}``），不能反向关掉配置里的 dry_run。
+    """
+    settings = rt.settings.retention
+    if not settings.enabled:
+        logger.warning(
+            "scheduler: RETENTION_ENABLED=false，thread_retention 不执行"
+            "（删数据的功能必须显式打开）"
+        )
+        return {"processed": 0, "skipped": 0, "failed": 0, "dry_run": True, "reason": "disabled"}
+    if rt.thread_index is None or rt.checkpointer is None:
+        logger.warning("scheduler: thread_index/checkpointer 未装配，thread_retention 无事可做")
+        return {
+            "processed": 0,
+            "skipped": 0,
+            "failed": 0,
+            "dry_run": True,
+            "reason": "storage_unavailable",
+        }
+    dry_run = settings.dry_run or force_dry_run
+    counts: dict[str, Any] = {"processed": 0, "skipped": 0, "failed": 0, "dry_run": dry_run}
+
+    # 多实例去重（ADR-012）：不等待，抢不到即让位（另一实例正在跑）。
+    lock_token: str | None = None
+    locked_out = False
+    if rt.redis is not None:
+        lock_token = await rt.redis.acquire_lock(
+            RETENTION_LOCK,
+            ttl_seconds=rt.settings.redis.lock_ttl_seconds,
+            acquire_timeout_seconds=0.0,
+        )
+        locked_out = lock_token is None
+    if locked_out:
+        logger.info("scheduler: 保留期清理全局锁被持有（其他实例在跑），本实例让位")
+        return {**counts, "reason": "locked"}
+
+    renew_task: asyncio.Task[None] | None = None
+    try:
+        if rt.redis is not None and lock_token is not None:
+            renew_task = asyncio.create_task(
+                _renew_lock_heartbeat(
+                    rt.redis, RETENTION_LOCK, lock_token, rt.settings.redis.lock_ttl_seconds
+                )
+            )
+        older_than = time.time() - settings.max_idle_days * 86400.0
+        candidates = await rt.thread_index.list_idle_threads(older_than, settings.batch_size)
+        for thread_id in candidates:
+            # 删除前复核：枚举之后该线程可能又活跃了（或已被别处删除）。
+            # 删掉一段刚用过的对话是本功能最坏的失误——宁可本轮放过。
+            entry = await rt.thread_index.get_thread_index(thread_id)
+            if entry is None or entry.updated_at >= older_than:
+                counts["skipped"] += 1
+                continue
+            if dry_run:
+                idle_days = (time.time() - entry.updated_at) / 86400.0
+                logger.info(
+                    "thread_retention: [dry-run] 将删除线程 %s（闲置 %.1f 天，阈值 %d 天）",
+                    thread_id,
+                    idle_days,
+                    settings.max_idle_days,
+                )
+                counts["processed"] += 1
+                continue
+            try:
+                await purge_thread_data(rt, thread_id)
+            except TreeBusyError:
+                # 该线程正有在途树写（invoke/维护操作）——本轮跳过，下轮再清。
+                counts["skipped"] += 1
+                logger.info(
+                    "scheduler: 线程 %s 正有在途写（树锁争用），保留期清理本轮跳过", thread_id
+                )
+            except Exception as exc:  # 单线程失败不中断批次
+                counts["failed"] += 1
+                logger.warning(
+                    "scheduler: 保留期清理失败 %s：%s: %s", thread_id, type(exc).__name__, exc
+                )
+            else:
+                counts["processed"] += 1
+    finally:
+        if renew_task is not None:
+            renew_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renew_task
+        if lock_token is not None and rt.redis is not None:
+            try:
+                await rt.redis.release_lock(RETENTION_LOCK, lock_token)
+            except Exception:
+                logger.warning("scheduler: 保留期清理全局锁释放失败（TTL 兜底过期）", exc_info=True)
+    logger.info("scheduler: thread_retention 完成：%s", counts)
+    return counts
+
+
+async def _run_thread_retention(rt: AgentRuntime, params: dict[str, Any]) -> dict[str, Any]:
+    # 参数只能把运行推向只读演练，不能关掉配置里的 dry_run（见 run_thread_retention）。
+    return await run_thread_retention(rt, force_dry_run=bool(params.get("dry_run", False)))
+
+
 register_job_type("noop", _run_noop)
 register_job_type("memory_nightly_capture", _run_memory_nightly_capture)
 register_job_type("miner_batch", _run_miner_batch)
+register_job_type("thread_retention", _run_thread_retention)
 
 
 # ─────────────────────────── 调度器 ───────────────────────────

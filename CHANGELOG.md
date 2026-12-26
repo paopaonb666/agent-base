@@ -10,6 +10,22 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
 数据挖掘不再走 chat 的单轮 ReAct 循环（实测 46 次搜索后产出仍是"对话
 文本"的架构级失败，见 ADR-014 背景）。
 
+### Added（对话保留期清理，默认关闭）
+
+- 调度任务类型 `thread_retention` + 配置节 `RETENTION_*`：按
+  `thread_index.updated_at` 找出超过 `RETENTION_MAX_IDLE_DAYS`（默认 90）天
+  未活跃的线程，删除其全部数据（复用 `core.threads.purge_thread_data`——
+  与 DELETE 端点同一个收口；跨会话记忆保留）。此前状态库只增不减。
+- **删数据的功能默认关闭、默认 dry_run**：`RETENTION_ENABLED=false`、
+  `RETENTION_DRY_RUN=true`（只逐条打日志）。启用步骤与运行语义见
+  `docs/deployment.md` §4d；任务参数只能把运行推向只读演练。
+- 运行语义：`RETENTION_BATCH_SIZE`（默认 50）封顶单次处理量、最久未活跃
+  的先处理；Redis 全局锁多实例去重（抢不到即让位）；单条失败不中断批次
+  （失败线程保留索引行、下轮重试）；树锁争用的线程本轮跳过；枚举后再度
+  活跃的线程被复核放过。
+- 存储协议新增 `ThreadIndexRepo.list_idle_threads(older_than, limit)`
+  （MySQL 实现；memory 后端恒为空）。
+
 ### Changed（Breaking：移除 SQLite 存储后端，ADR-016）
 
 - **默认 `CHECKPOINTER_BACKEND` 由 `sqlite` 改为 `mysql`**；后端集合收敛

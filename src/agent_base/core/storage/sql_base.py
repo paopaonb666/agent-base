@@ -147,6 +147,16 @@ class _CoreSqlStoreBase:
     async def delete_thread_index(self, thread_id: str) -> None:
         await self._execute("DELETE FROM thread_index WHERE thread_id = ?", (thread_id,))
 
+    async def list_idle_threads(self, older_than: float, limit: int) -> list[str]:
+        # 与 claim 的写入同一时间口径（_to_sql_ts 互转），比较不因时区漂移。
+        # updated_at 不是该表索引的首列——线程索引是小表（每线程一行），
+        # 走全表扫描可接受；候选集由 LIMIT 封顶。
+        rows = await self._fetch_all(
+            "SELECT thread_id FROM thread_index WHERE updated_at < ? ORDER BY updated_at LIMIT ?",
+            (self._to_sql_ts(older_than), max(1, limit)),
+        )
+        return [str(row[0]) for row in rows]
+
     # -- 计划快照（plan_snapshots；M10 跨轮延续） -------------------------------
     async def save_plan(
         self,

@@ -43,6 +43,10 @@ class CoreMemoryStore:
     async def delete_thread_index(self, thread_id: str) -> None:
         self._threads.pop(thread_id, None)
 
+    async def list_idle_threads(self, older_than: float, limit: int) -> list[str]:
+        # 进程内数据随进程消亡，没有需要保留期清理的东西。
+        return []
+
     async def claim_thread_index(self, entry: ThreadIndex) -> ThreadIndex:
         # get→写之间没有 await：asyncio 单线程事件循环下这段是原子的。
         current = self._threads.get(entry.thread_id)

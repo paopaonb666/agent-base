@@ -149,6 +149,41 @@ Prometheus 文本格式，主要指标：
    checkpointer 里，落在哪个 worker 就在那个 worker 流），镜像与观察端点
    解决的是"跨实例旁路观察/前端重挂"，不是主链路扇出。
 
+## 4d. 对话保留期清理（perf B2，默认关闭）
+
+状态库只增不减：langgraph 每个超级步写一份全量 checkpoint，体积随对话轮数
+线性增长（规划期实测本机开发库 112 MB、270 个 checkpoint）。调度任务
+`thread_retention` 按 `thread_index.updated_at`（invoke 每轮刷新）找出超过
+`RETENTION_MAX_IDLE_DAYS` 天未活跃的线程，删除其全部数据——与
+`DELETE /v1/agents/{module}/threads/{id}` 同一个收口（对话状态、消息树、
+附件、计划快照、线程级记忆摘要与分块；**跨会话记忆保留**，出处仍在
+`source_thread_id`）。
+
+这是删数据的功能，**默认关闭、默认 dry_run**：
+
+| 开关 | 默认 | 含义 |
+| --- | --- | --- |
+| `RETENTION_ENABLED` | `false` | 总闸。声明了任务也不执行，除非显式打开 |
+| `RETENTION_DRY_RUN` | `true` | 只读演练：逐条打日志（线程 id 与闲置天数），不删任何东西 |
+| `RETENTION_MAX_IDLE_DAYS` | `90` | 闲置多少天算过期 |
+| `RETENTION_BATCH_SIZE` | `50` | 单次运行的线程数上限（最久未活跃的先处理） |
+
+启用步骤：
+
+1. `RETENTION_ENABLED=true`，保持 `RETENTION_DRY_RUN=true`；在调度器里声明
+   任务：`SCHEDULER_ENABLED=true`，`SCHEDULER_JOBS_JSON` 含
+   `{"name":"retention","type":"thread_retention","schedule":{"daily_at":"03:30"},"params":{}}`。
+2. 看日志里的 `thread_retention: [dry-run] 将删除线程 …`，确认清单无误。
+3. 设 `RETENTION_DRY_RUN=false`。任务参数 `{"dry_run": true}` 可对单次运行
+   强制只读演练（参数不能反向关掉配置里的 dry_run）。
+
+运行语义：多实例部署经 Redis 全局锁 `lock:thread_retention` 去重（抢不到即
+让位，持锁期间心跳续租）；单条失败不中断批次，失败的线程保留索引行、下轮
+重试；正有在途写的线程（树锁争用）本轮跳过；枚举之后又活跃的线程被复核
+放过。`thread_index.updated_at` 不是该表索引的首列，候选枚举走全表扫描
+——线程索引每线程一行，量级小，可接受。**已有数据不会被自动清理**，直到
+这两道闸被显式打开。
+
 ## 5. 数据库迁移（MySQL）
 
 表结构由 Alembic 版本化管理，**两条独立的链**：

@@ -274,6 +274,38 @@ class RedisSettings(BaseModel):
         return value
 
 
+class RetentionSettings(BaseModel):
+    """对话保留期配置节：env 前缀 ``RETENTION_``（perf B2）。
+
+    状态库只增不减：langgraph 每个超级步写一份全量 checkpoint，体积随
+    对话轮数线性增长。本节控制调度任务 ``thread_retention``——按
+    ``thread_index.updated_at``（invoke 每轮刷新的最后活跃时间）找出
+    超过 ``max_idle_days`` 未活跃的线程，删除其全部数据（对话状态、
+    消息树、附件、计划快照、线程级记忆）。
+
+    **删数据的功能默认关闭、且默认 dry_run**：两道闸都要显式打开。
+    首次运行只逐条打日志（线程 id 与闲置天数），确认无误再关 dry_run。
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", validate_default=True)
+
+    enabled: bool = False
+    dry_run: bool = True
+    # 线程超过这么多天没有新对话即视为过期。
+    max_idle_days: int = 90
+    # 单次运行最多处理的线程数：分批推进，避免一次占锁过久。
+    batch_size: int = 50
+
+    @field_validator("max_idle_days", "batch_size")
+    @classmethod
+    def _validate_positive_int(cls, value: int, info: ValidationInfo) -> int:
+        # 下限 1：0 天等于"一切即时过期"，等于把删除开关交给一个手滑值。
+        name = f"RETENTION_{(info.field_name or 'value').upper()}"
+        if value < 1:
+            raise ValueError(f"{name} must be >= 1, got {value}")
+        return value
+
+
 class ToolkitSettings(BaseModel):
     """工具池与工具库配置节：env 前缀 ``TOOLKIT_`` / ``TOOL_``。"""
 
@@ -1017,6 +1049,7 @@ _SECTION_NAMES: frozenset[str] = frozenset(
         "miner",
         "task_routing",
         "observability",
+        "retention",
     }
 )
 
@@ -1141,6 +1174,7 @@ class Settings(BaseSettings):
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
     mcp: McpSettings = Field(default_factory=McpSettings)
     scheduler: SchedulerSettings = Field(default_factory=SchedulerSettings)
+    retention: RetentionSettings = Field(default_factory=RetentionSettings)
 
     @field_validator("agent_modules", "agent_module_packages", "cors_origins", mode="before")
     @classmethod
@@ -1209,6 +1243,7 @@ class Settings(BaseSettings):
             "tavily_api_key": "search",
             "doc_parse_": "doc_parse",
             "scheduler_": "scheduler",
+            "retention_": "retention",
             "memory_": "memory",
             "planner_": "planner",
             "miner_": "miner",

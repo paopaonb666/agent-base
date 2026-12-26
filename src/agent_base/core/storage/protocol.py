@@ -32,6 +32,12 @@ class ThreadIndexRepo(Protocol):
 
     async def delete_thread_index(self, thread_id: str) -> None: ...
 
+    async def list_idle_threads(self, older_than: float, limit: int) -> list[str]:
+        """最后活跃时间（``updated_at``）早于 ``older_than`` 的线程 id：最久
+        未活跃在前，至多 ``limit`` 条。保留期清理的候选枚举；不持久化的
+        后端返回空表（进程内数据随进程消亡，无可清理）。"""
+        ...
+
     async def claim_thread_index(self, entry: ThreadIndex) -> ThreadIndex:
         """原子认领：缺席则按 ``entry`` 插入；在席且属主一致则仅刷新
         ``updated_at``（标题保持首条语义）；在席但属主不一致则**不改动**。

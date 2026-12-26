@@ -19,7 +19,7 @@ import math
 import sys
 import time
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -198,6 +198,19 @@ async def test_thread_row_decoder_fills_empty_strings() -> None:
     assert entry.updated_at == pytest.approx(TS)
     store._rows = []
     assert await store.get_thread_index("nope") is None
+
+
+async def test_list_idle_threads_filters_by_last_active() -> None:
+    """保留期清理的候选枚举（perf B2）：按 updated_at 过滤、最久未活跃在前、LIMIT 封顶。"""
+    store = _RecordingCoreStore(rows=[("chat:old",)])
+    assert await store.list_idle_threads(TS - 90 * 86400, 50) == ["chat:old"]
+    sql, params = store.calls[0]
+    assert sql == (
+        "SELECT thread_id FROM thread_index WHERE updated_at < %s ORDER BY updated_at LIMIT %s"
+    )
+    assert params == (DT - timedelta(days=90), 50)
+    assert await store.list_idle_threads(TS, 0) == ["chat:old"]
+    assert store.calls[1][1][1] == 1  # limit 下限 1
 
 
 # ── 基座 SQL 层：计划快照（保留字 cursor） ─────────────────────────────────
