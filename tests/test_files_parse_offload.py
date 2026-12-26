@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import time
 
 from httpx import ASGITransport, AsyncClient
 
@@ -47,12 +46,13 @@ def _parsed(text: str) -> ParsedDocument:
 
 
 async def test_health_responds_during_slow_parse() -> None:
-    """行为锁：慢解析（0.3 s 替身）期间 /health 在 50 ms 内返回。
+    """行为锁（确定性）：解析阻塞在工作线程时 /health 仍能完成。
 
+    替身不睡墙钟：它等 ``health_served`` 事件（由测试在 /health 返回后
+    置位）才返回。修复前解析内联占住事件循环——解析等不到 /health 返回
+    （3 s 超时后返回 False），断言捕获；不依赖 50 ms 阈值与机器快慢。
     替身经 monkeypatch 挂到路由模块的 parse_document 名上（to_thread 的
-    目标取的是该模块命名空间）。to_thread 把同步函数丢进工作线程——
-    替身用 ``asyncio.sleep`` 让出、以线程名记录执行线程，行为语义与
-    真实同步解析一致（上传请求整体仍在等待解析完成）。
+    目标取的是该模块命名空间）。
     """
     import threading
 
@@ -73,10 +73,15 @@ async def test_health_responds_during_slow_parse() -> None:
     app = create_app(runtime=runtime)
 
     loop_thread: list[str] = []
+    parse_started = threading.Event()
+    health_served = threading.Event()
+    parse_saw_health: list[bool] = []
 
     def slow_parse(data: bytes, *, filename: str = "") -> ParsedDocument:
         loop_thread.append(threading.current_thread().name)
-        time.sleep(0.3)  # 同步睡：真实模拟 CPU 解析占住工作线程
+        parse_started.set()
+        # 等 /health 先返回再结束解析：若解析占住事件循环，这里等不到。
+        parse_saw_health.append(health_served.wait(timeout=3.0))
         return _parsed("慢替身的文本")
 
     from agent_base.entrypoints.server.routes import files as files_routes
@@ -95,18 +100,19 @@ async def test_health_responds_during_slow_parse() -> None:
                     files={"file": ("slow.txt", b"x" * 64, "text/plain")},
                 )
             )
-            # 让上传请求先进来、解析替身开始睡。
-            await asyncio.sleep(0.05)
-            started = time.perf_counter()
-            health = await client.get("/health")
-            elapsed_ms = (time.perf_counter() - started) * 1000
+            for _ in range(200):
+                if parse_started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert parse_started.is_set(), "解析没有开始"
+            health = await asyncio.wait_for(client.get("/health"), timeout=2.0)
             assert health.status_code == 200, health.text
-            assert elapsed_ms < 50, (
-                f"/health 在慢解析期间耗时 {elapsed_ms:.1f} ms（事件循环被占住）"
-            )
+            health_served.set()
             resp = await upload
             assert resp.status_code == 200, resp.text
         # 解析确实跑在工作线程上，不是事件循环线程（MainThread）。
         assert loop_thread and loop_thread[0] != "MainThread", loop_thread
+        # 解析期间 /health 先于解析完成（事件循环没被占住）。
+        assert parse_saw_health == [True], "解析期间 /health 未返回（事件循环被占住）"
     finally:
         files_routes.parse_document = original  # type: ignore[assignment]

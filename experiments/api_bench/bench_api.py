@@ -592,45 +592,65 @@ async def _bench(args: argparse.Namespace, version: str, rt: AgentRuntime) -> No
             results.append(await bench.run(spec, iters))
 
         # perf B1 并发场景：大 PDF 上传进行中打 /health——事件循环是否被
-        # 解析占住的真实指标（修复前 /health p50 ≈ 解析时长，修复后 <5ms）。
-        # PDF 用 pypdf 的 PdfWriter 现场生成，不依赖外部文件。
+        # 解析占住的真实指标。PDF 用 pypdf 的 PdfWriter 现场生成，不依赖
+        # 外部文件；上传时长与并发 /health 各记一行。（修复前解析内联占住
+        # 事件循环，/health ≈ 解析时长；移出线程后仍受 Python GIL 竞争影响，
+        # 实测 p50 几十 ms 而非理想值的 <5 ms——诚实记录，见规划文档。）
         pdf_bytes = _make_pdf(pages=100)
-        for label, pages in (("100 页 PDF 上传", 100),):
-            pdf_payload = pdf_bytes if pages == 100 else _make_pdf(pages=pages)
-            samples: list[float] = []
-            health_samples: list[float] = []
-            status = 0
-            health_status = 0
-            for _ in range(3):
-                upload_task = asyncio.create_task(
-                    client.post(
-                        "/v1/agents/chat/files",
-                        files={"file": (f"bench-{pages}p.pdf", pdf_payload, "application/pdf")},
-                    )
+        upload_samples: list[float] = []
+        health_samples: list[float] = []
+        upload_errors = 0
+        health_errors = 0
+        upload_status = 0
+        health_status = 0
+        for _ in range(3):
+            t0 = time.perf_counter()
+            upload_task = asyncio.create_task(
+                client.post(
+                    "/v1/agents/chat/files",
+                    files={"file": ("bench-100p.pdf", pdf_bytes, "application/pdf")},
                 )
-                # 等上传请求进入解析阶段。
-                await asyncio.sleep(0.05)
-                h_start = time.perf_counter()
-                h_resp = await client.get("/health")
-                health_samples.append((time.perf_counter() - h_start) * 1000.0)
-                health_status = h_resp.status_code
-                resp = await upload_task
-                status = resp.status_code
-                samples.append((time.perf_counter() - h_start) * 0)  # 占位，上传时长单独计
-            results.append(
-                {
-                    "name": f"POST /chat/files（{label}，上传期间的 /health p50）",
-                    "status": health_status,
-                    "n": len(health_samples),
-                    "errors": 0,
-                    "min": round(min(health_samples), 3),
-                    "p50": round(_percentile(health_samples, 50), 3),
-                    "mean": round(statistics.fmean(health_samples), 3),
-                    "p95": round(_percentile(health_samples, 95), 3),
-                    "max": round(max(health_samples), 3),
-                }
             )
-            del samples, status
+            # 等上传请求进入解析阶段。
+            await asyncio.sleep(0.05)
+            h_start = time.perf_counter()
+            h_resp = await client.get("/health")
+            health_samples.append((time.perf_counter() - h_start) * 1000.0)
+            health_status = h_resp.status_code
+            if health_status != 200:
+                health_errors += 1
+            resp = await upload_task
+            upload_samples.append((time.perf_counter() - t0) * 1000.0)
+            upload_status = resp.status_code
+            if resp.status_code != 200:
+                upload_errors += 1
+
+        def _stats(name: str, samples: list[float], status: int, errors: int) -> dict[str, Any]:
+            return {
+                "name": name,
+                "status": status,
+                "n": len(samples),
+                "errors": errors,
+                "min": round(min(samples), 3),
+                "p50": round(_percentile(samples, 50), 3),
+                "mean": round(statistics.fmean(samples), 3),
+                "p95": round(_percentile(samples, 95), 3),
+                "max": round(max(samples), 3),
+            }
+
+        results.append(
+            _stats(
+                "POST /chat/files（100 页 PDF 上传）", upload_samples, upload_status, upload_errors
+            )
+        )
+        results.append(
+            _stats(
+                "POST /chat/files（100 页 PDF 上传，上传期间的 /health p50）",
+                health_samples,
+                health_status,
+                health_errors,
+            )
+        )
 
         # 上传撤销：撤销上传阶段捕获到的文件。
         # （capture 在流式 POST 上未捕获，这里直接补传 5 个再撤销。）
