@@ -401,16 +401,31 @@ async def test_worker_run_once_and_reconnect(monkeypatch: pytest.MonkeyPatch) ->
         sleeps.append(seconds)
 
     monkeypatch.setattr(worker_module.asyncio, "sleep", fake_sleep)
+    calls: list[int] = []
+    worker_ref: list[TaskWorker] = []
 
     async def handler(rt: AgentRuntime, payload: dict[str, Any]) -> Any:
+        calls.append(1)
+        if len(calls) >= 2:
+            worker_ref[0].stop()
         return {"ok": True}
 
     worker = TaskWorker(rt, source, handlers={"ingest": handler})
-    assert await worker.run(once=2) == 2
+    worker_ref.append(worker)
+    assert await worker.run() == 2
     assert source.opened == 2
     assert source.closed == 1
     assert sleeps == [1.0]
     assert source.acked == [1, 2]
+
+
+async def test_worker_run_once_raises_on_connection_error() -> None:
+    rt = _runtime()
+    source = FakeTaskSource()
+    source.fetch_error = ConnectionError("connection reset")
+    worker = TaskWorker(rt, source, handlers={})
+    with pytest.raises(ConnectionError, match="connection reset"):
+        await worker.run(once=1)
 
 
 async def test_worker_aclose_closes_source_and_sets_stop() -> None:
