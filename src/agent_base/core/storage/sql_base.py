@@ -152,7 +152,8 @@ class _CoreSqlStoreBase:
         # updated_at 不是该表索引的首列——线程索引是小表（每线程一行），
         # 走全表扫描可接受；候选集由 LIMIT 封顶。
         rows = await self._fetch_all(
-            "SELECT thread_id FROM thread_index WHERE updated_at < ? ORDER BY updated_at LIMIT ?",
+            "SELECT thread_id FROM thread_index WHERE updated_at < ?"
+            " ORDER BY updated_at, thread_id LIMIT ?",
             (self._to_sql_ts(older_than), max(1, limit)),
         )
         return [str(row[0]) for row in rows]

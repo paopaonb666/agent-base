@@ -51,12 +51,15 @@ class _FakeThreadIndex:
         self.nodes_deleted: list[str] = []
         self.plans_deleted: list[str] = []
         self.refresh_on_get: dict[str, float] = {}
+        self.fail_get_on: set[str] = set()
 
     async def list_idle_threads(self, older_than: float, limit: int) -> list[str]:
         idle = sorted((ts, tid) for tid, ts in self.updated_at.items() if ts < older_than)
         return [tid for _, tid in idle[:limit]]
 
     async def get_thread_index(self, thread_id: str) -> ThreadIndex | None:
+        if thread_id in self.fail_get_on:
+            raise RuntimeError("thread_index unavailable")
         ts = self.updated_at.get(thread_id)
         if ts is None:
             return None
@@ -94,8 +97,11 @@ class _FakeFileStore:
 class _FakeMemory:
     def __init__(self) -> None:
         self.purged: list[str] = []
+        self.fail_on: set[str] = set()
 
     async def purge_thread(self, thread_id: str) -> None:
+        if thread_id in self.fail_on:
+            raise RuntimeError("memory store unavailable")
         self.purged.append(thread_id)
 
 
@@ -270,8 +276,12 @@ async def test_single_failure_does_not_abort_batch() -> None:
     assert sorted(rt.thread_index.deleted) == ["chat:old1", "chat:old2", "chat:old3"]  # type: ignore[union-attr]
 
 
-async def test_thread_busy_with_tree_write_is_skipped_this_round() -> None:
-    """树锁争用（在途 invoke/维护操作）→ TreeBusyError → 本轮跳过，下轮再清。"""
+async def test_thread_busy_with_tree_write_is_skipped_this_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """树锁争用（在途 invoke/维护操作）→ TreeBusyError → 本轮跳过（一行都不删），下轮再清。"""
+    # 树锁等待超时 10s 默认——测试注入短超时，别让用例空等。
+    monkeypatch.setattr("agent_base.core.storage.tree._TREE_LOCK_TIMEOUT_SECONDS", 0.05)
     redis = FakeRedisService()
     tree_key = "lock:tree:chat:old1"
     token = await redis.acquire_lock(tree_key, ttl_seconds=60, acquire_timeout_seconds=0.0)
@@ -280,10 +290,27 @@ async def test_thread_busy_with_tree_write_is_skipped_this_round() -> None:
     summary = await run_thread_retention(rt)
     assert (summary["processed"], summary["skipped"], summary["failed"]) == (1, 1, 0)
     assert rt.thread_index.deleted == ["chat:old2"]  # type: ignore[union-attr]
+    # old1 的树锁没拿到：六个存储对 old1 都没动过（"本轮跳过"才成立——
+    # checkpoint/附件若在锁外先删，在途对话的数据就丢了）。
+    assert all("chat:old1" not in records for records in _stores(rt).values())
     # old1 的索引行仍在：树锁释放后下一轮把它清掉。
     assert await redis.release_lock(tree_key, token) is True
     assert (await run_thread_retention(rt))["processed"] == 1
     assert sorted(rt.thread_index.deleted) == ["chat:old1", "chat:old2"]  # type: ignore[union-attr]
+
+
+async def test_memory_failure_keeps_index_row_for_next_round_retry() -> None:
+    """记忆级联失败：索引行最后删所以还在——下一轮仍能找到并重试（不产永久孤儿）。"""
+    rt = _runtime(dict(EXPIRED))
+    rt.memory.fail_on = {"chat:old1"}  # type: ignore[union-attr]
+    summary = await run_thread_retention(rt)
+    assert (summary["processed"], summary["failed"]) == (1, 1)
+    assert rt.thread_index.deleted == ["chat:old2"]  # type: ignore[union-attr]
+    assert "chat:old1" in rt.thread_index.updated_at  # type: ignore[union-attr]  # 索引行仍在
+    rt.memory.fail_on.clear()  # type: ignore[union-attr]
+    assert (await run_thread_retention(rt))["processed"] == 1
+    assert sorted(rt.thread_index.deleted) == ["chat:old1", "chat:old2"]  # type: ignore[union-attr]
+    assert "chat:old1" not in rt.thread_index.updated_at  # type: ignore[union-attr]
 
 
 async def test_storage_unavailable_yields_reason() -> None:
@@ -293,6 +320,17 @@ async def test_storage_unavailable_yields_reason() -> None:
     rt = _runtime(dict(EXPIRED))
     rt.thread_index = None
     assert (await run_thread_retention(rt))["reason"] == "storage_unavailable"
+
+
+async def test_recheck_read_failure_is_isolated_to_one_thread() -> None:
+    """删除前复核的读失败只记单条 failed，不中止整批（其余线程照常清）。"""
+    rt = _runtime(dict(EXPIRED))
+    rt.thread_index.fail_get_on = {"chat:old1"}  # type: ignore[union-attr]
+    summary = await run_thread_retention(rt)
+    assert (summary["processed"], summary["failed"]) == (1, 1)
+    assert rt.thread_index.deleted == ["chat:old2"]  # type: ignore[union-attr]
+    rt.thread_index.fail_get_on.clear()  # type: ignore[union-attr]
+    assert (await run_thread_retention(rt))["processed"] == 1
 
 
 # ── 任务参数只能推向只读 ───────────────────────────────────────────────────

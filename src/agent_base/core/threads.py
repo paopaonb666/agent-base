@@ -72,9 +72,16 @@ async def purge_thread_data(rt: AgentRuntime, full_thread_id: str) -> list[str]:
     """删除一个线程的全部数据（DELETE 端点与保留期清理 ``thread_retention``
     调度任务共用的唯一收口）。
 
-    顺序敏感：树锁内先取节点 id（记忆侧节点摘要级联需要）再删树与索引
-    行；记忆级联在树锁外（自身有自己的并发面）。返回收集到的树节点 id
-    （调用方一般不消费，供测试与审计）。
+    顺序（全部在会话树写锁内）：
+    1. **先拿树锁**——``TreeBusyError`` 时一行都不删："本轮跳过"才成立，
+       在途 invoke 的对话状态/附件/树都完整无损（此前 checkpointer 与附件
+       在锁外先删，树锁争用时它们已被删掉）。
+    2. 删 checkpointer、附件、消息树与指针、计划快照、记忆级联（滚动
+       摘要与知识库分块；跨会话记忆保留，出处仍在 source_thread_id）。
+    3. **索引行最后删**——前面任一步失败时索引行还在，保留期清理下一轮
+       仍能找到该线程并幂等重试；删掉即"线程消失"，不会留下永久孤儿。
+
+    返回收集到的树节点 id（调用方一般不消费，供测试与审计）。
 
     前置条件由调用方负责：模块存在性、属主校验。checkpointer 未装配时抛
     ``RuntimeError``（对话状态删不掉，"删除线程"就名不副实——不静默
@@ -83,34 +90,31 @@ async def purge_thread_data(rt: AgentRuntime, full_thread_id: str) -> list[str]:
     """
     if rt.checkpointer is None:
         raise RuntimeError(f"checkpointer 未装配，无法删除线程数据：{full_thread_id}")
-    await rt.checkpointer.adelete_thread(full_thread_id)
-    if rt.file_store is not None:
-        await rt.file_store.delete_for_thread(full_thread_id)
-    # 消息树的节点 id 先取后删：记忆侧的节点摘要级联需要它（ADR-013）。
-    # 树删除持会话树写锁（审查 P2-4）：不持锁时与在途 invoke 的树临界区
-    # 交叠——invoke 的 append+推指针整体落在 delete_nodes 之后就是孤儿
-    # 行，随后的原子认领还会把刚删掉的索引行复活成只剩一条 human 的
-    # 僵尸线程。锁内先删树后删索引行，invoke 的"索引行消亡即自弃"闸门
-    # 与认领的属主校验在此窗口内互斥成立。
     tree_node_ids: list[str] = []
-    if rt.thread_index is not None:
-        async with tree_write_lock(rt.redis, full_thread_id):
+    # 持会话树写锁（审查 P2-4）：不持锁时与在途 invoke 的树临界区交叠——
+    # invoke 的 append+推指针整体落在 delete_nodes 之后就是孤儿行，随后
+    # 的原子认领还会把刚删掉的索引行复活成只剩一条 human 的僵尸线程。
+    async with tree_write_lock(rt.redis, full_thread_id):
+        await rt.checkpointer.adelete_thread(full_thread_id)
+        if rt.file_store is not None:
+            await rt.file_store.delete_for_thread(full_thread_id)
+        # 消息树的节点 id 先取后删：记忆侧的节点摘要级联需要它（ADR-013）。
+        if rt.thread_index is not None:
             tree_node_ids = [
                 node.node_id for node in await rt.thread_index.list_nodes(full_thread_id)
             ]
             await rt.thread_index.delete_nodes_for_thread(full_thread_id)
-            # 索引行随线程消亡（store.delete_for_thread 也会清，这里显式
-            # 覆盖 memory 未启用、purge_thread 不可用的部署形态）；计划
-            # 快照同属线程作用域数据面（M10）。
-            await rt.thread_index.delete_thread_index(full_thread_id)
+            # 计划快照同属线程作用域数据面（M10）。
             await rt.thread_index.delete_plan(full_thread_id)
-    memory = rt.memory
-    if memory is not None:
-        # 记忆级联（M6）：清该线程的滚动摘要与知识库分块；跨会话
-        # 记忆刻意保留（出处仍在 source_thread_id）。树模式下摘要
-        # 键控到节点，按节点 id 级联（ADR-013）。
-        await memory.purge_thread(full_thread_id)
-        purge_nodes = getattr(memory, "purge_nodes", None)
-        if tree_node_ids and callable(purge_nodes):
-            await purge_nodes(tree_node_ids)
+        memory = rt.memory
+        if memory is not None:
+            # 记忆级联（M6）：清该线程的滚动摘要与知识库分块；跨会话记忆
+            # 刻意保留。树模式下摘要键控到节点，按节点 id 级联（ADR-013）。
+            await memory.purge_thread(full_thread_id)
+            purge_nodes = getattr(memory, "purge_nodes", None)
+            if tree_node_ids and callable(purge_nodes):
+                await purge_nodes(tree_node_ids)
+        # 索引行最后删：前面任一步失败时它仍在，下一轮重试仍能找到该线程。
+        if rt.thread_index is not None:
+            await rt.thread_index.delete_thread_index(full_thread_id)
     return tree_node_ids

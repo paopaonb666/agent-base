@@ -158,6 +158,12 @@ def test_unknown_checkpointer_backend_rejected() -> None:
         Settings(checkpointer_backend="redis")
 
 
+def test_default_checkpointer_backend_is_mysql(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-016：默认后端是 mysql（conftest 为测试隔离设了 memory——先摘掉）。"""
+    monkeypatch.delenv("CHECKPOINTER_BACKEND", raising=False)
+    assert Settings(_env_file=None).checkpointer.backend == "mysql"
+
+
 def test_mysql_backend_accepted() -> None:
     settings = Settings(_env_file=None, checkpointer_backend="mysql")
     assert settings.checkpointer_backend == "mysql"

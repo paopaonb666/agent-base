@@ -115,9 +115,9 @@ def test_config_gap_sqlite_backend_rejected_with_migration_hint() -> None:
     assert "removed in ADR-016" in message
     assert "CHECKPOINTER_BACKEND=mysql" in message
     assert "not migrated" in message
-    # 旧字段：显式传参也无处落（无该字段），确认不被静默当成 backend。
-    with pytest.raises(ValidationError):
-        _settings(checkpointer={"backend": "sqlite", "sqlite_path": ""})
+    # 旧字段 CHECKPOINTER_SQLITE_PATH：字段已删除，传了也被 ignore（不再生效）。
+    settings = _settings(checkpointer={"backend": "mysql", "sqlite_path": ""})
+    assert not hasattr(settings.checkpointer, "sqlite_path")
 
 
 # ── F6：空模块清单 ───────────────────────────────────────────────────

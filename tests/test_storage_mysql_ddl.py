@@ -60,6 +60,17 @@ def _runtime_mysql_ddls() -> list[pytest.ParameterSet]:
     return [pytest.param(ddl, id=name) for name, ddl in named]
 
 
+def test_reserved_word_cursor_is_quoted_in_runtime_ddl() -> None:
+    """plan_snapshots.cursor 是 MySQL 8.0.3+ 保留字：运行时 DDL 必须反引号（否则 1064）。"""
+    plan_ddls = [
+        ddl for ddl in _CORE_MYSQL_DDLS if "CREATE TABLE IF NOT EXISTS plan_snapshots" in ddl
+    ]
+    assert plan_ddls, "找不到 plan_snapshots 的运行时 DDL"
+    for ddl in plan_ddls:
+        assert "`cursor`" in ddl, "plan_snapshots 的 cursor 列未加反引号"
+        assert "  cursor " not in ddl, "plan_snapshots 的 cursor 列有裸写"
+
+
 @pytest.mark.parametrize("ddl", _runtime_mysql_ddls())
 def test_fractional_timestamp_default_matches_column_precision(ddl: str) -> None:
     """``TIMESTAMP(n)`` 的 ``DEFAULT CURRENT_TIMESTAMP`` 必须写成 ``(n)``。"""

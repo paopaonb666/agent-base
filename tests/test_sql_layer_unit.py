@@ -206,7 +206,8 @@ async def test_list_idle_threads_filters_by_last_active() -> None:
     assert await store.list_idle_threads(TS - 90 * 86400, 50) == ["chat:old"]
     sql, params = store.calls[0]
     assert sql == (
-        "SELECT thread_id FROM thread_index WHERE updated_at < %s ORDER BY updated_at LIMIT %s"
+        "SELECT thread_id FROM thread_index WHERE updated_at < %s"
+        " ORDER BY updated_at, thread_id LIMIT %s"
     )
     assert params == (DT - timedelta(days=90), 50)
     assert await store.list_idle_threads(TS, 0) == ["chat:old"]

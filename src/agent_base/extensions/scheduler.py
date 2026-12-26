@@ -460,7 +460,17 @@ async def run_thread_retention(rt: AgentRuntime, *, force_dry_run: bool = False)
         for thread_id in candidates:
             # 删除前复核：枚举之后该线程可能又活跃了（或已被别处删除）。
             # 删掉一段刚用过的对话是本功能最坏的失误——宁可本轮放过。
-            entry = await rt.thread_index.get_thread_index(thread_id)
+            try:
+                entry = await rt.thread_index.get_thread_index(thread_id)
+            except Exception as exc:  # 复核读失败也只算单条失败，不中止整批
+                counts["failed"] += 1
+                logger.warning(
+                    "scheduler: 保留期清理复核失败 %s：%s: %s",
+                    thread_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                continue
             if entry is None or entry.updated_at >= older_than:
                 counts["skipped"] += 1
                 continue
