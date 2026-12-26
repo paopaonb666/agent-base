@@ -231,9 +231,7 @@ class RedisSnapshotCache:
 
     async def purge_thread(self, thread_id: str) -> int:
         try:
-            return await self._redis.delete_prefix(
-                f"{redis_keys.SNAPSHOT_PREFIX}{thread_id}/"
-            )
+            return await self._redis.delete_prefix(f"{redis_keys.SNAPSHOT_PREFIX}{thread_id}/")
         except Exception:
             logger.warning("memory: 快照缓存线程清理失败（TTL 兜底过期）", exc_info=True)
             return 0
