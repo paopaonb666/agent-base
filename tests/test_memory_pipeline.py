@@ -455,17 +455,20 @@ def test_invoke_triggers_background_capture() -> None:
         )
         assert frames.status_code == 200
         assert "done" in frames.text
-        # 后台任务轮询等待（最多 ~5s）：记忆出现即说明钩子生效。
+        # 后台任务轮询等待（最多 ~5s）：记忆与画像都出现才算管线跑完——
+        # 画像合并排在整合之后，只等记忆出现就断言画像会撞上竞态。
         service = client.app.state.runtime.memory
         deadline = time.time() + 5.0
         found = False
-        while time.time() < deadline and not found:
+        profile: Any = None
+        while time.time() < deadline and not (found and profile is not None):
             records = asyncio.run(service.store.list_memories("hook-user", agent_id="chat"))
             found = any(r.content == "用户正在测试记忆钩子" for r in records)
-            if not found:
+            profile = asyncio.run(service.get_profile("hook-user"))
+            if not (found and profile is not None):
                 time.sleep(0.05)
         assert found, "后台记忆形成未生效"
-        assert asyncio.run(service.get_profile("hook-user")) is not None
+        assert profile is not None
 
 
 def test_invoke_without_pipeline_skips_capture() -> None:
