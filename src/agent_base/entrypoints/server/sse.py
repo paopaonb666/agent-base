@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import time
 from collections.abc import AsyncIterator, Coroutine
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +40,7 @@ from agent_base.extensions.events import (
     ToolCallEvent,
     encode_sse,
 )
+from agent_base.extensions.metrics import LOCK_METRICS, SERVER_METRICS
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.extensions.redissvc import RedisService
@@ -127,6 +129,7 @@ class RunLock:
         self._renew_interval = renew_interval
         self._renewer: asyncio.Task[Any] | None = None
         self._released = False
+        self._acquired_at = time.monotonic()
 
     @property
     def distributed(self) -> bool:
@@ -183,10 +186,10 @@ class RunLock:
                 await self._redis.release_lock(redis_keys.run_lock(self.thread_id), self._token)
             except Exception:
                 logger.warning("run lock: 释放失败（TTL 兜底过期）", exc_info=True)
-            return
-        if self._local_lock is not None:
+        elif self._local_lock is not None:
             self._local_lock.release()
             _cleanup_run_lock(self._local_lock)
+        LOCK_METRICS.observe_hold("run", time.monotonic() - self._acquired_at)
 
 
 async def acquire_run_lock(
@@ -203,6 +206,7 @@ async def acquire_run_lock(
     返回的锁由 ``_event_stream`` 在 finally ``await release()``——断连/
     异常路径都覆盖。
     """
+    started = time.monotonic()
     if redis is not None:
         key = redis_keys.run_lock(full_thread_id)
         try:
@@ -216,7 +220,9 @@ async def acquire_run_lock(
                 exc_info=True,
             )
         else:
+            LOCK_METRICS.observe_wait("run", time.monotonic() - started)
             if token is None:
+                LOCK_METRICS.timeout("run")
                 return None
             lock = RunLock(
                 thread_id=full_thread_id,
@@ -229,8 +235,10 @@ async def acquire_run_lock(
             return lock
     local = _run_lock_for(full_thread_id)
     if local.locked():
+        LOCK_METRICS.timeout("run")
         return None
     await local.acquire()
+    LOCK_METRICS.observe_wait("run", time.monotonic() - started)
     return RunLock(thread_id=full_thread_id, local_lock=local)
 
 
@@ -271,6 +279,7 @@ class _SseMirror:
             self._queue.put_nowait(payload)
         except asyncio.QueueFull:
             self.dropped += 1
+            SERVER_METRICS.inc("sse_mirror_dropped_total")
             if self.dropped == 1 or self.dropped % SSE_MIRROR_DROP_WARN_EVERY == 0:
                 logger.warning(
                     "sse: 镜像队列已满，已丢弃 %d 条镜像事件（at-most-once，不影响本地流）",

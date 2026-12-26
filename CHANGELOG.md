@@ -36,6 +36,33 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
   补充注记；新增回归锁 `tests/test_config_middleware.py` 与
   `tests/test_middleware_fakes.py`。
 
+### Added（中间件 WP1：Redis 协调层）
+
+- **限流（条目 29/93）**：新增 `entrypoints/server/middleware.py` 的
+  `RateLimitMiddleware`（纯 ASGI，默认关闭）：按 `user_id` + 归一化路径做
+  Redis Lua 令牌桶，超限 429 + `Retry-After`；Redis 缺席/故障按
+  `RATE_LIMIT_FAIL_OPEN` 回退进程内或放行。
+- **幂等键（条目 30/132）**：`IdempotencyMiddleware`（默认关闭）：受保护
+  写请求带 `Idempotency-Key` 时 `SET NX EX` 占位，重复键 409（处理中/已完成），
+  完成后写结果指针，5xx/异常释放占位；Redis 故障 fail-open。
+- **缓存下沉（条目 31/39/40/111）**：`CachedEmbedding` 增加 Redis 二级缓存
+  （`emb:{model}:{sha256}`，TTL 3600s ±10% 抖动，重建锁防击穿）；快照缓存
+  加 TTL 抖动与命中/未命中/错误计数；Redis 故障回退本地 LRU。
+- **键命名规范（条目 38）**：`core/redis_keys.py` 扩展 capture/scheduler/
+  embedding_lock 键；`auth.py`、`tree.py`、`orchestrator.py` 改用集中定义。
+- **指标（条目 35/36/45/47/48）**：新增 `CACHE_METRICS`、`REDIS_METRICS`、
+  `LOCK_METRICS`、`SERVER_METRICS` 并接入 `/metrics`；`RedisService` 原语层
+  统一记录命令延迟/失败；run/tree/capture 锁记录等待/持有/超时；nonce 重放、
+  SSE 镜像丢弃、限流拒绝、幂等冲突计数。
+- **Redis 能力**：`RedisService` 新增 `rate_limit_allow`（Lua 令牌桶）与
+  `pipeline()`；`tests/fakes.py` 的 `FakeRedisService` 同步补齐。
+- **文档**：ADR-012 补决策 8（分级降级口径与指标）；`docs/deployment.md`
+  补限流/幂等配置、`noeviction`、ACL 与 bigkeys/hotkeys 巡检；compose Redis
+  增加 `--maxmemory-policy noeviction`。
+- 新增测试 `tests/test_rate_limit.py`、`tests/test_idempotency.py`、
+  `tests/test_redis_keys.py`、`tests/test_middleware_metrics.py`、
+  `tests/test_embedding_redis_cache.py`。
+
 ### Changed（中间件 P0：run lock 分布式化与 MySQL 连接池统一）
 
 - **run lock 分布式化 + 续租（条目 27/28）**：`acquire_run_lock` 在 Redis

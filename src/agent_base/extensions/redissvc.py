@@ -28,6 +28,8 @@ import time
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any
 
+from agent_base.extensions.metrics import REDIS_METRICS
+
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.core.config import RedisSettings
 
@@ -59,6 +61,34 @@ if redis.call('get', KEYS[1]) == ARGV[1] then
 else
     return 0
 end
+"""
+
+# 令牌桶（WP1 条目 29）：按时间连续补充令牌，原子执行避免并发超发。
+# KEYS[1]=桶键；ARGV[1]=每秒补充速率；ARGV[2]=桶容量；ARGV[3]=当前时间
+# （秒，浮点）；ARGV[4]=键 TTL（秒）。返回 1=放行，0=拒绝。
+_TOKEN_BUCKET_LUA = """
+local key = KEYS[1]
+local rate = tonumber(ARGV[1])
+local burst = tonumber(ARGV[2])
+local now = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+local data = redis.call('hmget', key, 'tokens', 'ts')
+local tokens = tonumber(data[1])
+local ts = tonumber(data[2])
+if tokens == nil or ts == nil then
+    tokens = burst
+    ts = now
+end
+local delta = math.max(0, now - ts)
+tokens = math.min(burst, tokens + delta * rate)
+local allowed = 0
+if tokens >= 1 then
+    tokens = tokens - 1
+    allowed = 1
+end
+redis.call('hset', key, 'tokens', tokens, 'ts', now)
+redis.call('expire', key, ttl)
+return allowed
 """
 
 
@@ -125,24 +155,38 @@ class RedisService:
     def _k(self, key: str) -> str:
         return f"{self._prefix}{key}"
 
+    async def _call(self, cmd: str, method: Any, *args: Any, **kwargs: Any) -> Any:
+        """执行一次 Redis 命令并记录延迟/失败指标（WP1 条目 36）。"""
+        started = time.perf_counter()
+        try:
+            result = await method(*args, **kwargs)
+        except Exception:
+            REDIS_METRICS.observe(cmd, time.perf_counter() - started, ok=False)
+            raise
+        REDIS_METRICS.observe(cmd, time.perf_counter() - started, ok=True)
+        return result
+
     # -- 字符串原语 ---------------------------------------------------------
 
     async def get(self, key: str) -> str | None:
-        value = await self._client.get(self._k(key))
+        value = await self._call("get", self._client.get, self._k(key))
         return str(value) if value is not None else None
 
     async def set_ex(self, key: str, value: str, *, ttl_seconds: int) -> None:
-        await self._client.set(self._k(key), value, ex=ttl_seconds)
+        await self._call("set_ex", self._client.set, self._k(key), value, ex=ttl_seconds)
 
     async def set_nx(self, key: str, value: str, *, ttl_seconds: int) -> bool:
         """``SET key value NX EX ttl``：键不存在才写入（nonce/抢锁语义）。"""
-        ok = await self._client.set(self._k(key), value, nx=True, ex=ttl_seconds)
+        ok = await self._call(
+            "set_nx", self._client.set, self._k(key), value, nx=True, ex=ttl_seconds
+        )
         return bool(ok)
 
     async def delete(self, *keys: str) -> int:
         if not keys:
             return 0
-        return int(await self._client.delete(*(self._k(k) for k in keys)))
+        result = await self._call("delete", self._client.delete, *(self._k(k) for k in keys))
+        return int(result)
 
     async def delete_prefix(self, prefix: str) -> int:
         """删除匹配 ``<key_prefix><prefix>*`` 的全部键（SCAN，不用 KEYS）。"""
@@ -152,13 +196,15 @@ class RedisService:
             matched.append(str(key))
         if not matched:
             return 0
-        return int(await self._client.delete(*matched))
+        result = await self._call("delete_prefix", self._client.delete, *matched)
+        return int(result)
 
     # -- Pub/Sub ------------------------------------------------------------
 
     async def publish(self, channel: str, message: str) -> int:
         """发布消息到频道（返回接收到的订阅者数）；频道同样拼接前缀。"""
-        return int(await self._client.publish(self._k(channel), message))
+        result = await self._call("publish", self._client.publish, self._k(channel), message)
+        return int(result)
 
     async def pubsub_messages(self, channel: str) -> AsyncGenerator[str, None]:
         """订阅频道并逐条产出消息文本；消费者取消时自动退订关闭。
@@ -190,20 +236,33 @@ class RedisService:
     ) -> str | None:
         """``SET NX PX`` + 持有者 token；超时未抢到返回 None（由调用方
         决定跳过还是放弃）。TTL 兜底持有者崩溃后的死锁。"""
+        started = time.perf_counter()
         token = secrets.token_hex(16)
         deadline = time.monotonic() + acquire_timeout_seconds
-        while True:
-            if await self.set_nx(key, token, ttl_seconds=ttl_seconds):
-                return token
-            if time.monotonic() >= deadline:
-                return None
-            await asyncio.sleep(_LOCK_RETRY_INTERVAL_SECONDS)
+        completed = False
+        try:
+            while True:
+                if await self.set_nx(key, token, ttl_seconds=ttl_seconds):
+                    completed = True
+                    return token
+                if time.monotonic() >= deadline:
+                    completed = True
+                    return None
+                await asyncio.sleep(_LOCK_RETRY_INTERVAL_SECONDS)
+        except Exception:
+            REDIS_METRICS.observe("acquire_lock", time.perf_counter() - started, ok=False)
+            raise
+        finally:
+            if completed:
+                REDIS_METRICS.observe("acquire_lock", time.perf_counter() - started, ok=True)
 
     async def release_lock(self, key: str, token: str) -> bool:
         """释放锁（compare-and-delete）；token 不匹配（锁已易主）不删除。"""
         if self._release_script is None:
             self._release_script = self._client.register_script(_RELEASE_LOCK_LUA)
-        result = await self._release_script(keys=[self._k(key)], args=[token])
+        result = await self._call(
+            "release_lock", self._release_script, keys=[self._k(key)], args=[token]
+        )
         return bool(result)
 
     async def renew_lock(self, key: str, token: str, *, ttl_seconds: int) -> bool:
@@ -214,8 +273,70 @@ class RedisService:
         感知接手并停手。
         """
         script = self._client.register_script(_RENEW_LOCK_LUA)
-        result = await script(keys=[self._k(key)], args=[token, ttl_seconds])
+        result = await self._call(
+            "renew_lock", script, keys=[self._k(key)], args=[token, ttl_seconds]
+        )
         return bool(result)
 
+    # -- 限流 / pipeline -----------------------------------------------------
 
-__all__ = ["RedisService", "RedisServiceError"]
+    async def rate_limit_allow(
+        self,
+        key: str,
+        *,
+        rate_per_second: float,
+        burst: int,
+        now: float,
+        ttl_seconds: int,
+    ) -> bool:
+        """令牌桶原子判定（WP1 条目 29）：返回 True 放行、False 拒绝。"""
+        script = self._client.register_script(_TOKEN_BUCKET_LUA)
+        result = await self._call(
+            "rate_limit",
+            script,
+            keys=[self._k(key)],
+            args=[rate_per_second, burst, now, ttl_seconds],
+        )
+        return bool(result)
+
+    def pipeline(self) -> RedisPipeline:
+        """返回命令合并管道（WP1 条目 37）：多次往返合并为一次 execute。"""
+        return RedisPipeline(self, self._client.pipeline())
+
+
+class RedisPipeline:
+    """``RedisService`` 的 pipeline 薄封装：键自动拼接前缀并记录指标。"""
+
+    def __init__(self, service: RedisService, pipe: Any) -> None:
+        self._service = service
+        self._pipe = pipe
+
+    def get(self, key: str) -> RedisPipeline:
+        self._pipe.get(self._service._k(key))
+        return self
+
+    def set_ex(self, key: str, value: str, *, ttl_seconds: int) -> RedisPipeline:
+        self._pipe.set(self._service._k(key), value, ex=ttl_seconds)
+        return self
+
+    def set_nx(self, key: str, value: str, *, ttl_seconds: int) -> RedisPipeline:
+        self._pipe.set(self._service._k(key), value, nx=True, ex=ttl_seconds)
+        return self
+
+    def delete(self, *keys: str) -> RedisPipeline:
+        if keys:
+            self._pipe.delete(*(self._service._k(k) for k in keys))
+        return self
+
+    async def execute(self) -> list[Any]:
+        started = time.perf_counter()
+        try:
+            result = await self._pipe.execute()
+        except Exception:
+            REDIS_METRICS.observe("pipeline", time.perf_counter() - started, ok=False)
+            raise
+        REDIS_METRICS.observe("pipeline", time.perf_counter() - started, ok=True)
+        return list(result)
+
+
+__all__ = ["RedisPipeline", "RedisService", "RedisServiceError"]

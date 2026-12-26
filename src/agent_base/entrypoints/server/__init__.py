@@ -247,6 +247,17 @@ def create_app(
                 scope.get("method", ""), template, status, time.perf_counter() - started
             )
 
+    # WP1 限流 / 幂等（条目 29/30/93）：默认关闭，开启才挂载；中间件在
+    # 请求时从 app.state.runtime 取真实 settings 与 Redis（lifespan 装配）。
+    if cors_settings.rate_limit.enabled:
+        from agent_base.entrypoints.server.middleware import RateLimitMiddleware
+
+        app.add_middleware(RateLimitMiddleware, settings=cors_settings)
+    if cors_settings.idempotency.enabled:
+        from agent_base.entrypoints.server.middleware import IdempotencyMiddleware
+
+        app.add_middleware(IdempotencyMiddleware, settings=cors_settings)
+
     app.add_middleware(_BodySizeLimitMiddleware)
     app.add_middleware(_ObservabilityMiddleware)
 

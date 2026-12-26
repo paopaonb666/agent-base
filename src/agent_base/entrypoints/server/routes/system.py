@@ -13,8 +13,12 @@ from fastapi.responses import PlainTextResponse
 from agent_base.core.bootstrap import SUPERVISOR_MODULE
 from agent_base.entrypoints.server.deps import get_runtime, memory_or_none
 from agent_base.extensions.metrics import (
+    CACHE_METRICS,
     LLM_METRICS,
+    LOCK_METRICS,
     MEMORY_METRICS,
+    REDIS_METRICS,
+    SERVER_METRICS,
     TOOL_METRICS,
 )
 
@@ -142,6 +146,10 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         + TOOL_METRICS.render_tool_metrics()
         + MEMORY_METRICS.render_memory_metrics()
         + LLM_METRICS.render()
+        + CACHE_METRICS.render()
+        + REDIS_METRICS.render()
+        + LOCK_METRICS.render()
+        + SERVER_METRICS.render()
     )
     # 日志外送队列（ADR-015）：启用时追加四行无 label 计数。
     if rt.log_queue is not None:

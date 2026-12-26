@@ -37,7 +37,9 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from fastapi import HTTPException, Request
 
+from agent_base.core import redis_keys
 from agent_base.core.config import Settings
+from agent_base.extensions.metrics import SERVER_METRICS
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.extensions.redissvc import RedisService
@@ -156,12 +158,14 @@ class HmacHeaderAuth:
         if self._redis is not None:
             try:
                 claimed = await self._redis.set_nx(
-                    f"nonce:{user_id}:{nonce}", "1", ttl_seconds=2 * window
+                    redis_keys.nonce(user_id, nonce), "1", ttl_seconds=2 * window
                 )
             except Exception:
                 logger.warning("auth: Redis nonce 防重放不可用，回退进程内 LRU", exc_info=True)
+                SERVER_METRICS.inc("auth_nonce_redis_fallback_total")
             else:
                 if not claimed:
+                    SERVER_METRICS.inc("auth_nonce_replay_total")
                     raise HTTPException(status_code=401, detail="X-User-Nonce 已使用：重放被拒绝")
                 return
         self._note_local_replay(f"{user_id}\x00{nonce}", expires_at=time.time() + 2 * window)
@@ -175,6 +179,7 @@ class HmacHeaderAuth:
         """
         seen_until = self._seen_nonces.get(nonce)
         if seen_until is not None and seen_until > time.time():
+            SERVER_METRICS.inc("auth_nonce_replay_total")
             raise HTTPException(status_code=401, detail="X-User-Nonce 已使用：重放被拒绝")
         self._seen_nonces[nonce] = expires_at
         self._seen_nonces.move_to_end(nonce)

@@ -19,13 +19,18 @@ from __future__ import annotations
 import asyncio
 import functools
 import hashlib
+import json
 import logging
+import random
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import httpx
+
+from agent_base.core import redis_keys
+from agent_base.extensions.metrics import CACHE_METRICS
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.core.config import Settings
@@ -226,6 +231,8 @@ class CachedEmbedding:
         max_entries: int = 2048,
         ttl_seconds: float = EMBEDDING_CACHE_TTL_SECONDS,
         clock: Callable[[], float] | None = None,
+        redis: Any = None,
+        redis_ttl_seconds: float = EMBEDDING_CACHE_TTL_SECONDS,
     ) -> None:
         self._inner = inner
         self._model = model
@@ -235,6 +242,12 @@ class CachedEmbedding:
         # key -> (过期时刻, 向量)；OrderedDict 按最近使用排序（末尾最新）。
         self._entries: OrderedDict[str, tuple[float, list[float]]] = OrderedDict()
         self._inflight: dict[str, asyncio.Task[list[float] | None]] = {}
+        # Redis 二级缓存（WP1 条目 31/111）：多 worker 共享命中；故障回退本地。
+        self._redis = redis
+        self._redis_ttl = redis_ttl_seconds
+        self.redis_hits = 0
+        self.redis_misses = 0
+        self.redis_errors = 0
         # 协议要求的维度属性：取被装饰方构造时的值（其 dims 只在配置时
         # 确定，_check_dims 对实际维度不符只告警、不改写）。
         self.dims: int | None = inner.dims
@@ -252,19 +265,49 @@ class CachedEmbedding:
         if len(texts) != 1:
             return await self._inner.embed(texts)
         text = texts[0][:MAX_INPUT_CHARS]
-        key = f"{self._model}:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        key = f"{self._model}:{digest}"
         cached = self._entries.get(key)
         if cached is not None:
-            expires_at, vector = cached
+            expires_at, cached_vector = cached
             if self._clock() < expires_at:
                 self._entries.move_to_end(key)
                 self.hits += 1
-                return [list(vector)]  # 副本：调用方改返回值不污染缓存
+                CACHE_METRICS.hit("embedding")
+                return [list(cached_vector)]  # 副本：调用方改返回值不污染缓存
             del self._entries[key]  # 过期
+        lock_key: str | None = None
+        if self._redis is not None:
+            redis_vector = await self._redis_get(digest)
+            if redis_vector is not None:
+                self._store_local(key, redis_vector)
+                self.hits += 1
+                CACHE_METRICS.hit("embedding")
+                return [list(redis_vector)]
+            # 防击穿（条目 39）：抢重建锁；拿不到则短暂等待其他实例回填。
+            lock_key = redis_keys.embedding_lock(digest)
+            acquired = False
+            try:
+                acquired = await self._redis.set_nx(lock_key, "1", ttl_seconds=10)
+            except Exception:
+                self.redis_errors += 1
+                CACHE_METRICS.error("embedding")
+                logger.warning("memory: Redis embedding 重建锁失败（直接回源）", exc_info=True)
+            if not acquired:
+                lock_key = None
+                for _ in range(5):
+                    await asyncio.sleep(0.05)
+                    waited_vector = await self._redis_get(digest)
+                    if waited_vector is not None:
+                        self._store_local(key, waited_vector)
+                        self.hits += 1
+                        CACHE_METRICS.hit("embedding")
+                        return [list(waited_vector)]
         self.misses += 1
+        CACHE_METRICS.miss("embedding")
         task = self._inflight.get(key)
         if task is None:
-            task = asyncio.ensure_future(self._fetch(key, text))
+            task = asyncio.ensure_future(self._fetch(key, digest, text, lock_key))
             self._inflight[key] = task
             task.add_done_callback(functools.partial(self._forget, key))
         # shield：直接 await 任务时，取消一个等待方会连带取消它正在等待的
@@ -278,25 +321,80 @@ class CachedEmbedding:
         """进行中登记在任务结束后撤掉（成功、失败、取消都一样）。"""
         self._inflight.pop(key, None)
 
-    async def _fetch(self, key: str, text: str) -> list[float] | None:
-        try:
-            vectors = await self._inner.embed([text])
-        except Exception:
-            # 契约上 embed 不抛；万一抛了也只降级，不把异常留给共享任务。
-            logger.warning("memory: embedding 调用异常（不入缓存）", exc_info=True)
-            return None
-        if not vectors or vectors[0] is None:
-            return None  # 失败/不可用：不入缓存
-        vector = vectors[0]
+    def _store_local(self, key: str, vector: list[float]) -> None:
         self._entries[key] = (self._clock() + self._ttl, vector)
         self._entries.move_to_end(key)
         while len(self._entries) > self._max_entries:
             self._entries.popitem(last=False)
+
+    async def _redis_get(self, digest: str) -> list[float] | None:
+        assert self._redis is not None
+        try:
+            raw = await self._redis.get(redis_keys.embedding(self._model, digest))
+        except Exception:
+            self.redis_errors += 1
+            CACHE_METRICS.error("embedding")
+            logger.warning("memory: Redis embedding 缓存读取失败（回退本地/远端）", exc_info=True)
+            return None
+        if not raw:
+            self.redis_misses += 1
+            return None
+        try:
+            parsed = json.loads(raw)
+            vector = [float(x) for x in parsed]
+        except (TypeError, ValueError):
+            return None
+        if not vector:
+            return None
+        self.redis_hits += 1
         return vector
 
+    async def _store_redis(self, digest: str, vector: list[float]) -> None:
+        if self._redis is None:
+            return
+        # TTL ±10% 抖动（条目 40）：避免多实例整点集中过期。
+        ttl = max(1, int(self._redis_ttl * (0.9 + 0.2 * random.random())))
+        try:
+            await self._redis.set_ex(
+                redis_keys.embedding(self._model, digest),
+                json.dumps(vector),
+                ttl_seconds=ttl,
+            )
+        except Exception:
+            self.redis_errors += 1
+            CACHE_METRICS.error("embedding")
+            logger.warning("memory: Redis embedding 缓存写回失败（下轮重建）", exc_info=True)
 
-def build_embedding_client(settings: Settings) -> EmbeddingClient:
-    """按 settings 装配 embedding 客户端：未启用/未配 key 一律降级。"""
+    async def _fetch(
+        self, key: str, digest: str, text: str, lock_key: str | None = None
+    ) -> list[float] | None:
+        try:
+            try:
+                vectors = await self._inner.embed([text])
+            except Exception:
+                # 契约上 embed 不抛；万一抛了也只降级，不把异常留给共享任务。
+                logger.warning("memory: embedding 调用异常（不入缓存）", exc_info=True)
+                return None
+            if not vectors or vectors[0] is None:
+                return None  # 失败/不可用：不入缓存
+            vector = vectors[0]
+            self._store_local(key, vector)
+            await self._store_redis(digest, vector)
+            return vector
+        finally:
+            if lock_key is not None and self._redis is not None:
+                try:
+                    await self._redis.delete(lock_key)
+                except Exception:
+                    logger.warning("memory: embedding 重建锁释放失败（TTL 兜底）", exc_info=True)
+
+
+def build_embedding_client(settings: Settings, *, redis: Any = None) -> EmbeddingClient:
+    """按 settings 装配 embedding 客户端：未启用/未配 key 一律降级。
+
+    ``redis``（WP1 条目 31/111）：在场时 ``CachedEmbedding`` 增加 Redis 二级
+    缓存（多 worker 共享命中，故障回退本地 LRU）。
+    """
     if not settings.memory.embedding_enabled:
         logger.info("memory: 语义检索已禁用（MEMORY_EMBEDDING_ENABLED=false）")
         return NullEmbedding()
@@ -315,7 +413,12 @@ def build_embedding_client(settings: Settings) -> EmbeddingClient:
     cache_size = settings.memory.embedding_cache_size
     if cache_size <= 0:
         return client
-    return CachedEmbedding(client, model=settings.memory.embedding_model, max_entries=cache_size)
+    return CachedEmbedding(
+        client,
+        model=settings.memory.embedding_model,
+        max_entries=cache_size,
+        redis=redis,
+    )
 
 
 __all__ = [
