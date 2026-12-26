@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
 
+from agent_base.core import redis_keys
 from agent_base.core.context import is_injected_system
 from agent_base.core.contracts import MemoryServicePort
 from agent_base.core.memory_scope import set_memory_scope
@@ -61,16 +62,21 @@ SSE_MIRROR_DROP_WARN_EVERY = 100
 
 def sse_channel(thread_id: str) -> str:
     """线程的 SSE 镜像频道名（ADR-012；键前缀由 RedisService 统一拼接）。"""
-    return f"sse:{thread_id}"
+    return redis_keys.sse_channel(thread_id)
 
 
-# 同线程运行互斥（修订）：一个线程同时只允许一个图执行流——并发
-# invoke/continue/resume 会交错写同一 checkpointer 线程（事件混流、
-# checkpoint 互相覆盖）。进程内口径（生产 uvicorn 单循环）；多 worker
-# 部署要分布式版时在此换 Redis SET NX + compare-and-delete（扩展点）。
+# 同线程运行互斥（WP1 条目 27/28）：一个线程同时只允许一个图执行流——
+# 并发 invoke/continue/resume 会交错写同一 checkpointer 线程（事件混流、
+# checkpoint 互相覆盖）。Redis 在场时用分布式锁 ``lock:run:{thread_id}``
+# （SET NX PX + token + Lua 安全释放 + 后台续租），多 worker 下同样互斥；
+# Redis 缺席或故障时回退进程内锁（单进程语义不变）。
 # 键带循环 id：asyncio.Lock 绑定创建它的循环，跨循环复用会抛
 # "bound to a different event loop"（tree._process_lock_for 同款纪律）。
 _RUN_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+# 运行锁 TTL 与续租间隔（秒）：长流式对话超过 TTL 时由后台任务续租。
+RUN_LOCK_TTL_SECONDS = 60
+RUN_LOCK_RENEW_INTERVAL_SECONDS = RUN_LOCK_TTL_SECONDS / 3
 
 
 def _run_lock_for(full_thread_id: str) -> asyncio.Lock:
@@ -78,18 +84,154 @@ def _run_lock_for(full_thread_id: str) -> asyncio.Lock:
     return _RUN_LOCKS.setdefault((loop_key, full_thread_id), asyncio.Lock())
 
 
-async def acquire_run_lock(full_thread_id: str) -> asyncio.Lock | None:
+def _cleanup_run_lock(lock: asyncio.Lock) -> None:
+    """无主锁清理（账本 流式-9）：_RUN_LOCKS 条目随线程数无界累积。
+
+    解锁后无等待者即回收——release 与 pop 之间无 await，单循环内原子；
+    等待者可能持有同一对象引用，仅在零等待时移除。
+    """
+    for key, candidate in list(_RUN_LOCKS.items()):
+        if (
+            candidate is lock
+            and not candidate.locked()
+            and not getattr(candidate, "_waiters", None)
+        ):
+            _RUN_LOCKS.pop(key, None)
+            break
+
+
+class RunLock:
+    """线程运行权锁：进程内 ``asyncio.Lock`` 或 Redis 分布式锁（带续租）。
+
+    调用方只依赖 ``await release()``；``_event_stream`` 在 finally 释放，
+    断连/异常路径都覆盖。分布式锁的续租任务在释放时取消；续租返回
+    False（锁已易主）或 Redis 异常时记 warning 并继续/停止（见
+    ``_renew_loop``）。
+    """
+
+    def __init__(
+        self,
+        *,
+        thread_id: str,
+        local_lock: asyncio.Lock | None = None,
+        redis: RedisService | None = None,
+        token: str | None = None,
+        ttl_seconds: int = RUN_LOCK_TTL_SECONDS,
+        renew_interval: float | None = None,
+    ) -> None:
+        self.thread_id = thread_id
+        self._local_lock = local_lock
+        self._redis = redis
+        self._token = token
+        self._ttl_seconds = ttl_seconds
+        self._renew_interval = renew_interval
+        self._renewer: asyncio.Task[Any] | None = None
+        self._released = False
+
+    @property
+    def distributed(self) -> bool:
+        """是否持有 Redis 分布式锁（False = 进程内锁）。"""
+        return self._redis is not None and self._token is not None
+
+    @property
+    def renewing(self) -> bool:
+        """续租任务是否仍在运行（测试/诊断用）。"""
+        return self._renewer is not None and not self._renewer.done()
+
+    def start_renewal(self) -> None:
+        """启动后台续租（仅分布式锁；进程内锁无 TTL 概念）。"""
+        if not self.distributed or self._renewer is not None:
+            return
+        interval = (
+            self._renew_interval if self._renew_interval is not None else self._ttl_seconds / 3
+        )
+        self._renewer = asyncio.create_task(
+            self._renew_loop(interval), name=f"run-lock-renew:{self.thread_id}"
+        )
+
+    async def _renew_loop(self, interval: float) -> None:
+        assert self._redis is not None and self._token is not None
+        key = redis_keys.run_lock(self.thread_id)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                renewed = await self._redis.renew_lock(
+                    key, self._token, ttl_seconds=self._ttl_seconds
+                )
+            except Exception:
+                # 瞬时 Redis 异常不杀续租任务（与 tree_write_lock 同口径）：
+                # 下个心跳重试；只有锁已易主（返回 False）才停手。
+                logger.warning("run lock: 续租请求失败（下个心跳重试）", exc_info=True)
+                continue
+            if not renewed:
+                logger.warning("run lock: 锁已易主，停止续租（thread=%s）", self.thread_id)
+                return
+
+    async def release(self) -> None:
+        """释放运行权（幂等）：取消续租任务，再释放 Redis 锁或进程内锁。"""
+        if self._released:
+            return
+        self._released = True
+        if self._renewer is not None:
+            self._renewer.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._renewer
+            self._renewer = None
+        if self.distributed:
+            assert self._redis is not None and self._token is not None
+            try:
+                await self._redis.release_lock(redis_keys.run_lock(self.thread_id), self._token)
+            except Exception:
+                logger.warning("run lock: 释放失败（TTL 兜底过期）", exc_info=True)
+            return
+        if self._local_lock is not None:
+            self._local_lock.release()
+            _cleanup_run_lock(self._local_lock)
+
+
+async def acquire_run_lock(
+    full_thread_id: str,
+    *,
+    redis: RedisService | None = None,
+    ttl_seconds: int = RUN_LOCK_TTL_SECONDS,
+    renew_interval: float | None = None,
+) -> RunLock | None:
     """非阻塞认领线程的运行权；已被持有（流在跑）返回 None → 调用方 409。
 
-    返回的锁由 ``_event_stream`` 在 finally 释放——断连/异常路径都覆盖。
-    ``locked()`` 预检与 ``acquire()`` 之间无竞争窗口：无竞争时 acquire
-    的快路径不产生让渡点，单线程事件循环里认领是原子的。
+    Redis 在场时用分布式锁（``lock:run:{thread_id}``，非阻塞 SET NX PX，
+    后台续租）；Redis 缺席或故障时回退进程内锁（单进程语义不变）。
+    返回的锁由 ``_event_stream`` 在 finally ``await release()``——断连/
+    异常路径都覆盖。
     """
-    lock = _run_lock_for(full_thread_id)
-    if lock.locked():
+    if redis is not None:
+        key = redis_keys.run_lock(full_thread_id)
+        try:
+            token = await redis.acquire_lock(
+                key, ttl_seconds=ttl_seconds, acquire_timeout_seconds=0.0
+            )
+        except Exception:
+            logger.warning(
+                "run lock: Redis 不可用，回退进程内锁（thread=%s）",
+                full_thread_id,
+                exc_info=True,
+            )
+        else:
+            if token is None:
+                return None
+            lock = RunLock(
+                thread_id=full_thread_id,
+                redis=redis,
+                token=token,
+                ttl_seconds=ttl_seconds,
+                renew_interval=renew_interval,
+            )
+            lock.start_renewal()
+            return lock
+    local = _run_lock_for(full_thread_id)
+    if local.locked():
         return None
-    await lock.acquire()
-    return lock
+    await local.acquire()
+    return RunLock(thread_id=full_thread_id, local_lock=local)
 
 
 class _SseMirror:
@@ -428,7 +570,7 @@ async def _event_stream(
     user_thread_id: str,
     on_complete: Coroutine[Any, Any, None] | None = None,
     bus: RedisService | None = None,
-    run_lock: asyncio.Lock | None = None,
+    run_lock: RunLock | None = None,
 ) -> AsyncIterator[str]:
     """一次对话轮（或审批恢复轮）的 SSE 帧（契约事件，已编码）。
 
@@ -478,15 +620,4 @@ async def _event_stream(
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.shield(asyncio.gather(*internal, return_exceptions=True))
         if run_lock is not None:
-            run_lock.release()
-            # 无主锁清理（账本 流式-9）：_RUN_LOCKS 条目随线程数无界累积。
-            # 解锁后无等待者即回收——release 与 pop 之间无 await，单循环内
-            # 原子；等待者可能持有同一对象引用，仅在零等待时移除。
-            for key, lock in list(_RUN_LOCKS.items()):
-                if (
-                    lock is run_lock
-                    and not run_lock.locked()
-                    and not getattr(run_lock, "_waiters", None)
-                ):
-                    _RUN_LOCKS.pop(key, None)
-                    break
+            await run_lock.release()

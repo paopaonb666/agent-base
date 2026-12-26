@@ -222,7 +222,7 @@ async def test_run_lock_exclusion_and_release() -> None:
     lock = await acquire_run_lock("miner:tlock")
     assert lock is not None
     assert await acquire_run_lock("miner:tlock") is None
-    lock.release()
+    await lock.release()
     assert await acquire_run_lock("miner:tlock") is not None
 
 
@@ -232,10 +232,10 @@ def test_invoke_409_when_run_lock_held(tmp_path: Path, monkeypatch: Any) -> None
 
     orig = agents_mod.acquire_run_lock
 
-    async def busy(full_thread_id: str):
+    async def busy(full_thread_id: str, **kwargs: Any):
         if full_thread_id.endswith(":tlk"):
             return None  # 语义等价物：该线程已有在途流
-        return await orig(full_thread_id)
+        return await orig(full_thread_id, **kwargs)
 
     monkeypatch.setattr(agents_mod, "acquire_run_lock", busy)
     model = ScriptedChatModel([])  # 409 发生在图执行前

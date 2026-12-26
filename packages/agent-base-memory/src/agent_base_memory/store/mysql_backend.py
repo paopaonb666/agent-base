@@ -30,26 +30,18 @@ class MysqlMemoryStore(_SqlMemoryStoreBase):
     _OPS_TIEBREAK = "seq DESC"
     _VERSIONS_TIEBREAK = "seq DESC"
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, pool: Any = None) -> None:
         self._settings = settings
-        self._pool: Any = None
+        self._pool: Any = pool
+        self._owns_pool = pool is None
         self._table_ready = False
 
     async def _get_pool(self) -> Any:
         if self._pool is None:
-            import aiomysql  # type: ignore[import-untyped]
+            from agent_base.core.storage.mysql_pool import create_pool
 
-            s = self._settings
-            self._pool = await aiomysql.create_pool(
-                host=s.checkpointer_mysql_host,
-                port=s.checkpointer_mysql_port,
-                user=s.checkpointer_mysql_user,
-                password=s.checkpointer_mysql_password.get_secret_value(),
-                db=s.checkpointer_mysql_database,
-                minsize=1,
-                maxsize=max(1, s.memory_mysql_pool_size),
-                autocommit=True,
-            )
+            self._pool = await create_pool(self._settings, component="memory")
+            self._owns_pool = True
         return self._pool
 
     async def _ensure_tables(self, cursor: Any) -> None:
@@ -74,10 +66,11 @@ class MysqlMemoryStore(_SqlMemoryStoreBase):
             return list(await cur.fetchall())
 
     async def aclose(self) -> None:
-        """归还并关闭连接池（MemoryService.aclose 经 getattr 调用）。"""
-        if self._pool is not None:
-            self._pool.close()
-            await self._pool.wait_closed()
+        """归还并关闭自建连接池（注入的共享池由运行时统一关闭）。"""
+        if self._pool is not None and self._owns_pool:
+            from agent_base.core.storage.mysql_pool import close_pool
+
+            await close_pool(self._pool)
             self._pool = None
 
     def _to_sql_ts(self, seconds: float) -> Any:

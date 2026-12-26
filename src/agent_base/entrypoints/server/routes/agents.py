@@ -192,7 +192,7 @@ async def resume_thread(
     )
     # 同线程运行互斥（修订）：恢复流与前一个在途流互斥。决策校验不落
     # 写、放在认领之前——认领点与流启动之间无 await，败方拿到干净的 409。
-    run_lock = await acquire_run_lock(full_thread_id)
+    run_lock = await acquire_run_lock(full_thread_id, redis=rt.redis)
     if run_lock is None:
         raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
     return StreamingResponse(
@@ -286,7 +286,7 @@ async def continue_thread(
     )
     # 同线程运行互斥（修订）：续跑流与在途流互斥（快照校验不落写，
     # 放在认领之前；认领点与流启动之间无 await）。
-    run_lock = await acquire_run_lock(full_thread_id)
+    run_lock = await acquire_run_lock(full_thread_id, redis=rt.redis)
     if run_lock is None:
         raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
     return StreamingResponse(
@@ -566,7 +566,7 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
     # 会交错写同一 checkpointer 线程（事件混流、checkpoint 互相覆盖）。
     # 认领点在一切可抛校验之后（此前的 400/503 不会泄露锁）；锁由
     # _event_stream 在流终结时释放，中途异常在下方 except 释放后重抛。
-    run_lock = await acquire_run_lock(full_thread_id)
+    run_lock = await acquire_run_lock(full_thread_id, redis=rt.redis)
     if run_lock is None:
         raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
     try:
@@ -710,7 +710,7 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
         if attachment_message is not None:
             messages_input.insert(-1, attachment_message)
     except BaseException:
-        run_lock.release()
+        await run_lock.release()
         raise
     # 会话索引写入已前移为原子认领（见上方：claim 在树写临界区之前一次
     # 性完成插入或刷新——树分支的 get→upsert 两步形态在此不再保留，退回

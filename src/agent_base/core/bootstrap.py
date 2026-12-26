@@ -100,6 +100,9 @@ class AgentRuntime:
     # 计划快照存储（M10）：plan_snapshots 表的后端（同为基座自有存储）；
     # planner 图写入，plan 检查端点读取。
     plan_store: CoreStore | None = None
+    # 共享 MySQL 连接池（WP2 条目 1）：mysql 后端下由运行时持有并注入各
+    # store（core / toollog / memory / filestore），由运行时统一关闭。
+    mysql_pool: Any = None
     _graphs: dict[str, Graph] = field(default_factory=dict, repr=False)
     _supervisor: Graph | None = field(default=None, repr=False)
     # 快档视图缓存（成本治理 T1.2）：profile -> 共享状态的运行时副本。
@@ -134,6 +137,7 @@ class AgentRuntime:
             memory=self.memory,
             thread_index=self.thread_index,
             plan_store=self.plan_store,
+            mysql_pool=self.mysql_pool,
             tool_resilience=self.tool_resilience,
             tool_router=self.tool_router,
             tool_fewshot=self.tool_fewshot,
@@ -204,6 +208,11 @@ class AgentRuntime:
         # 基座存储与记忆存储相互独立（0.3.0）：两个都要关，不能 elif。
         if self.thread_index is not None:
             await self.thread_index.aclose()
+        # 共享 MySQL 池最后关（各 store 的 aclose 对注入池不重复关闭）。
+        if self.mysql_pool is not None:
+            from agent_base.core.storage.mysql_pool import close_pool
+
+            await close_pool(self.mysql_pool)
         # 日志外送队列放最后关：其他组件关闭时打的日志仍能被外送。
         if self.log_queue is not None:
             await self.log_queue.aclose()
@@ -221,7 +230,20 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
     modules = load_modules(resolved.agent_modules, packages=resolved.agent_module_packages)
     validate_module_names(modules)
     checkpointer = await build_checkpointer(resolved)
-    file_store = await build_uploaded_file_store(resolved)
+    # 共享 MySQL 连接池（WP2 条目 1）：mysql 后端下建一个池注入各 store；
+    # 建池失败不阻塞启动（各 store 回退自建池，与既有行为一致）。
+    shared_pool: Any = None
+    if resolved.checkpointer.backend == "mysql":
+        from agent_base.core.storage.mysql_pool import create_pool, resolve_shared_pool_size
+
+        try:
+            shared_pool = await create_pool(
+                resolved, component="shared", maxsize=resolve_shared_pool_size(resolved)
+            )
+        except Exception:
+            logger.warning("mysql pool: 共享池创建失败，各组件回退自建池", exc_info=True)
+            shared_pool = None
+    file_store = await build_uploaded_file_store(resolved, pool=shared_pool)
     # Redis 共享状态服务（ADR-012）：启用即承诺——不可达直接终止启动
     # （治理状态假共享比不可用更危险）；REDIS_ENABLED=false 时为 None，
     # 各消费方回退进程内实现。
@@ -237,7 +259,7 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
     # 不随 MEMORY_ENABLED 关闭，也不依赖记忆包是否安装。装配失败只降级
     # （这两张表是体验增强面，不阻塞服务启动）。
     try:
-        core_store = await build_core_store(resolved)
+        core_store = await build_core_store(resolved, pool=shared_pool)
     except Exception:
         logger.warning("core store: 装配失败（线程索引/计划快照降级为不可用）", exc_info=True)
         core_store = None
@@ -258,13 +280,17 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
     # 记忆服务（M6）经 entry point 发现（0.3.0 拆分）：基座源码不 import
     # 记忆包；MEMORY_ENABLED=true 而发行包缺失时 fail-fast 提示安装。
     plugin = await build_memory_plugin(
-        settings=resolved, llm=llm, fast_llm=fast_llm, redis=redis_service
+        settings=resolved,
+        llm=llm,
+        fast_llm=fast_llm,
+        redis=redis_service,
+        mysql_pool=shared_pool,
     )
     memory_service = plugin.service if plugin is not None else None
     # 工具库的内置工具按 TOOLKIT_ENABLED 装配后并入共享池（模块工具在
     # 前，工具库在后）；重名在任何一侧发生都会快速失败。注册表声明的
     # per-tool 超时在这里下发给池；审计记录器挂上收口，全量落库。
-    recorder = build_tool_call_recorder(resolved)
+    recorder = build_tool_call_recorder(resolved, pool=shared_pool)
     toolkit = build_toolkit_tools(resolved)
     extra_tools: list[BaseTool] = list(toolkit)
     if plugin is not None:
@@ -316,6 +342,7 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
         memory=memory_service,
         thread_index=core_store,
         plan_store=core_store,
+        mysql_pool=shared_pool,
         tool_resilience=resilience,
         tool_router=router,
         tool_fewshot=fewshot,

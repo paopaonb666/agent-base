@@ -28,16 +28,19 @@ async def build(
     llm: Any | None = None,
     fast_llm: Any | None = None,
     redis: RedisService | None = None,
+    mysql_pool: Any = None,
 ) -> MemoryPlugin | None:
     """按 settings 装配记忆服务与工具；未启用返回 None。
 
     ``redis``（ADR-012，0.2 契约可选形参）：在场时捕获锁与注入快照缓存
     外置到 Redis（多 worker 口径——同一用户的捕获跨进程串行、冻结注入段
     跨进程逐字节一致）；缺席时全部进程内实现，行为与 0.1 一致。
+    ``mysql_pool``（WP2 条目 1）：共享 MySQL 连接池；缺席时记忆 store
+    经统一池工厂自建。
     """
     if not settings.memory.enabled:
         return None
-    store = await build_memory_store(settings)
+    store = await build_memory_store(settings, pool=mysql_pool)
     if store is None:
         raise RuntimeError(
             "memory store unavailable: unknown checkpointer backend "

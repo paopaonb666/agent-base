@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agent_base.core.storage.memory_backend import CoreMemoryStore
 from agent_base.core.storage.models import MessageNode, ThreadIndex
@@ -27,13 +27,13 @@ if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
 logger = logging.getLogger(__name__)
 
 
-async def build_core_store(settings: Settings) -> CoreStore | None:
-    """按 settings 装配基座存储（跟随 checkpointer 后端）。"""
+async def build_core_store(settings: Settings, *, pool: Any = None) -> CoreStore | None:
+    """按 settings 装配基座存储（跟随 checkpointer 后端；可注入共享池）。"""
     backend = settings.checkpointer.backend
     if backend == "memory":
         return CoreMemoryStore()
     if backend == "mysql":
-        return CoreMysqlStore(settings)
+        return CoreMysqlStore(settings, pool=pool)
     logger.warning("core store: unknown checkpointer backend %r; storage disabled", backend)
     return None
 

@@ -95,22 +95,41 @@ class _FakeConnection:
 
 
 async def test_mysql_save_and_bind(monkeypatch: pytest.MonkeyPatch) -> None:
-    executed: list[tuple[str, object]] = []
+    """WP2 条目 2：filestore 走共享连接池（不再每次操作 aiomysql.connect）。"""
+    from fakes import FakeMySQLPool
+
+    pool = FakeMySQLPool(maxsize=2, name="filestore")
+    connect_calls = 0
 
     async def fake_connect(**kwargs: object) -> _FakeConnection:
-        return _FakeConnection(executed)
+        nonlocal connect_calls
+        connect_calls += 1
+        return _FakeConnection([])
 
-    monkeypatch.setitem(sys.modules, "aiomysql", types.SimpleNamespace(connect=fake_connect))
+    async def fake_create_pool(**kwargs: object) -> FakeMySQLPool:
+        return pool
+
+    monkeypatch.setitem(
+        sys.modules,
+        "aiomysql",
+        types.SimpleNamespace(connect=fake_connect, create_pool=fake_create_pool),
+    )
     settings = Settings(_env_file=None, checkpointer_backend="mysql")
     store = MysqlUploadedFileStore(settings)
     await store.save(_info("f1"))
     await store.bind_thread(["f1"], "chat:t1")
     await store.delete_for_thread("chat:t1")
-    sqls = [sql for sql, _ in executed]
+    sqls = [sql for sql, _ in pool.executed]
     assert any("CREATE TABLE IF NOT EXISTS uploaded_files" in s for s in sqls)
     assert any("INSERT INTO uploaded_files" in s and "LONGBLOB" not in s for s in sqls)
     assert any(s.startswith("UPDATE uploaded_files") for s in sqls)
     assert any(s.startswith("DELETE FROM uploaded_files") for s in sqls)
+    # 回归锁：池化后不再按操作新建连接（aiomysql.connect 计数为 0）。
+    assert connect_calls == 0
+    assert pool.acquire_count == 3
+    assert pool.used == 0
+    await store.aclose()
+    assert pool.closed is True
 
 
 # ── 装配 ────────────────────────────────────────────────────────────
