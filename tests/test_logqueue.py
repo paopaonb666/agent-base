@@ -174,6 +174,19 @@ def test_config_production_error_does_not_name_the_password() -> None:
     assert "agentbase" not in str(exc_info.value)
 
 
+def test_build_connection_parameters_applies_vhost_override() -> None:
+    """LOG_QUEUE_VHOST 非空时覆盖 URL 内嵌 vhost（多环境隔离）。"""
+    fake_pika = FakePika(FakeAmqpBroker())
+    params = logqueue.build_connection_parameters(
+        fake_pika, LogQueueSettings(url="amqp://u:p@127.0.0.1:5672/%2F", vhost="prod")
+    )
+    assert params.virtual_host == "prod"
+    default = logqueue.build_connection_parameters(
+        fake_pika, LogQueueSettings(url="amqp://u:p@127.0.0.1:5672/%2F")
+    )
+    assert default.virtual_host == "/"
+
+
 def test_config_url_password_tolerates_malformed_url() -> None:
     """非法 URL（IPv6 括号不配对）取密码时按无密码处理；百分号编码被还原。"""
     assert _url_password("amqp://u:p@[::1/vhost") == ""

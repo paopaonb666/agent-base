@@ -243,6 +243,24 @@ class FakeRedisService:
                 removed += 1
         return removed
 
+    async def compare_and_delete(self, key: str, expected: str) -> bool:
+        full = self._k(key)
+        if self._alive(full) and self._data.get(full) == expected:
+            self._data.pop(full, None)
+            self._expiry.pop(full, None)
+            return True
+        return False
+
+    async def compare_and_set(
+        self, key: str, expected: str, value: str, *, ttl_seconds: int
+    ) -> bool:
+        full = self._k(key)
+        if self._alive(full) and self._data.get(full) == expected:
+            self._data[full] = value
+            self._expiry[full] = self._clock() + max(ttl_seconds, 0)
+            return True
+        return False
+
     async def delete_prefix(self, prefix: str) -> int:
         matched = [k for k in self._data if k.startswith(f"{self._prefix}{prefix}")]
         for full in matched:

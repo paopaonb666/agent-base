@@ -78,6 +78,32 @@ async def test_redis_failure_falls_back_to_inner() -> None:
     assert cache.redis_errors > 0
 
 
+async def test_redis_lock_error_skips_polling() -> None:
+    class _LockErrorRedis:
+        def __init__(self) -> None:
+            self.get_calls = 0
+
+        async def get(self, key: str) -> str | None:
+            self.get_calls += 1
+            return None
+
+        async def set_nx(self, key: str, value: str, *, ttl_seconds: int) -> bool:
+            raise RuntimeError("redis down")
+
+        async def set_ex(self, key: str, value: str, *, ttl_seconds: int) -> None:
+            raise RuntimeError("redis down")
+
+        async def delete(self, *keys: str) -> int:
+            raise RuntimeError("redis down")
+
+    redis = _LockErrorRedis()
+    inner = _Inner()
+    cache = CachedEmbedding(inner, model="m", redis=redis)
+    assert await cache.embed(["hello"]) == [[0.1, 0.2]]
+    assert len(inner.calls) == 1
+    assert redis.get_calls == 1
+
+
 async def test_redis_stampede_lock_prevents_duplicate_fetch() -> None:
     redis = FakeRedisService()
     inner1 = _Inner(delay=0.02)

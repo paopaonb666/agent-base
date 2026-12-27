@@ -20,6 +20,7 @@ from agent_base.core import redis_keys
 from agent_base.entrypoints.server.sse import (
     RUN_LOCK_TTL_SECONDS,
     RunLock,
+    RunLockUnavailable,
     acquire_run_lock,
 )
 from fakes import FakeRedisService
@@ -105,18 +106,62 @@ async def test_run_lock_renewal_stops_when_lock_lost() -> None:
     await redis.delete(redis_keys.run_lock("chat:lost-1"))
     await asyncio.sleep(0.08)
     assert lock.renewing is False
+    assert lock.lost.is_set()
     await lock.release()
 
 
-async def test_run_lock_redis_failure_falls_back_to_local() -> None:
-    """Redis 故障回退进程内锁（单进程语义不丢）。"""
+async def test_run_lock_watchdog_marks_lost_at_ttl_without_renewal() -> None:
+    """续租失败时看门狗在 TTL 到点即置 lost，不等待下一个心跳。"""
+
+    class _BrokenRenewRedis(FakeRedisService):
+        async def renew_lock(self, key: str, token: str, *, ttl_seconds: int) -> bool:
+            raise ConnectionError("redis down")
+
+    redis = _BrokenRenewRedis()
+    lock = await acquire_run_lock(
+        "chat:watch-1", redis=redis, ttl_seconds=0.05, renew_interval=0.01
+    )
+    assert lock is not None
+    await asyncio.sleep(0.15)
+    assert lock.lost.is_set()
+    await lock.release()
+
+
+async def test_run_lock_cancellation_releases_local_gate() -> None:
+    """Redis 获取期间被取消时释放本地门，后续请求不会永久 409。"""
+
+    class _CancelledRedis:
+        async def acquire_lock(self, key: str, **kwargs: Any) -> str | None:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await acquire_run_lock("chat:cancel-1", redis=_CancelledRedis())  # type: ignore[arg-type]
+    lock = await acquire_run_lock("chat:cancel-1")
+    assert lock is not None
+    await lock.release()
+
+
+async def test_run_lock_redis_failure_rejects_and_releases_local_gate() -> None:
+    """Redis 故障时拒绝请求（不静默降级），并释放已拿到的进程内门。"""
     broken = _BrokenRedis()
-    lock = await acquire_run_lock("chat:fallback-1", redis=broken)  # type: ignore[arg-type]
+    with pytest.raises(RunLockUnavailable):
+        await acquire_run_lock("chat:fallback-1", redis=broken)  # type: ignore[arg-type]
+    # 本地门已释放：Redis 缺席时可正常认领。
+    lock = await acquire_run_lock("chat:fallback-1")
     assert lock is not None
     assert lock.distributed is False
-    assert await acquire_run_lock("chat:fallback-1", redis=broken) is None  # type: ignore[arg-type]
     await lock.release()
-    again = await acquire_run_lock("chat:fallback-1", redis=broken)  # type: ignore[arg-type]
+
+
+async def test_distributed_run_lock_holds_local_gate() -> None:
+    """Redis 锁被删除/恢复窗口内，同进程仍由本地门互斥。"""
+    redis = FakeRedisService()
+    lock = await acquire_run_lock("chat:gate-1", redis=redis)
+    assert lock is not None
+    await redis.delete(redis_keys.run_lock("chat:gate-1"))
+    assert await acquire_run_lock("chat:gate-1", redis=redis) is None
+    await lock.release()
+    again = await acquire_run_lock("chat:gate-1", redis=redis)
     assert again is not None
     await again.release()
 

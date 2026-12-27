@@ -478,6 +478,8 @@ def build_connection_parameters(pika: Any, settings: LogQueueSettings) -> Any:
     override = settings.password.get_secret_value()
     if override:
         params.credentials = pika.PlainCredentials(params.credentials.username, override)
+    if settings.vhost:
+        params.virtual_host = settings.vhost
     params.blocked_connection_timeout = BLOCKED_CONNECTION_TIMEOUT_SECONDS
     return params
 
