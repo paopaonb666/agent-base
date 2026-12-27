@@ -635,6 +635,18 @@ def test_consumer_drops_message_after_max_write_failures(
     assert "dropped 1 message(s) after 2 attempts" in capsys.readouterr().err
 
 
+def test_consumer_retry_count_survives_redelivery_with_new_tag() -> None:
+    sink = MemorySink()
+    sink.error = OSError("disk full")
+    source = FakeMessageSource([])
+    consumer = LogConsumer(source, sink, print_line=None, max_write_failures=2)
+    body = _msg(1).body
+    assert consumer._handle([Message(10, body, "stable-id")]) == "requeued"
+    assert consumer._handle([Message(11, body, "stable-id")]) == "dropped"
+    assert source.acked == [11]
+    assert source.nacked == [10]
+
+
 def test_consumer_run_counts_dropped_as_processed() -> None:
     sink = MemorySink()
     sink.error = OSError("disk full")

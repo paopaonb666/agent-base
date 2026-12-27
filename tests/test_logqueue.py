@@ -969,6 +969,16 @@ def test_publisher_sets_timestamp_and_headers_from_json(broker: FakeAmqpBroker) 
     publisher.close()
 
 
+async def test_forwarder_refresh_depth_caches_for_metrics(broker: FakeAmqpBroker) -> None:
+    broker.queue_depths["agent-base.logs.app"] = (5, 1)
+    publisher = _connected(broker)
+    forwarder = LogQueueForwarder(LogQueueSettings(enabled=True), publisher, start_thread=False)
+    forwarder._healthy = True
+    await forwarder.refresh_depth()
+    assert "log_queue_ready 5\n" in forwarder.render_metrics(include_depth=False)
+    publisher.close()
+
+
 def test_publisher_queue_depth_and_forwarder_metric(broker: FakeAmqpBroker) -> None:
     broker.queue_depths["agent-base.logs.app"] = (5, 1)
     publisher = _connected(broker)

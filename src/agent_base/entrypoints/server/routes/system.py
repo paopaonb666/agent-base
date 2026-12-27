@@ -163,9 +163,11 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         + SERVER_METRICS.render()
         + render_pool_metrics()
     )
-    # 日志外送队列（ADR-015）：启用时追加四行无 label 计数。
+    # 日志外送队列（ADR-015）：启用时追加无 label 计数；队列深度在线程中
+    # 采集后渲染缓存值，避免阻塞 AMQP queue_declare 卡住事件循环。
     if rt.log_queue is not None:
-        body += rt.log_queue.render_metrics()
+        await rt.log_queue.refresh_depth()
+        body += rt.log_queue.render_metrics(include_depth=False)
     # 任务队列深度（ADR-017，WP3 条目 64）：启用时刷新并追加 rabbitmq_queue_*。
     if rt.task_queue is not None:
         with contextlib.suppress(Exception):

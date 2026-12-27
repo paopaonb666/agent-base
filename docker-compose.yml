@@ -150,6 +150,10 @@ services:
       logqueue:
         condition: service_healthy
     command: ["agent-base-worker"]
+    # 镜像默认 HEALTHCHECK 探 HTTP :8000/health；worker 不起 HTTP 服务，
+    # 继承该检查会永远 unhealthy，显式禁用。
+    healthcheck:
+      disable: true
     restart: unless-stopped
 
 volumes:

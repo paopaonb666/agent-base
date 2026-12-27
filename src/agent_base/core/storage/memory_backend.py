@@ -22,7 +22,7 @@ class CoreMemoryStore:
         self._nodes: dict[str, dict[str, MessageNode]] = {}
         self._pointers: dict[str, str] = {}
         self._outbox: dict[str, dict[str, Any]] = {}
-        self._task_idempotency: dict[str, str] = {}
+        self._task_idempotency: dict[str, dict[str, Any]] = {}
 
     # -- 会话索引（thread_index；S1 线程作用域） --------------------------------
     async def upsert_thread_index(self, entry: ThreadIndex) -> None:
@@ -196,20 +196,57 @@ class CoreMemoryStore:
         if item is not None:
             item["attempts"] = int(item["attempts"]) + 1
 
-    async def claim_task_idempotency(self, task_id: str) -> bool:
-        if task_id in self._task_idempotency:
-            return False
-        self._task_idempotency[task_id] = "pending"
-        return True
+    async def claim_task_idempotency(
+        self, task_id: str, *, owner_token: str = "", lease_seconds: int = 0
+    ) -> bool:
+        now = time.time()
+        entry = self._task_idempotency.get(task_id)
+        if entry is None:
+            self._task_idempotency[task_id] = {
+                "status": "pending",
+                "owner": owner_token,
+                "lease_expires_at": now + max(lease_seconds, 0),
+            }
+            return True
+        if (
+            owner_token
+            and lease_seconds > 0
+            and entry["status"] == "pending"
+            and float(entry["lease_expires_at"]) <= now
+        ):
+            entry["owner"] = owner_token
+            entry["lease_expires_at"] = now + lease_seconds
+            return True
+        return False
 
-    async def complete_task_idempotency(self, task_id: str, result_ref: str = "") -> None:
-        self._task_idempotency[task_id] = "done"
+    async def complete_task_idempotency(
+        self, task_id: str, result_ref: str = "", *, owner_token: str = ""
+    ) -> None:
+        entry = self._task_idempotency.get(task_id)
+        if owner_token:
+            if entry is not None and entry["status"] == "pending" and entry["owner"] == owner_token:
+                entry["status"] = "done"
+            return
+        if entry is None:
+            self._task_idempotency[task_id] = {
+                "status": "done",
+                "owner": "",
+                "lease_expires_at": 0.0,
+            }
+        else:
+            entry["status"] = "done"
 
-    async def release_task_idempotency(self, task_id: str) -> None:
+    async def release_task_idempotency(self, task_id: str, *, owner_token: str = "") -> None:
+        entry = self._task_idempotency.get(task_id)
+        if owner_token:
+            if entry is not None and entry["status"] == "pending" and entry["owner"] == owner_token:
+                self._task_idempotency.pop(task_id, None)
+            return
         self._task_idempotency.pop(task_id, None)
 
     async def get_task_idempotency(self, task_id: str) -> str | None:
-        return self._task_idempotency.get(task_id)
+        entry = self._task_idempotency.get(task_id)
+        return str(entry["status"]) if entry is not None else None
 
     async def aclose(self) -> None:
         self._threads.clear()

@@ -482,6 +482,14 @@ def _build_capture_hook(
             messages = (snapshot.values or {}).get("messages", []) if snapshot else []
             if not messages:
                 return
+            checkpoint_id = ""
+            checkpoint_ns = ""
+            snapshot_config = getattr(snapshot, "config", None)
+            if isinstance(snapshot_config, dict):
+                configurable = snapshot_config.get("configurable") or {}
+                if isinstance(configurable, dict):
+                    checkpoint_id = str(configurable.get("checkpoint_id") or "")
+                    checkpoint_ns = str(configurable.get("checkpoint_ns") or "")
             raw_user = (config.get("configurable") or {}).get("user_id")
             user_id = raw_user if isinstance(raw_user, str) and raw_user else "default"
             leaf_node_id = turn_node_id
@@ -516,6 +524,8 @@ def _build_capture_hook(
                                 "agent_id": module,
                                 "thread_id": full_tid,
                                 "turn_node_id": leaf_node_id,
+                                "checkpoint_id": checkpoint_id,
+                                "checkpoint_ns": checkpoint_ns,
                                 "covered": covered,
                             },
                             headers={"request_id": get_request_id()},
