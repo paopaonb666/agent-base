@@ -27,6 +27,12 @@ if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
 # 每次顶层调用都会生成一个新值。
 _REQUEST_ID: ContextVar[str] = ContextVar("request_id", default="")
 
+# 分布式追踪上下文（WP4 条目 94/118）：W3C traceparent 的 trace-id 与
+# 线程/用户维度。日志行与队列消息都从这里取值，未设置时为 "-"。
+_TRACE_ID: ContextVar[str] = ContextVar("trace_id", default="")
+_THREAD_ID: ContextVar[str] = ContextVar("thread_id", default="")
+_USER_ID: ContextVar[str] = ContextVar("user_id", default="")
+
 # 用于追踪配置消息的日志器名称。
 _CONFIG_LOGGER = "agent_base.tracing"
 
@@ -43,6 +49,9 @@ _TRUTHY = {"1", "true", "yes", "on"}
 
 def _inject_request_id(record: logging.LogRecord) -> None:
     record.request_id = get_request_id() or "-"
+    record.trace_id = get_trace_id() or "-"
+    record.thread_id = _THREAD_ID.get() or "-"
+    record.user_id = _USER_ID.get() or "-"
 
 
 class RequestIdFilter(logging.Filter):
@@ -68,6 +77,9 @@ class JsonFormatter(logging.Formatter):
             "level": record.levelname,
             "logger": record.name,
             "request_id": getattr(record, "request_id", "-"),
+            "trace_id": getattr(record, "trace_id", "-"),
+            "thread_id": getattr(record, "thread_id", "-"),
+            "user_id": getattr(record, "user_id", "-"),
             "message": record.getMessage(),
         }
         if record.exc_info:
@@ -103,6 +115,67 @@ def request_id(rid: str | None = None) -> Iterator[str]:
 def new_request_id() -> str:
     """一个简短、唯一、可排序的请求 ID。"""
     return f"{uuid.uuid4().hex[:12]}"
+
+
+def get_trace_id() -> str:
+    """返回环境中的 trace-id（未设置时返回 ""）。"""
+    return _TRACE_ID.get()
+
+
+def new_trace_id() -> str:
+    """生成一个 32 位十六进制 W3C trace-id（非全零）。"""
+    return uuid.uuid4().hex
+
+
+def parse_traceparent(value: str | None) -> str:
+    """解析 W3C ``traceparent`` 头，返回 trace-id；非法/缺失返回 ""。
+
+    格式：``version-trace_id-parent_id-flags``，version 为 2 位十六进制
+    （当前规范 00），trace_id 为 32 位十六进制且非全零，parent_id 为 16 位
+    十六进制且非全零，flags 为 2 位十六进制。
+    """
+    if not value:
+        return ""
+    parts = value.strip().split("-")
+    if len(parts) != 4:
+        return ""
+    version, trace, parent, flags = parts
+    if len(version) != 2 or len(trace) != 32 or len(parent) != 16 or len(flags) != 2:
+        return ""
+    try:
+        int(version, 16)
+        int(trace, 16)
+        int(parent, 16)
+        int(flags, 16)
+    except ValueError:
+        return ""
+    if version == "ff" or set(trace) == {"0"} or set(parent) == {"0"}:
+        return ""
+    return trace.lower()
+
+
+@contextmanager
+def trace_id(tid: str | None = None) -> Iterator[str]:
+    """在某个 trace-id 下运行代码块；未提供时自动生成一个。"""
+    token = _TRACE_ID.set(tid or new_trace_id())
+    try:
+        yield _TRACE_ID.get()
+    finally:
+        _TRACE_ID.reset(token)
+
+
+@contextmanager
+def log_context(*, thread_id: str | None = None, user_id: str | None = None) -> Iterator[None]:
+    """为当前代码块补充日志的 thread_id / user_id 维度（None 表示不改动）。"""
+    thread_token = _THREAD_ID.set(thread_id) if thread_id is not None else None
+    user_token = _USER_ID.set(user_id) if user_id is not None else None
+    try:
+        yield
+    finally:
+        if thread_token is not None:
+            _THREAD_ID.reset(thread_token)
+        if user_token is not None:
+            _USER_ID.reset(user_token)
 
 
 def setup_logging(

@@ -429,6 +429,10 @@ class _CoreSqlStoreBase:
             for row in rows
         ]
 
+    async def count_pending_outbox_events(self) -> int:
+        rows = await self._fetch_all("SELECT COUNT(*) FROM outbox_events WHERE status = 'pending'")
+        return int(rows[0][0]) if rows else 0
+
     async def mark_outbox_published(self, event_id: str) -> None:
         await self._execute(
             "UPDATE outbox_events SET status = 'published', published_at = ? WHERE event_id = ?",

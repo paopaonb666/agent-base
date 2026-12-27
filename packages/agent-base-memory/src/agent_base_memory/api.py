@@ -291,6 +291,7 @@ async def put_memory_block(
         version=(existing.version if existing else 0) + 1,
     )
     await memory.store.upsert_block(block)
+    memory.invalidate_search_cache()
     return {
         "agent_id": block.agent_id,
         "label": block.label,
@@ -311,6 +312,8 @@ async def delete_memory_block(
     """删除一个常驻记忆块。"""
     memory = _service(request)
     deleted = await memory.store.delete_block(user_id, module or "*", label)
+    if deleted:
+        memory.invalidate_search_cache()
     return {"deleted": deleted}
 
 
@@ -328,10 +331,29 @@ async def list_memory_audit(
     request: Request,
     user_id: str = Depends(get_current_user),
     limit: int = 50,
+    offset: int = 0,
+    since: float | None = None,
+    until: float | None = None,
 ) -> dict[str, Any]:
-    """记忆系统的操作审计（M6）：抽取/整合/画像/摘要/摄取/手工增删。"""
+    """记忆系统的操作审计（M6）：抽取/整合/画像/摘要/摄取/手工增删。
+
+    支持 ``offset`` 分页与 ``since``/``until``（unix 秒）时间窗；
+    响应附 ``next_offset``（无更多时为 null）。
+    """
+    if since is not None and until is not None and until < since:
+        raise HTTPException(status_code=400, detail="until must be >= since")
     memory = _service(request)
-    ops = await memory.store.list_ops(user_id, limit=max(1, min(limit, 200)))
+    page_limit = max(1, min(limit, 200))
+    page_offset = max(0, offset)
+    ops = await memory.store.list_ops(
+        user_id,
+        limit=page_limit + 1,
+        offset=page_offset,
+        since_ts=since,
+        until_ts=until,
+    )
+    has_more = len(ops) > page_limit
+    ops = ops[:page_limit]
     return {
         "ops": [
             {
@@ -347,7 +369,8 @@ async def list_memory_audit(
                 "created_at": op.created_at,
             }
             for op in ops
-        ]
+        ],
+        "next_offset": page_offset + page_limit if has_more else None,
     }
 
 

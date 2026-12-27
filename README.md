@@ -163,7 +163,10 @@ docker compose config --quiet  # 仅校验 compose 语法与变量插值
 | `DOC_PARSE_MAX_INPUT_BYTES` / `DOC_PARSE_MAX_OUTPUT_CHARS` | 上传文档解析限额（默认 10MB / 5 万字符） |
 | `TOOLKIT_ENABLED` | 装配进共享池的基座内置工具清单（默认 `current_time,calculator,json_query`）；`web_search` 需配 `SEARCH_*`，`python_repl` 为 exec 级默认关 |
 | `MCP_ENABLED` / `MCP_SERVERS_JSON` | MCP 工具来源（需 `pip install -e ".[mcp]"`）：开启即承诺——配置非法或 server 连不上在**启动时**快速失败；工具名自动加 `{server}_` 前缀并入共享池，超时 / 审计 / 重名检查与基座工具同规 |
-| `LOG_JSON` | `true` 输出结构化 JSON 日志（生产建议开启） |
+| `LOG_JSON` | `true` 输出结构化 JSON 日志（生产建议开启）；JSON 行含 `request_id`/`trace_id`/`thread_id`/`user_id` |
+| `METRICS_TOKEN` | `/metrics` 的 Bearer 鉴权令牌（WP4 条目 119）；为空不鉴权，非空时失败返回 401 |
+| `SLOW_REQUEST_THRESHOLD_SECONDS` | 慢请求告警阈值（默认 1.0s，仅非 SSE 响应；WP4 条目 115） |
+| `TASK_QUEUE_ENABLED` / `TASK_QUEUE_URL` 等 | RabbitMQ 任务队列与事件总线（ADR-017，默认关）：任务入队失败回退进程内；独立 `agent-base-worker` 消费，支持幂等/重试/死信；详见 `docs/deployment.md` §4g |
 | `LOG_QUEUE_ENABLED` / `LOG_QUEUE_URL` 等 | 日志外送队列（ADR-015，默认关，需 `pip install -e ".[logqueue]"`）：把每条日志记录（带 `request_id`）异步送进本机 RabbitMQ，由独立命令 `agent-base-log-consumer` 取出写 `logs/agent-base-YYYYMMDD.jsonl`。连不上不阻塞启动（后台重连，`/health` 里 `log_queue` 为 `error`）；控制台日志不变。交换机 / 队列 `agent-base.logs` / `agent-base.logs.app`，其余调参见 `.env.example` |
 
 > **附件格式**：文档（pdf/docx/txt/md）提取文本注入上下文；图片
@@ -525,8 +528,11 @@ agent-base/
 
 - [ADR-001：LangGraph 作为基座运行时](docs/adr/001-langgraph-as-runtime.md)——候选方案对比、CVE 版本地板、后果与约束
 - [ADR-002：显式清单 + fail-fast 的模块接入契约](docs/adr/002-module-contract.md)——为什么不做自动发现、校验规则与代价
+- [ADR-012：Redis 共享状态层](docs/adr/012-redis-shared-state.md)——nonce/锁/快照/SSE 镜像与分级降级
+- [ADR-015：日志外送队列](docs/adr/015-log-queue-shipping.md)——RabbitMQ 日志外送与消费
+- [ADR-017：RabbitMQ 任务队列与事件总线](docs/adr/017-rabbitmq-task-queue.md)——任务队列化、worker 与幂等/重试/死信
 - [模块接入手册](docs/module-guide.md)——五步接入与检查清单
-- [部署指南](docs/deployment.md)——三种形态、环境变量、单进程口径、迁移与安全
+- [部署指南](docs/deployment.md)——三种形态、环境变量、单进程口径、迁移与安全；§4h 为中间件运维/容量/安全
 - [设计边界与质量门](docs/design-review.md)——H2–H6 已知边界
 
 定位与边界依据见 ADR-001/002；对外叙事（本 README 开头的差异化表）与其

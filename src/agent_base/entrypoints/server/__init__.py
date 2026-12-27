@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import time
+import zlib
 from collections.abc import AsyncIterator, MutableMapping
 from contextlib import asynccontextmanager
 from typing import Any
@@ -55,12 +56,174 @@ from agent_base.entrypoints.server.sse import (
 )
 from agent_base.extensions.metrics import Metrics
 from agent_base.extensions.observability import (
+    get_trace_id,
+    log_context,
     new_request_id,
+    parse_traceparent,
     request_id,
     setup_logging,
+    trace_id,
 )
 
 logger = logging.getLogger(__name__)
+
+# 响应压缩（WP4 条目 92）：仅压缩文本类响应且体积 >= 阈值；SSE 明确排除。
+_COMPRESSIBLE_TYPES = (
+    "application/json",
+    "text/plain",
+    "text/html",
+    "text/css",
+    "application/javascript",
+    "text/javascript",
+    "text/markdown",
+)
+_COMPRESSION_THRESHOLD = 1024
+
+
+def _accepts_gzip(header: str) -> bool:
+    for part in header.split(","):
+        token, _, params = part.strip().partition(";")
+        if token.strip().lower() != "gzip":
+            continue
+        q = 1.0
+        for param in params.split(";"):
+            key, _, value = param.strip().partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    q = float(value.strip())
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            return True
+    return False
+
+
+class _ResponseCompressionMiddleware:
+    """纯 ASGI gzip 压缩（WP4 条目 92）。
+
+    只压缩文本/JSON 类响应且体积 >= 1024 字节；``text/event-stream``
+    直接透传（SSE 必须逐事件刷新，压缩会破坏流式语义）。无
+    ``Content-Length`` 时先缓冲到阈值再决定，避免压缩小响应。
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        if not _accepts_gzip(headers.get(b"accept-encoding", b"").decode("latin-1")):
+            await self.app(scope, receive, send)
+            return
+
+        started = False
+        compress = False
+        buffered: list[bytes] = []
+        buffered_size = 0
+        compressor: Any = None
+        start_message: MutableMapping[str, Any] | None = None
+        content_type = ""
+        content_length: int | None = None
+
+        def _compressed_headers(message: MutableMapping[str, Any]) -> list[tuple[bytes, bytes]]:
+            out: list[tuple[bytes, bytes]] = []
+            has_vary = False
+            for key, value in message.get("headers") or []:
+                lower = key.lower()
+                if lower in (b"content-length", b"content-encoding"):
+                    continue
+                if lower == b"vary":
+                    has_vary = True
+                    if b"accept-encoding" not in value.lower():
+                        value = value + b", Accept-Encoding"
+                out.append((key, value))
+            if not has_vary:
+                out.append((b"vary", b"Accept-Encoding"))
+            out.append((b"content-encoding", b"gzip"))
+            return out
+
+        async def send_wrapper(message: MutableMapping[str, Any]) -> None:
+            nonlocal started, compress, buffered_size, compressor, start_message
+            nonlocal content_type, content_length
+            if message["type"] == "http.response.start":
+                start_message = message
+                raw_headers = message.get("headers") or []
+                for key, value in raw_headers:
+                    lower = key.lower()
+                    if lower == b"content-type":
+                        content_type = value.decode("latin-1").split(";", 1)[0].strip().lower()
+                    elif lower == b"content-length":
+                        try:
+                            content_length = int(value.decode("latin-1"))
+                        except ValueError:
+                            content_length = None
+                if (
+                    content_type not in _COMPRESSIBLE_TYPES
+                    or any(k.lower() == b"content-encoding" for k, _ in raw_headers)
+                    or message.get("status", 200) in (204, 304)
+                ):
+                    await send(message)
+                    started = True
+                    return
+                if content_length is not None and content_length < _COMPRESSION_THRESHOLD:
+                    await send(message)
+                    started = True
+                    return
+                if content_length is not None:
+                    compress = True
+                    compressor = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+                    await send({**message, "headers": _compressed_headers(message)})
+                    started = True
+                    return
+                # 无 Content-Length：先缓冲，等超过阈值再决定。
+                return
+            if message["type"] != "http.response.body":
+                await send(message)
+                return
+            body = message.get("body", b"")
+            more_body = bool(message.get("more_body", False))
+            if compress:
+                chunk = compressor.compress(body) if body else b""
+                if not more_body:
+                    chunk += compressor.flush()
+                await send({"type": "http.response.body", "body": chunk, "more_body": more_body})
+                return
+            if start_message is None:
+                await send(message)
+                return
+            if not started:
+                buffered.append(body)
+                buffered_size += len(body)
+                if buffered_size < _COMPRESSION_THRESHOLD and more_body:
+                    return
+                if buffered_size >= _COMPRESSION_THRESHOLD:
+                    compress = True
+                    compressor = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+                    await send({**start_message, "headers": _compressed_headers(start_message)})
+                    started = True
+                    chunk = b"".join(buffered)
+                    buffered.clear()
+                    out = compressor.compress(chunk)
+                    if not more_body:
+                        out += compressor.flush()
+                    await send({"type": "http.response.body", "body": out, "more_body": more_body})
+                    return
+                # 未达阈值且响应结束：原样发送（保留最后一条的 more_body）。
+                await send(start_message)
+                started = True
+                last = len(buffered) - 1
+                for idx, item in enumerate(buffered):
+                    await send(
+                        {"type": "http.response.body", "body": item, "more_body": idx < last}
+                    )
+                buffered.clear()
+                return
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
 
 __all__ = [
     "IMAGE_EXTENSIONS",
@@ -189,39 +352,55 @@ def create_app(
             await self.app(scope, receive, send)
 
     class _ObservabilityMiddleware:
-        """request-id 传播 + 失败兜底 + 路由模板指标（R2-04 / B4-B5）。"""
+        """request-id/trace 传播 + 失败兜底 + 路由模板指标 + 慢请求告警。"""
 
         def __init__(self, app: Any) -> None:
             self.app = app
             self._metrics = metrics
+            self._slow_threshold = cors_settings.observability.slow_request_threshold_seconds
 
         async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
             if scope["type"] != "http":
                 await self.app(scope, receive, send)
                 return
             client_rid = ""
+            traceparent = ""
+            client_uid = ""
             for key, value in scope.get("headers") or ():
                 if key == b"x-request-id":
                     client_rid = value.decode("latin-1")
-                    break
+                elif key == b"traceparent":
+                    traceparent = value.decode("latin-1")
+                elif key == b"x-user-id":
+                    client_uid = value.decode("latin-1")
             rid = client_rid if REQUEST_ID_RE.fullmatch(client_rid) else new_request_id()
+            incoming_trace = parse_traceparent(traceparent)
+            user_id = client_uid if REQUEST_ID_RE.fullmatch(client_uid) else None
             started = time.perf_counter()
             status = 0
             response_started = False
+            content_type = ""
 
             async def send_wrapper(message: MutableMapping[str, Any]) -> None:
-                nonlocal status, response_started
+                nonlocal status, response_started, content_type
                 if message["type"] == "http.response.start":
                     response_started = True
                     status = message["status"]
                     headers = [
-                        (k, v) for k, v in message.get("headers") or [] if k != b"x-request-id"
+                        (k, v)
+                        for k, v in message.get("headers") or []
+                        if k not in (b"x-request-id", b"x-trace-id")
                     ]
                     headers.append((b"x-request-id", rid.encode("ascii")))
+                    headers.append((b"x-trace-id", get_trace_id().encode("ascii")))
+                    for key, value in message.get("headers") or []:
+                        if key.lower() == b"content-type":
+                            content_type = value.decode("latin-1").split(";", 1)[0].strip().lower()
+                            break
                     message = {**message, "headers": headers}
                 await send(message)
 
-            with request_id(rid):
+            with request_id(rid), trace_id(incoming_trace or None), log_context(user_id=user_id):
                 try:
                     await self.app(scope, receive, send_wrapper)
                 except Exception:
@@ -237,14 +416,25 @@ def create_app(
                         status_code=500, content={"detail": "internal server error"}
                     )
                     await response(scope, receive, send_wrapper)
-            # B4/B5 经验：用路由模板打 label，绝不用原始路径——
-            # 原始路径（每个 thread id 一条）会让指标基数爆炸。404/405/
-            # 413 没有匹配路由，用常量兜底而不是原始路径。
-            route = scope.get("route")
-            template = getattr(route, "path", None) or "unmatched"
-            self._metrics.observe(
-                scope.get("method", ""), template, status, time.perf_counter() - started
-            )
+                # B4/B5 经验：用路由模板打 label，绝不用原始路径——
+                # 原始路径（每个 thread id 一条）会让指标基数爆炸。404/405/
+                # 413 没有匹配路由，用常量兜底而不是原始路径。
+                route = scope.get("route")
+                template = getattr(route, "path", None) or "unmatched"
+                elapsed = time.perf_counter() - started
+                self._metrics.observe(scope.get("method", ""), template, status, elapsed)
+                # 慢请求告警（WP4 条目 115）：SSE 长连接不告警。
+                if content_type != "text/event-stream" and elapsed >= self._slow_threshold:
+                    logger.warning(
+                        "slow request: method=%s route=%s status=%s duration_ms=%.1f "
+                        "request_id=%s trace_id=%s",
+                        scope.get("method", ""),
+                        template,
+                        status,
+                        elapsed * 1000.0,
+                        rid,
+                        get_trace_id(),
+                    )
 
     # WP1 限流 / 幂等（条目 29/30/93）：默认关闭，开启才挂载；中间件在
     # 请求时从 app.state.runtime 取真实 settings 与 Redis（lifespan 装配）。
@@ -263,8 +453,23 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_settings.cors_origins,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        # WP4 条目 91：收紧到实际使用的方法/请求头白名单，避免任意方法/头
+        # 被浏览器跨域预检放行；PUT 覆盖文件/记忆更新端点，traceparent
+        # 用于 W3C 链路追踪传播。
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "X-Request-ID",
+            "X-User-Id",
+            "X-User-Sig",
+            "X-User-Timestamp",
+            "X-User-Nonce",
+            "Idempotency-Key",
+            "Last-Event-ID",
+            "traceparent",
+        ],
         # X-Request-ID 是非简单响应头：不 expose 的话浏览器 JS 读不到，
         # 前端无法用它做端到端追踪。
         expose_headers=["X-Request-ID"],
@@ -272,6 +477,8 @@ def create_app(
     )
     app.add_middleware(_BodySizeLimitMiddleware)
     app.add_middleware(_ObservabilityMiddleware)
+    # 压缩最外层：先完成可观测性/指标记录，再对最终响应体做 gzip。
+    app.add_middleware(_ResponseCompressionMiddleware)
 
     app.include_router(agents_routes.router)
     from agent_base.entrypoints.server.routes import tree as tree_routes

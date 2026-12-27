@@ -99,7 +99,23 @@ class ToolCallRecorder(Protocol):
 
     def record(self, record: ToolCallRecord) -> None: ...
 
-    async def list_for_thread(self, thread_id: str, limit: int = 100) -> list[dict[str, Any]]: ...
+    async def list_for_thread(
+        self,
+        thread_id: str,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    async def count_for_thread(
+        self,
+        thread_id: str,
+        *,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+    ) -> int: ...
 
     async def list_recent(self, *, since_ts: float, limit: int = 5000) -> list[dict[str, Any]]: ...
 
@@ -118,10 +134,42 @@ class MemoryToolCallRecorder:
         with self._lock:
             self._records.append((record, time.time()))
 
-    async def list_for_thread(self, thread_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    async def list_for_thread(
+        self,
+        thread_id: str,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
         with self._lock:
-            matched = [r for r, _ts in self._records if r.thread_id == thread_id]
-        return [r.as_dict() for r in matched[-limit:]]
+            matched = [
+                (r, ts)
+                for r, ts in self._records
+                if r.thread_id == thread_id
+                and (since_ts is None or ts >= since_ts)
+                and (until_ts is None or ts <= until_ts)
+            ]
+        end = max(0, len(matched) - max(0, offset))
+        start = max(0, end - max(1, limit))
+        return [r.as_dict() for r, _ts in matched[start:end]]
+
+    async def count_for_thread(
+        self,
+        thread_id: str,
+        *,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+    ) -> int:
+        with self._lock:
+            return sum(
+                1
+                for r, ts in self._records
+                if r.thread_id == thread_id
+                and (since_ts is None or ts >= since_ts)
+                and (until_ts is None or ts <= until_ts)
+            )
 
     async def list_recent(self, *, since_ts: float, limit: int = 5000) -> list[dict[str, Any]]:
         with self._lock:
@@ -216,16 +264,43 @@ class MySqlToolCallRecorder:
                 # 归还，连接保持打开复用——不再每条同步 close）。
                 self._pool_handle.release(conn)
 
-    async def list_for_thread(self, thread_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    async def list_for_thread(
+        self,
+        thread_id: str,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
         conn = await self._acquire_conn()
         try:
             async with conn.cursor() as cur:
-                await cur.execute(
-                    "SELECT call_id, thread_id, module, request_id, tool, args_json, result_text,"
-                    " status, error_text, duration_ms FROM tool_call_records"
-                    " WHERE thread_id = %s ORDER BY id DESC LIMIT %s",
-                    (thread_id, limit),
-                )
+                if offset <= 0 and since_ts is None and until_ts is None:
+                    await cur.execute(
+                        "SELECT call_id, thread_id, module, request_id, tool, args_json,"
+                        " result_text, status, error_text, duration_ms FROM tool_call_records"
+                        " WHERE thread_id = %s ORDER BY id DESC LIMIT %s",
+                        (thread_id, limit),
+                    )
+                else:
+                    await cur.execute(
+                        "SELECT call_id, thread_id, module, request_id, tool, args_json,"
+                        " result_text, status, error_text, duration_ms FROM tool_call_records"
+                        " WHERE thread_id = %s"
+                        " AND (%s IS NULL OR UNIX_TIMESTAMP(created_at) >= %s)"
+                        " AND (%s IS NULL OR UNIX_TIMESTAMP(created_at) <= %s)"
+                        " ORDER BY id DESC LIMIT %s OFFSET %s",
+                        (
+                            thread_id,
+                            since_ts,
+                            since_ts,
+                            until_ts,
+                            until_ts,
+                            limit,
+                            max(0, offset),
+                        ),
+                    )
                 rows = await cur.fetchall()
             return [
                 {
@@ -242,6 +317,27 @@ class MySqlToolCallRecorder:
                 }
                 for r in reversed(rows)
             ]
+        finally:
+            self._pool_handle.release(conn)
+
+    async def count_for_thread(
+        self,
+        thread_id: str,
+        *,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+    ) -> int:
+        conn = await self._acquire_conn()
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT COUNT(*) FROM tool_call_records WHERE thread_id = %s"
+                    " AND (%s IS NULL OR UNIX_TIMESTAMP(created_at) >= %s)"
+                    " AND (%s IS NULL OR UNIX_TIMESTAMP(created_at) <= %s)",
+                    (thread_id, since_ts, since_ts, until_ts, until_ts),
+                )
+                row = await cur.fetchone()
+            return int(row[0]) if row else 0
         finally:
             self._pool_handle.release(conn)
 

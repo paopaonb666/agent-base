@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import uuid
 from typing import Any, cast
@@ -38,6 +39,21 @@ logger = logging.getLogger(__name__)
 # 上传读取的分块大小：流式读取 + 边读边判大小（M5），声明的上限
 # 真正挡住内存/磁盘压力，而不是"先全量读入再判"。
 _UPLOAD_CHUNK_BYTES = 1 << 20
+
+
+class UploadScanError(Exception):
+    """上传安全扫描钩子拒绝文件时抛出的异常（WP4 条目 129）。"""
+
+
+# 上传病毒/内容扫描钩子：默认 no-op；部署可注入同步或异步 callable
+# ``hook(filename, data)``，抛异常即拒绝上传（400），不落库。
+_upload_scan_hook: Any = None
+
+
+def set_upload_scan_hook(hook: Any) -> None:
+    """注入/清除上传扫描钩子（传 None 恢复 no-op）。"""
+    global _upload_scan_hook
+    _upload_scan_hook = hook
 
 
 def _task_queue_supports(rt: Any, task_type: str) -> bool:
@@ -131,6 +147,14 @@ async def upload_file(
     # 文件名 255 上限（账本 流式-8）：MySQL strict mode 对超长 filename
     # 直接 500，memory 无限制——两后端同一上限在上传入口收口。
     filename = (file.filename or "")[:255]
+    if _upload_scan_hook is not None:
+        try:
+            outcome = _upload_scan_hook(filename, data)
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception as exc:
+            logger.warning("upload: scan hook rejected %s: %s", filename, exc)
+            raise HTTPException(status_code=400, detail="上传文件未通过安全扫描") from exc
     suffix = filename.rsplit(".", 1)[-1].lower()
     if suffix in IMAGE_EXTENSIONS:
         # 图片：不走文本解析，按 magic bytes 校验后整字节入库，

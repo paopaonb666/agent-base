@@ -159,6 +159,36 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
   102（画像合并进 consolidate LLM）、103（episodic 过期归档定时任务）、
   104（记忆去重定期任务）、108（摘要阈值调参，需真实对话数据）。
 
+### Changed（中间件 WP4：可观测性、安全与运维收口）
+
+- **健康与指标（条目 105/112/113/115/119）**：`/health` 在 MySQL 后端下新增
+  `components["mysql"]`（共享池 `SELECT 1`，1s 超时，池缺席回退 checkpointer）；
+  `/metrics` 支持 `METRICS_TOKEN` Bearer 鉴权（未配置保持开放）；`MemoryMetrics`
+  增加封闭 `MEMORY_OPS` 集合；慢请求（非 SSE）超过
+  `SLOW_REQUEST_THRESHOLD_SECONDS` 打 WARNING 日志；`MemoryService.health_probe`
+  结果缓存 5s。
+- **请求链路（条目 91/92/94/118）**：CORS 收紧为方法/请求头白名单；新增纯 ASGI
+  gzip 响应压缩（文本/JSON ≥1024 字节，SSE 明确透传）；W3C `traceparent`
+  解析并写入响应 `X-Trace-ID`、日志 `trace_id/thread_id/user_id` 字段、SSE
+  capture 与任务/事件消息 headers；worker 处理任务时恢复 request/trace 上下文。
+- **审计与运维 API（条目 116/117）**：`GET /threads/{tid}/tool-calls` 与
+  `GET /v1/memory/audit` 支持 `offset`/`since`/`until` 分页与时间窗并返回
+  `next_offset`（tool-calls 另返回 `total`）；新增只读 `GET /v1/ops/status`
+  （队列深度、outbox 积压、缓存/锁指标，需身份鉴权）；`CoreStore` 新增
+  `count_pending_outbox_events`。
+- **缓存与安全（条目 106/126/127/129/134）**：记忆/知识库检索工具增加 30s
+  进程内结果缓存（写操作失效）；`MEMORY_AUTH_SECRET` 支持逗号分隔多密钥轮换；
+  新增 `scripts/audit_sql_injection.py` AST 审计锁；上传路由新增可注入扫描
+  钩子（异常拒绝 400 且不落库）；production 启动检查拒绝 MySQL 占位密码
+  `agent`。
+- **文档与 bench（条目 122/123/125/128/131/139/143/144）**：`docs/deployment.md`
+  补 §4h（指标口径/容量基线/故障模式/最小权限账号/密钥轮换/SQL 审计/工具沙箱/
+  上传扫描/敏感配置/降级演练/依赖健康/bench 场景/文档索引）；bench 增加
+  `--redis` 开关；新增 `results-wp4-after{,2}.md` 与 `results-wp4-redis.md`。
+- 新增测试 `tests/test_middleware_wp4.py`，扩展 `tests/test_scripts.py`；
+  本地静态检查 ruff/mypy 通过，冒烟脚本覆盖健康/鉴权/压缩/trace/分页/缓存/
+  密钥轮换/上传钩子/故障注入。
+
 ### Changed（perf：嵌入查询缓存）
 
 - 记忆包 `CachedEmbedding`（0.2.1）：查询侧的单条 embedding 调用（召回 /

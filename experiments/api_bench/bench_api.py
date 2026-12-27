@@ -50,7 +50,10 @@ os.environ["CHECKPOINTER_MYSQL_DATABASE"] = _BENCH_DATABASE
 # BENCH_REDIS=1：开启 Redis 共享状态层（SSE 事件镜像、nonce、锁……），
 # 测"含镜像发布"的形态（perf B4）。键前缀换成 bench 专属，不污染真实
 # 键空间；连接串取环境 REDIS_URL（默认本机）。
-_REDIS_ON = os.environ.get("BENCH_REDIS", "").strip().lower() in ("1", "true", "yes")
+_REDIS_ON = (
+    os.environ.get("BENCH_REDIS", "").strip().lower() in ("1", "true", "yes")
+    or "--redis" in sys.argv
+)
 # BENCH_STREAM_TOKENS=N（>0）：模型逐 token 流式输出 N 个分块——每次调用
 # 仍是同一条回复，但一轮 SSE 流上有 N 个 delta 事件（真实 LLM 的形态）。
 # 默认 0 = 每轮一个分块（与既有基线同口径）。SSE 镜像发布的开销与事件数
@@ -313,6 +316,11 @@ async def main() -> None:
     parser.add_argument("--iters-sse", type=int, default=30)
     parser.add_argument("--iters-mut", type=int, default=15)
     parser.add_argument("--tag", type=str, default="run")
+    parser.add_argument(
+        "--redis",
+        action="store_true",
+        help="enable Redis shared state layer (same as BENCH_REDIS=1)",
+    )
     parser.add_argument("--out", type=str, default="")
     parser.add_argument(
         "--schema",

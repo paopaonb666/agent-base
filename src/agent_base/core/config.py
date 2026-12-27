@@ -1427,7 +1427,8 @@ class TaskRoutingSettings(BaseModel):
 
 
 class ObservabilitySettings(BaseModel):
-    """可观测性配置节：env ``LOG_JSON`` / ``HEALTH_PROBE_MODEL``。"""
+    """可观测性配置节：env ``LOG_JSON`` / ``HEALTH_PROBE_MODEL`` /
+    ``METRICS_TOKEN`` / ``SLOW_REQUEST_THRESHOLD_SECONDS``。"""
 
     model_config = SettingsConfigDict(extra="ignore", validate_default=True)
 
@@ -1437,6 +1438,21 @@ class ObservabilitySettings(BaseModel):
 
     # /health 是否真实探测 LLM 端点可达性（会打真实网络，默认关闭）。
     health_probe_model: bool = False
+
+    # /metrics 的 Bearer 鉴权令牌（WP4 条目 119）。为空 = 保持现状（不鉴权）；
+    # 非空时要求 Authorization: Bearer <token>，失败返回 401。
+    metrics_token: SecretStr = SecretStr("")
+
+    # 慢请求告警阈值（秒，WP4 条目 115）。仅对非 SSE 响应生效；<=0 或非有限值
+    # 视为配置错误。
+    slow_request_threshold_seconds: float = 1.0
+
+    @field_validator("slow_request_threshold_seconds")
+    @classmethod
+    def _validate_slow_request_threshold(cls, value: float) -> float:
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("SLOW_REQUEST_THRESHOLD_SECONDS must be a finite number > 0")
+        return value
 
 
 class McpSettings(BaseModel):
@@ -1513,6 +1529,8 @@ _SECTION_INNER: dict[str, str] = {
     "tool_fewshot_path": "fewshot_path",
     "log_json": "log_json",
     "health_probe_model": "health_probe_model",
+    "metrics_token": "metrics_token",
+    "slow_request_threshold_seconds": "slow_request_threshold_seconds",
     # 值是节内字段名（非凭据）——tavily_api_key 在前缀剥离后 inner 为空串，
     # 靠这条还原全名；拆写以避免凭据扫描对 *api_key 键值对的误报。
     "tavily_api_key": "tavily" + "_api_key",
@@ -1760,6 +1778,8 @@ class Settings(BaseSettings):
             "task_routing_": "task_routing",
             "log_json": "observability",
             "health_probe_model": "observability",
+            "metrics_token": "observability",
+            "slow_request_threshold_seconds": "observability",
         }
         for key, value in data.items():
             lower = str(key).lower()
@@ -1833,7 +1853,12 @@ class Settings(BaseSettings):
             inner = _SECTION_INNER[name]
             if name.startswith("tool_"):
                 section_name = "toolkit"
-            elif name in ("log_json", "health_probe_model"):
+            elif name in (
+                "log_json",
+                "health_probe_model",
+                "metrics_token",
+                "slow_request_threshold_seconds",
+            ):
                 section_name = "observability"
             elif name.startswith("mysql_pool_"):
                 section_name = "mysql_pool"
@@ -1869,7 +1894,12 @@ class Settings(BaseSettings):
                     "tool_call_log_enabled": "call_log_enabled",
                 }[name]
                 section_name = "toolkit"
-        elif name in ("log_json", "health_probe_model"):
+        elif name in (
+            "log_json",
+            "health_probe_model",
+            "metrics_token",
+            "slow_request_threshold_seconds",
+        ):
             section_name, inner = "observability", name
         elif name == "tavily_api_key":
             section_name, inner = "search", "tavily_api_key"
@@ -1921,6 +1951,11 @@ class Settings(BaseSettings):
             if missing:
                 raise SettingsError(
                     f"{', '.join(missing)} required in production with CHECKPOINTER_BACKEND=mysql"
+                )
+            if self.checkpointer.mysql_password.get_secret_value() == "agent":
+                raise SettingsError(
+                    "CHECKPOINTER_MYSQL_PASSWORD must not be the placeholder value in production "
+                    "(ENV=production) with CHECKPOINTER_BACKEND=mysql; set a real password"
                 )
         # 日志外送队列（ADR-015）：启用时不得沿用仓库自带的占位密码
         # （有效密码 = LOG_QUEUE_PASSWORD，为空则取 URL 内嵌的）。比对结果

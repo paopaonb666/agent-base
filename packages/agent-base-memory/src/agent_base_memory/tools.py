@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from contextvars import ContextVar
 from typing import Any
 
@@ -40,6 +41,11 @@ _memory_scope: ContextVar[dict[str, str] | None] = ContextVar("memory_scope", de
 DEFAULT_BLOCK_CHAR_LIMIT = 2000
 # knowledge_search 单条结果回给模型的文本截断（防止单块把上下文撑爆）。
 KNOWLEDGE_SNIPPET_CHARS = 400
+# 记忆/知识库检索工具结果缓存 TTL（秒，WP4 条目 106）：同一轮或相邻轮
+# 重复检索直接复用；写操作（save/update_block/delete）清空缓存。
+TOOL_SEARCH_CACHE_TTL_SECONDS = 30.0
+# 检索工具缓存容量上限（WP4 条目 106）：有界 + 主动清理过期项。
+TOOL_SEARCH_CACHE_MAX_ENTRIES = 512
 
 
 def set_memory_scope(user_id: str, thread_id: str) -> None:
@@ -112,21 +118,82 @@ class _KnowledgeSearchArgs(BaseModel):
 def build_memory_tools(memory: MemoryService) -> list[BaseTool]:
     """构建记忆工具集（绑定到运行时的 MemoryService 实例）。"""
 
+    search_cache: dict[tuple[str, str, str, int], tuple[float, str]] = {}
+    cache_version = [0]
+
+    def _service_version() -> int:
+        getter = getattr(memory, "search_cache_version", None)
+        return int(getter()) if getter is not None else 0
+
+    def _sync_version() -> None:
+        current = _service_version()
+        if current != cache_version[0]:
+            search_cache.clear()
+            cache_version[0] = current
+
+    def _prune_cache(now: float) -> None:
+        expired = [
+            key
+            for key, (stored_at, _) in search_cache.items()
+            if now - stored_at >= TOOL_SEARCH_CACHE_TTL_SECONDS
+        ]
+        for key in expired:
+            search_cache.pop(key, None)
+        overflow = len(search_cache) - TOOL_SEARCH_CACHE_MAX_ENTRIES
+        if overflow > 0:
+            oldest = sorted(search_cache.items(), key=lambda item: item[1][0])[:overflow]
+            for key, _ in oldest:
+                search_cache.pop(key, None)
+
+    def _cache_get(kind: str, user_id: str, query: str, limit: int) -> str | None:
+        _sync_version()
+        key = (kind, user_id, query, limit)
+        hit = search_cache.get(key)
+        if hit is None:
+            return None
+        if time.monotonic() - hit[0] >= TOOL_SEARCH_CACHE_TTL_SECONDS:
+            search_cache.pop(key, None)
+            return None
+        return hit[1]
+
+    def _cache_put(kind: str, user_id: str, query: str, limit: int, value: str) -> None:
+        _sync_version()
+        now = time.monotonic()
+        search_cache[(kind, user_id, query, limit)] = (now, value)
+        _prune_cache(now)
+
+    def _invalidate_cache() -> None:
+        search_cache.clear()
+        cache_version[0] = _service_version()
+
+    def _invalidate_service_cache() -> None:
+        invalidate = getattr(memory, "invalidate_search_cache", None)
+        if invalidate is not None:
+            invalidate()
+        _invalidate_cache()
+
     async def memory_search(query: str, limit: int = 5, **_kwargs: Any) -> str:
         # 检索是用户级的（S1 复杂任务评审）：跨模块可见——chat 写入的
         # 记忆在 supervisor 等其他模块的会话里同样要能召回，否则多 agent
         # 编排下长期记忆形同虚设。user 隔离仍是硬边界；写入路径
         # （memory_save / 形成管线）继续带模块归属，便于按模块溯源。
         user_id, _, _ = _scope()
+        cached = _cache_get("memory", user_id, query, limit)
+        if cached is not None:
+            return cached
         scored = await memory.search(user_id=user_id, agent_id=None, query=query, top_k=limit)
         if not scored:
-            return "（没有找到相关记忆）"
-        # 带 memory_id：agent 可据此调用 memory_delete 更正过时记忆。
-        lines = [
-            f"-（相关度 {item.score:.2f}）[id={item.record.memory_id[:12]}] {item.record.content}"
-            for item in scored
-        ]
-        return "找到的相关记忆：\n" + "\n".join(lines)
+            result = "（没有找到相关记忆）"
+        else:
+            # 带 memory_id：agent 可据此调用 memory_delete 更正过时记忆。
+            lines = [
+                f"-（相关度 {item.score:.2f}）"
+                f"[id={item.record.memory_id[:12]}] {item.record.content}"
+                for item in scored
+            ]
+            result = "找到的相关记忆：\n" + "\n".join(lines)
+        _cache_put("memory", user_id, query, limit, result)
+        return result
 
     async def memory_save(
         content: str, kind: str = "semantic", tags: list[str] | None = None, **_kwargs: Any
@@ -140,6 +207,7 @@ def build_memory_tools(memory: MemoryService) -> list[BaseTool]:
             tags=tags or [],
             source_thread_id=thread_id,
         )
+        _invalidate_cache()
         return f"已记住（memory_id={record.memory_id[:12]}…，kind={record.kind}）"
 
     async def memory_update_block(
@@ -171,6 +239,7 @@ def build_memory_tools(memory: MemoryService) -> list[BaseTool]:
                 version=version,
             )
         )
+        _invalidate_service_cache()
         return f"记忆块 {label!r} 已更新（v{version}，{len(merged)}/{char_limit} 字符）"
 
     async def memory_delete(memory_id: str, **_kwargs: Any) -> str:
@@ -183,6 +252,7 @@ def build_memory_tools(memory: MemoryService) -> list[BaseTool]:
         if record.user_id != user_id:
             return "无法删除：该记忆不属于当前用户。"
         deleted = await memory.delete_memory(memory_id)
+        _invalidate_cache()
         return f"已删除：{record.content[:60]}" if deleted else "删除失败（记录已不存在）"
 
     async def knowledge_search(query: str, limit: int = 5, **_kwargs: Any) -> str:
@@ -190,16 +260,22 @@ def build_memory_tools(memory: MemoryService) -> list[BaseTool]:
         # （README），上传时记录的模块归属只用于溯源/管理列表，不限制
         # 其他模块的会话引用它。
         user_id, _, _ = _scope()
+        cached = _cache_get("knowledge", user_id, query, limit)
+        if cached is not None:
+            return cached
         scored = await memory.search_knowledge(
             user_id=user_id, agent_id=None, query=query, top_k=limit
         )
         if not scored:
-            return "（知识库中没有相关内容）"
-        lines = [
-            f"-（相关度 {item.score:.2f}）{item.chunk.text[:KNOWLEDGE_SNIPPET_CHARS]}"
-            for item in scored
-        ]
-        return "知识库检索结果：\n" + "\n".join(lines)
+            result = "（知识库中没有相关内容）"
+        else:
+            lines = [
+                f"-（相关度 {item.score:.2f}）{item.chunk.text[:KNOWLEDGE_SNIPPET_CHARS]}"
+                for item in scored
+            ]
+            result = "知识库检索结果：\n" + "\n".join(lines)
+        _cache_put("knowledge", user_id, query, limit, result)
+        return result
 
     return [
         StructuredTool(

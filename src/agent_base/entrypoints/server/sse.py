@@ -41,7 +41,7 @@ from agent_base.extensions.events import (
     encode_sse,
 )
 from agent_base.extensions.metrics import LOCK_METRICS, SERVER_METRICS
-from agent_base.extensions.observability import get_request_id
+from agent_base.extensions.observability import get_request_id, get_trace_id
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.extensions.redissvc import RedisService
@@ -528,7 +528,10 @@ def _build_capture_hook(
                                 "checkpoint_ns": checkpoint_ns,
                                 "covered": covered,
                             },
-                            headers={"request_id": get_request_id()},
+                            headers={
+                                "request_id": get_request_id(),
+                                "trace_id": get_trace_id(),
+                            },
                         )
                         return
                     except Exception:
