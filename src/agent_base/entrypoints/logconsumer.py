@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import queue
 import sys
@@ -57,10 +58,15 @@ RECONNECT_MAX_SECONDS = 30.0
 
 
 class Message(NamedTuple):
-    """一条待处理的投递：``delivery_tag`` 用于确认 / 重投，``body`` 是原样的一行。"""
+    """一条待处理的投递：``delivery_tag`` 用于确认 / 重投，``body`` 是原样的一行。
+
+    ``message_id`` 是跨重投稳定的消息身份（优先取 broker 的 message_id，
+    缺席时用 body 哈希），用于累计写盘失败次数。
+    """
 
     delivery_tag: int
     body: str
+    message_id: str = ""
 
 
 class MessageSource(Protocol):
@@ -124,7 +130,16 @@ class RabbitMqSource:
 
     def _on_message(self, channel: Any, method: Any, properties: Any, body: bytes) -> None:
         # 在 pika 的信道工作线程上执行：只入队。解码永不失败（坏字节替换）。
-        self._deliveries.put(Message(method.delivery_tag, body.decode("utf-8", errors="replace")))
+        message_id = str(getattr(properties, "message_id", "") or "")
+        if not message_id:
+            message_id = hashlib.sha256(body).hexdigest()
+        self._deliveries.put(
+            Message(
+                method.delivery_tag,
+                body.decode("utf-8", errors="replace"),
+                message_id,
+            )
+        )
 
     def fetch(self, timeout: float) -> list[Message]:
         """取一批：先等首条（至多 ``timeout``），再凑到批大小或 ``timeout`` 用尽。
@@ -272,7 +287,13 @@ class LogConsumer:
         self._retry_delay = retry_delay
         self._sleep = sleep
         self._max_write_failures = max(1, int(max_write_failures))
-        self._write_failures: dict[int, int] = {}
+        self._write_failures: dict[str, int] = {}
+
+    @staticmethod
+    def _message_key(message: Message) -> str:
+        if message.message_id:
+            return message.message_id
+        return hashlib.sha256(message.body.encode("utf-8", errors="replace")).hexdigest()
 
     def run(self, once: int | None = None) -> int:
         """消费循环，返回已确认的条数；``once`` 给定时处理满 N 条即返回。
@@ -329,20 +350,21 @@ class LogConsumer:
             # 只有写盘失败才重新投递；单条消息连续失败超过上限后丢弃并告警
             # （WP3 条目 58：磁盘满时避免无限 requeue 死循环）。
             for message in messages:
-                self._write_failures[message.delivery_tag] = (
-                    self._write_failures.get(message.delivery_tag, 0) + 1
-                )
+                key = self._message_key(message)
+                self._write_failures[key] = self._write_failures.get(key, 0) + 1
             exhausted = [
                 message
                 for message in messages
-                if self._write_failures[message.delivery_tag] >= self._max_write_failures
+                if self._write_failures[self._message_key(message)] >= self._max_write_failures
             ]
-            exhausted_tags = {message.delivery_tag for message in exhausted}
-            retry = [message for message in messages if message.delivery_tag not in exhausted_tags]
+            exhausted_keys = {self._message_key(message) for message in exhausted}
+            retry = [
+                message for message in messages if self._message_key(message) not in exhausted_keys
+            ]
             if exhausted:
                 self._source.ack(exhausted)
                 for message in exhausted:
-                    self._write_failures.pop(message.delivery_tag, None)
+                    self._write_failures.pop(self._message_key(message), None)
                 print(
                     f"log-consumer: write failed ({exc}); dropped {len(exhausted)} "
                     f"message(s) after {self._max_write_failures} attempts",
@@ -357,7 +379,7 @@ class LogConsumer:
                 return "requeued"
             return "dropped"
         for message in messages:
-            self._write_failures.pop(message.delivery_tag, None)
+            self._write_failures.pop(self._message_key(message), None)
         try:
             self._source.ack(messages)
         except KeyboardInterrupt:

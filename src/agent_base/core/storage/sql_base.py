@@ -446,25 +446,56 @@ class _CoreSqlStoreBase:
         )
 
     # -- task_idempotency（WP2 条目 24；WP3 worker 消费幂等） -------------------
-    async def claim_task_idempotency(self, task_id: str) -> bool:
-        now = self._to_sql_ts(time.time())
+    async def claim_task_idempotency(
+        self, task_id: str, *, owner_token: str = "", lease_seconds: int = 0
+    ) -> bool:
+        now = time.time()
+        now_sql = self._to_sql_ts(now)
         inserted = await self._execute(
             self._insert_ignore_into(
                 "task_idempotency",
                 ("task_id", "status", "result_ref", "created_at", "updated_at"),
             ),
-            (task_id, "pending", "", now, now),
+            (task_id, "pending", owner_token, now_sql, now_sql),
         )
-        return bool(inserted)
+        if inserted:
+            return True
+        if not owner_token or lease_seconds <= 0:
+            return False
+        # 只接管租约已过期的 pending 行；活跃 worker 的占位保持不变。
+        cutoff = self._to_sql_ts(now - lease_seconds)
+        taken = await self._execute(
+            "UPDATE task_idempotency SET result_ref = ?, updated_at = ?"
+            " WHERE task_id = ? AND status = 'pending' AND updated_at < ?",
+            (owner_token, now_sql, task_id, cutoff),
+        )
+        return bool(taken)
 
-    async def complete_task_idempotency(self, task_id: str, result_ref: str = "") -> None:
+    async def complete_task_idempotency(
+        self, task_id: str, result_ref: str = "", *, owner_token: str = ""
+    ) -> None:
+        now_sql = self._to_sql_ts(time.time())
+        if owner_token:
+            await self._execute(
+                "UPDATE task_idempotency SET status = 'done', result_ref = ?, updated_at = ?"
+                " WHERE task_id = ? AND status = 'pending' AND result_ref = ?",
+                (result_ref[:255], now_sql, task_id, owner_token),
+            )
+            return
         await self._execute(
             "UPDATE task_idempotency SET status = 'done', result_ref = ?, updated_at = ?"
             " WHERE task_id = ?",
-            (result_ref[:255], self._to_sql_ts(time.time()), task_id),
+            (result_ref[:255], now_sql, task_id),
         )
 
-    async def release_task_idempotency(self, task_id: str) -> None:
+    async def release_task_idempotency(self, task_id: str, *, owner_token: str = "") -> None:
+        if owner_token:
+            await self._execute(
+                "DELETE FROM task_idempotency"
+                " WHERE task_id = ? AND status = 'pending' AND result_ref = ?",
+                (task_id, owner_token),
+            )
+            return
         await self._execute("DELETE FROM task_idempotency WHERE task_id = ?", (task_id,))
 
     async def get_task_idempotency(self, task_id: str) -> str | None:

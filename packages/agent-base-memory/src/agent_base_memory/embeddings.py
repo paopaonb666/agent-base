@@ -287,22 +287,30 @@ class CachedEmbedding:
             # 防击穿（条目 39）：抢重建锁；拿不到则短暂等待其他实例回填。
             lock_key = redis_keys.embedding_lock(digest)
             acquired = False
+            lock_error = False
             try:
                 acquired = await self._redis.set_nx(lock_key, "1", ttl_seconds=10)
             except Exception:
+                lock_error = True
                 self.redis_errors += 1
                 CACHE_METRICS.error("embedding")
                 logger.warning("memory: Redis embedding 重建锁失败（直接回源）", exc_info=True)
             if not acquired:
                 lock_key = None
-                for _ in range(5):
-                    await asyncio.sleep(0.05)
-                    waited_vector = await self._redis_get(digest)
-                    if waited_vector is not None:
-                        self._store_local(key, waited_vector)
-                        self.hits += 1
-                        CACHE_METRICS.hit("embedding")
-                        return [list(waited_vector)]
+                # 只有健康锁冲突才轮询等待；Redis 不可用时直接回源，避免
+                # 每次读都等满 socket timeout 拖慢检索。
+                if not lock_error:
+                    for _ in range(5):
+                        await asyncio.sleep(0.05)
+                        errors_before = self.redis_errors
+                        waited_vector = await self._redis_get(digest)
+                        if self.redis_errors > errors_before:
+                            break
+                        if waited_vector is not None:
+                            self._store_local(key, waited_vector)
+                            self.hits += 1
+                            CACHE_METRICS.hit("embedding")
+                            return [list(waited_vector)]
         self.misses += 1
         CACHE_METRICS.miss("embedding")
         task = self._inflight.get(key)

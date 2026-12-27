@@ -160,6 +160,22 @@ async def test_search_many_embeds_queries_once() -> None:
     assert embedder.calls == [["甲", "乙", "丙"]]
 
 
+async def test_search_embed_query_false_does_not_embed_downstream() -> None:
+    embedder = CountingEmbedding()
+    service = _service(ScriptedChatModel([]), embedder)
+    await service.add_memory(user_id="u", agent_id="chat", content="事实一")
+    embedder.calls.clear()
+    results = await service.search(
+        user_id="u",
+        agent_id="chat",
+        query="事实一",
+        use_rerank=False,
+        embed_query=False,
+    )
+    assert results
+    assert embedder.calls == []
+
+
 async def test_capture_turn_runs_profile_and_summary_in_parallel() -> None:
     model = SlowChatModel()
     service = _service(model, HashEmbedding())

@@ -12,8 +12,9 @@
 #
 # 说明：
 # - --single-transaction 对 InnoDB 做一致性快照，不锁表；
-# - 密码写入临时 defaults 文件（600 权限，退出即删），不出现在命令行；
-# - 输出 gzip 压缩并用 gzip -t 校验完整性；
+# - 凭据按 MySQL option-file 规则转义并写入临时 defaults 文件（600 权限，
+#   退出即删），不出现在命令行；
+# - 先写临时文件，gzip -t 校验通过后再原子 rename 为最终备份；失败不留残片；
 # - 恢复步骤见 docs/deployment.md（gunzip | mysql）。
 set -euo pipefail
 
@@ -34,20 +35,39 @@ if ! command -v mysqldump >/dev/null 2>&1; then
   exit 1
 fi
 
+# MySQL option-file 值转义：反斜杠、双引号、换行/回车/制表符按解析规则转义，
+# 并用双引号包裹，避免密码中的 #、空格、引号破坏 defaults 文件结构。
+mysql_option_quote() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\t'/\\t}"
+  printf -v "$2" '"%s"' "${value}"
+}
+
+mysql_option_quote "${MYSQL_HOST}" HOST_OPT
+mysql_option_quote "${MYSQL_PORT}" PORT_OPT
+mysql_option_quote "${MYSQL_USER}" USER_OPT
+mysql_option_quote "${MYSQL_PASSWORD}" PASSWORD_OPT
+
 mkdir -p "${BACKUP_DIR}"
 umask 077
 CNF="$(mktemp)"
-trap 'rm -f "${CNF}"' EXIT
-cat >"${CNF}" <<EOF
-[client]
-host=${MYSQL_HOST}
-port=${MYSQL_PORT}
-user=${MYSQL_USER}
-password=${MYSQL_PASSWORD}
-EOF
+TMP_OUT=""
+trap 'rm -f "${CNF}" ${TMP_OUT:+"${TMP_OUT}"}' EXIT
+{
+  printf '[client]\n'
+  printf 'host=%s\n' "${HOST_OPT}"
+  printf 'port=%s\n' "${PORT_OPT}"
+  printf 'user=%s\n' "${USER_OPT}"
+  printf 'password=%s\n' "${PASSWORD_OPT}"
+} >"${CNF}"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="${BACKUP_DIR}/${MYSQL_DATABASE}-${STAMP}.sql.gz"
+TMP_OUT="$(mktemp "${BACKUP_DIR}/.${MYSQL_DATABASE}-${STAMP}.XXXXXX")"
 mysqldump \
   --defaults-extra-file="${CNF}" \
   --single-transaction \
@@ -56,8 +76,10 @@ mysqldump \
   --triggers \
   --events \
   --set-gtid-purged=OFF \
-  "${MYSQL_DATABASE}" | gzip -9 >"${OUT}"
-gzip -t "${OUT}"
+  "${MYSQL_DATABASE}" | gzip -9 >"${TMP_OUT}"
+gzip -t "${TMP_OUT}"
+mv -f "${TMP_OUT}" "${OUT}"
+TMP_OUT=""
 
 if [[ "${BACKUP_KEEP_DAYS}" =~ ^[0-9]+$ ]] && [[ "${BACKUP_KEEP_DAYS}" -gt 0 ]]; then
   find "${BACKUP_DIR}" -type f -name "${MYSQL_DATABASE}-*.sql.gz" \

@@ -29,8 +29,11 @@ import contextlib
 import logging
 import signal
 import sys
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
+
+from langchain_core.runnables import RunnableConfig
 
 from agent_base.core.bootstrap import AgentRuntime, create_runtime
 from agent_base.core.config import Settings
@@ -99,10 +102,17 @@ async def handle_memory_capture(rt: AgentRuntime, payload: dict[str, Any]) -> di
     turn_node_id = payload.get("turn_node_id")
     covered = payload.get("covered")
     messages: list[Any] = []
+    checkpoint_id = payload.get("checkpoint_id")
+    checkpoint_ns = payload.get("checkpoint_ns")
     if rt.checkpointer is not None:
-        checkpoint_tuple = await rt.checkpointer.aget_tuple(
-            {"configurable": {"thread_id": thread_id}}
-        )
+        query_config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+        if checkpoint_id:
+            query_config["configurable"]["checkpoint_id"] = str(checkpoint_id)
+        if checkpoint_ns:
+            query_config["configurable"]["checkpoint_ns"] = str(checkpoint_ns)
+        checkpoint_tuple = await rt.checkpointer.aget_tuple(query_config)
+        if checkpoint_tuple is None and checkpoint_id:
+            return {"skipped": "checkpoint_missing"}
         if checkpoint_tuple is not None:
             messages = list(
                 checkpoint_tuple.checkpoint.get("channel_values", {}).get("messages", [])
@@ -146,7 +156,9 @@ async def handle_ingest(rt: AgentRuntime, payload: dict[str, Any]) -> dict[str, 
         text=info.extracted_text,
         thread_id=str(payload.get("thread_id") or ""),
     )
-    return {"chunks": chunks}
+    if not chunks or int(chunks) <= 0:
+        raise RuntimeError("ingest returned no chunks (embedder unavailable or empty document)")
+    return {"chunks": int(chunks)}
 
 
 async def handle_scheduler(rt: AgentRuntime, payload: dict[str, Any]) -> Any:
@@ -238,35 +250,50 @@ class TaskWorker:
         """请求优雅停机（当前消息处理完后退出循环）。"""
         self._stop.set()
 
-    async def _claim_idempotency(self, message_id: str) -> str:
-        """占位消费幂等；返回 claimed / done / in_progress / unsupported。"""
+    async def _claim_idempotency(
+        self, message_id: str, owner_token: str, lease_seconds: int
+    ) -> str:
+        """占位消费幂等；返回 claimed / done / in_progress / unsupported。
+
+        活跃 pending 占位不抢占；只有租约过期的 pending 行才允许接管。
+        """
         store = self._rt.thread_index
         claim = getattr(store, "claim_task_idempotency", None)
         if store is None or claim is None:
             return "unsupported"
-        if bool(await claim(message_id)):
+        try:
+            claimed = bool(
+                await claim(message_id, owner_token=owner_token, lease_seconds=lease_seconds)
+            )
+        except TypeError:
+            claimed = bool(await claim(message_id))
+        if claimed:
             return "claimed"
         get_status = getattr(store, "get_task_idempotency", None)
         status = await get_status(message_id) if get_status is not None else None
         if status == "done":
             return "done"
-        # pending：可能是并发重复或上次崩溃残留——释放后重试一次占位。
-        release = getattr(store, "release_task_idempotency", None)
-        if release is not None:
-            await release(message_id)
-        return "claimed" if bool(await claim(message_id)) else "in_progress"
+        return "in_progress"
 
-    async def _complete_idempotency(self, message_id: str, result: Any) -> None:
+    async def _complete_idempotency(self, message_id: str, result: Any, owner_token: str) -> None:
         store = self._rt.thread_index
         complete = getattr(store, "complete_task_idempotency", None)
-        if complete is not None:
+        if complete is None:
+            return
+        try:
+            await complete(message_id, str(result)[:255], owner_token=owner_token)
+        except TypeError:
             await complete(message_id, str(result)[:255])
 
-    async def _release_idempotency(self, message_id: str) -> None:
+    async def _release_idempotency(self, message_id: str, owner_token: str) -> None:
         store = self._rt.thread_index
         release = getattr(store, "release_task_idempotency", None)
-        if release is not None:
-            with contextlib.suppress(Exception):
+        if release is None:
+            return
+        with contextlib.suppress(Exception):
+            try:
+                await release(message_id, owner_token=owner_token)
+            except TypeError:
                 await release(message_id)
 
     async def handle(self, message: TaskMessage) -> str:
@@ -276,7 +303,9 @@ class TaskWorker:
             logger.warning("task-worker: 未知任务类型 %r，转入死信", message.task_type)
             await asyncio.to_thread(self._source.nack, message, requeue=False)
             return "dead_lettered"
-        claim_state = await self._claim_idempotency(message.message_id)
+        owner_token = uuid.uuid4().hex
+        lease_seconds = max(int(self._timeout) + 60, 60)
+        claim_state = await self._claim_idempotency(message.message_id, owner_token, lease_seconds)
         if claim_state == "done":
             await asyncio.to_thread(self._source.ack, message)
             return "duplicate"
@@ -297,7 +326,7 @@ class TaskWorker:
                     handler(self._rt, message.payload), timeout=self._timeout
                 )
         except Exception as exc:
-            await self._release_idempotency(message.message_id)
+            await self._release_idempotency(message.message_id, owner_token)
             logger.warning(
                 "task-worker: 任务 %s（%s）失败：%s: %s",
                 message.task_type,
@@ -316,7 +345,7 @@ class TaskWorker:
                 await asyncio.to_thread(self._source.nack, message, requeue=True)
                 return "in_progress"
             return "retried"
-        await self._complete_idempotency(message.message_id, result)
+        await self._complete_idempotency(message.message_id, result, owner_token)
         await asyncio.to_thread(self._source.ack, message)
         return "ok"
 

@@ -331,6 +331,21 @@ def test_source_nack_and_retry_publish_attempt_plus_one(broker: FakeAmqpBroker) 
     source.close()
 
 
+def test_source_retry_does_not_ack_when_broker_nacks(broker: FakeAmqpBroker) -> None:
+    settings = TaskQueueSettings()
+    publisher = RabbitMqTaskPublisher(settings)
+    publisher.connect()
+    _publish_raw(publisher, "ingest", {"file_id": "f1"}, message_id="m1")
+    source = RabbitMqTaskSource(settings)
+    source.open()
+    [message] = source.fetch(timeout=1.0)
+    broker.nack_next = True
+    with pytest.raises(TaskQueueError, match="nacked"):
+        source.retry(message, 30)
+    assert broker.acked == []
+    source.close()
+
+
 def test_source_fetch_raises_when_connection_dropped(broker: FakeAmqpBroker) -> None:
     source = RabbitMqTaskSource(TaskQueueSettings())
     source.open()

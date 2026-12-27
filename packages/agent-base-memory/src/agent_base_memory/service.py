@@ -425,12 +425,15 @@ class MemoryService:
             # 精排之前——再放宽一半，相关性证据门槛仍由 recall_memories
             # 的双条件保留，噪音由精排阶段压下去。
             min_score = min_score / 2
+        # embed_query=False 且没有预取向量时，下游 recall_memories 也不得
+        # 再调用 embedder（否则批量检索/整合裁决会逐条重复请求并可能抛错）。
+        recall_embedder = embedder if (embed_query or query_embedding is not None) else None
         results = await recall_memories(
             self.store,
             user_id=user_id,
             agent_id=agent_id,
             query=query,
-            embedder=embedder,
+            embedder=recall_embedder,
             query_embedding=query_embedding,
             top_k=final_k * self._settings.memory.rerank_fetch_multiplier
             if active_reranker is not None

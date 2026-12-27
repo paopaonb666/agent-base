@@ -147,6 +147,39 @@ async def test_handle_memory_capture_rebuilds_messages_and_calls_memory() -> Non
     assert len(call["messages"]) == 1
 
 
+async def test_handle_memory_capture_uses_checkpoint_reference() -> None:
+    class FakeCheckpointer:
+        def __init__(self) -> None:
+            self.configs: list[Any] = []
+
+        async def aget_tuple(self, config: Any) -> Any:
+            self.configs.append(config)
+            return SimpleNamespace(
+                checkpoint={"channel_values": {"messages": [HumanMessage(content="你好")]}}
+            )
+
+    class FakeMemory:
+        async def capture_turn(self, **kwargs: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+    rt = _runtime()
+    checkpointer = FakeCheckpointer()
+    rt.checkpointer = checkpointer  # type: ignore[assignment]
+    rt.memory = FakeMemory()  # type: ignore[assignment]
+    result = await handle_memory_capture(
+        rt,
+        {
+            "thread_id": "chat:t",
+            "checkpoint_id": "cp-1",
+            "checkpoint_ns": "ns-1",
+        },
+    )
+    assert result == {"captured": True, "detail": {"ok": True}}
+    assert checkpointer.configs == [
+        {"configurable": {"thread_id": "chat:t", "checkpoint_id": "cp-1", "checkpoint_ns": "ns-1"}}
+    ]
+
+
 async def test_handle_memory_capture_skips_and_validates() -> None:
     rt = _runtime()
     assert await handle_memory_capture(rt, {"thread_id": "t"}) == {"skipped": "memory_unavailable"}
@@ -195,6 +228,22 @@ async def test_handle_ingest_reads_text_and_calls_ingest_document() -> None:
         "text": "文档正文",
         "thread_id": "t1",
     }
+
+
+async def test_handle_ingest_zero_chunks_raises() -> None:
+    class FakeFileStore:
+        async def get_many(self, ids: list[str], *, mode: str = "meta") -> list[Any]:
+            return [SimpleNamespace(extracted_text="文档正文", user_id="owner", module="chat")]
+
+    class FakeMemory:
+        async def ingest_document(self, **kwargs: Any) -> int:
+            return 0
+
+    rt = _runtime()
+    rt.file_store = FakeFileStore()  # type: ignore[assignment]
+    rt.memory = FakeMemory()  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="no chunks"):
+        await handle_ingest(rt, {"file_id": "f1"})
 
 
 async def test_handle_ingest_skips_and_validates() -> None:
@@ -363,6 +412,52 @@ async def test_worker_unknown_task_type_dead_letters() -> None:
     worker = TaskWorker(rt, source, handlers={})
     assert await worker.handle(_message(1, task_type="nope")) == "dead_lettered"
     assert source.nacked == [(1, False)]
+
+
+async def test_task_idempotency_owner_checked_release_and_complete() -> None:
+    store = CoreMemoryStore()
+    assert await store.claim_task_idempotency("t1", owner_token="a", lease_seconds=60)
+    assert not await store.claim_task_idempotency("t1", owner_token="b", lease_seconds=60)
+    await store.release_task_idempotency("t1", owner_token="b")
+    assert await store.get_task_idempotency("t1") == "pending"
+    await store.complete_task_idempotency("t1", "r", owner_token="b")
+    assert await store.get_task_idempotency("t1") == "pending"
+    await store.complete_task_idempotency("t1", "r", owner_token="a")
+    assert await store.get_task_idempotency("t1") == "done"
+
+
+async def test_task_idempotency_expired_lease_can_be_taken_over() -> None:
+    store = CoreMemoryStore()
+    assert await store.claim_task_idempotency("t1", owner_token="a", lease_seconds=0.01)
+    await asyncio.sleep(0.02)
+    assert await store.claim_task_idempotency("t1", owner_token="b", lease_seconds=60)
+    await store.release_task_idempotency("t1", owner_token="a")
+    assert await store.get_task_idempotency("t1") == "pending"
+    await store.release_task_idempotency("t1", owner_token="b")
+    assert await store.get_task_idempotency("t1") is None
+
+
+async def test_worker_pending_claim_is_not_stolen() -> None:
+    rt = _runtime()
+    source = FakeTaskSource()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[int] = []
+
+    async def handler(rt: AgentRuntime, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(1)
+        started.set()
+        await release.wait()
+        return {"ok": True}
+
+    worker = TaskWorker(rt, source, handlers={"ingest": handler}, timeout_seconds=5.0)
+    first = asyncio.create_task(worker.handle(_message(1, message_id="same")))
+    await started.wait()
+    assert await worker.handle(_message(2, message_id="same")) == "in_progress"
+    assert source.nacked == [(2, True)]
+    release.set()
+    assert await first == "ok"
+    assert calls == [1]
 
 
 async def test_worker_in_progress_requeues() -> None:

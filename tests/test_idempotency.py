@@ -130,3 +130,72 @@ def test_idempotency_redis_error_fail_open() -> None:
             == 200
         )
         assert len(calls) == 1
+
+
+def test_idempotency_keys_are_namespaced_by_authenticated_user() -> None:
+    redis = FakeRedisService()
+    app, calls = _app(_settings(), redis)
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/v1/agents/chat/invoke",
+                headers={"Idempotency-Key": "k1", "X-User-Id": "u1"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/v1/agents/chat/invoke",
+                headers={"Idempotency-Key": "k1", "X-User-Id": "u2"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/v1/agents/chat/invoke",
+                headers={"Idempotency-Key": "k1", "X-User-Id": "u1"},
+            ).status_code
+            == 409
+        )
+    assert len(calls) == 2
+
+
+def test_idempotency_429_releases_placeholder() -> None:
+    app, calls = _app(_settings(), status=429)
+    with TestClient(app) as client:
+        assert (
+            client.post("/v1/agents/chat/invoke", headers={"Idempotency-Key": "k1"}).status_code
+            == 429
+        )
+        assert (
+            client.post("/v1/agents/chat/invoke", headers={"Idempotency-Key": "k1"}).status_code
+            == 429
+        )
+    assert len(calls) == 2
+
+
+async def test_idempotency_expired_owner_cannot_release_new_claim() -> None:
+    now = [0.0]
+    redis = FakeRedisService(clock=lambda: now[0])
+    middleware = IdempotencyMiddleware(None, settings=_settings())
+    key = "idem:u1:k1"
+    ok, _, first = await middleware._claim(redis, key, "fp", 10)
+    assert ok and first is not None
+    now[0] = 11.0
+    ok, _, second = await middleware._claim(redis, key, "fp", 10)
+    assert ok and second is not None and second != first
+    await middleware._release(redis, key, first)
+    assert await redis.get(key) == second
+    await middleware._complete(redis, key, first, "fp", 200, 10)
+    assert await redis.get(key) == second
+    await middleware._complete(redis, key, second, "fp", 200, 10)
+    assert (await redis.get(key) or "").startswith("done:")
+
+
+def test_idempotency_local_sweep_prunes_expired_but_keeps_active() -> None:
+    middleware = IdempotencyMiddleware(None, settings=_settings())
+    middleware._local["idem:u1:old"] = ("done:x:200", 1.0)
+    middleware._local["idem:u1:active"] = ("pending:t:fp", 100.0)
+    middleware._sweep_local(2.0)
+    assert "idem:u1:old" not in middleware._local
+    assert "idem:u1:active" in middleware._local

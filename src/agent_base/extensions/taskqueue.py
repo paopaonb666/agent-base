@@ -439,6 +439,7 @@ class RabbitMqTaskSource:
         self._conn: Any = None
         self._channel: Any = None
         self._deliveries: queue.Queue[TaskMessage] = queue.Queue()
+        self._confirms: queue.Queue[Any] = queue.Queue()
 
     def open(self) -> None:
         self.close()
@@ -451,17 +452,21 @@ class RabbitMqTaskSource:
         )
         connection = pika.Connection(params, timeout=CONNECT_TIMEOUT_SECONDS)
         channel: Any = None
+        confirms: queue.Queue[Any] = queue.Queue()
         try:
             channel = connection.channel()
             declare_task_topology(channel, self._settings)
             channel.basic_qos(prefetch_count=self._settings.prefetch_count)
+            # 重试投递必须先拿到 broker confirm 再 ack 原消息，避免原消息
+            # 已确认而重试消息未持久化的空洞。
+            channel.confirm_delivery(confirms.put, timeout=CONFIRM_TIMEOUT_SECONDS)
             for queue_name in self._queues:
                 channel.basic_consume(queue_name, self._on_message)
         except Exception:
             close_quietly(channel)
             close_quietly(connection)
             raise
-        self._conn, self._channel = connection, channel
+        self._conn, self._channel, self._confirms = connection, channel, confirms
 
     def _on_message(self, channel: Any, method: Any, properties: Any, body: bytes) -> None:
         raw = body.decode("utf-8", errors="replace")
@@ -540,11 +545,18 @@ class RabbitMqTaskSource:
             message.body,
             properties=properties,
         )
+        try:
+            frame = self._confirms.get(timeout=CONFIRM_TIMEOUT_SECONDS)
+        except queue.Empty as exc:
+            raise TaskQueueError("task-worker: retry publish confirm timeout") from exc
+        if isinstance(frame.method, pika.spec.Basic.Nack):
+            raise TaskQueueError("task-worker: broker nacked retry publish")
         channel.basic_ack(message.delivery_tag)
 
     def close(self) -> None:
         channel, connection = self._channel, self._conn
         self._channel = self._conn = None
+        self._confirms = queue.Queue()
         close_quietly(channel)
         close_quietly(connection)
         while True:
