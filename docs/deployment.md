@@ -389,7 +389,7 @@ mysql -h 127.0.0.1 -u root -p agent_base_restore -e \
 ## 4g. 异步任务队列与 worker（ADR-017，WP3，默认关闭）
 
 RabbitMQ 在日志外送之外新增**任务队列 + 领域事件总线**定位。默认关闭
-（`TASK_QUEUE_ENABLED=false`）：不导入 pika、不连 broker，capture / ingest /
+（`TASK_QUEUE_ENABLED=false`）：不导入 aio-pika、不连 broker，capture / ingest /
 scheduler / retention 全部保留进程内 `spawn_background` 回退。开启后按
 `TASK_QUEUE_TASK_TYPES`（默认四类全开）选择走队列的任务类型，未列出的类型
 仍走进程内。
@@ -398,21 +398,25 @@ scheduler / retention 全部保留进程内 `spawn_background` 回退。开启�
 | --- | --- | --- |
 | 发布 | `extensions/taskqueue.py` | `TaskQueuePublisher`：持久化消息 + publisher confirm；payload 经 `sanitize_task_payload` 脱敏/截断，上限 16 KB |
 | 拓扑 | RabbitMQ 4.x | `agent-base.tasks`（direct）→ `tasks.memory_capture` / `tasks.ingest` / `tasks.scheduler` / `tasks.retention`；`agent-base.dlx` → `dlq.<task_type>`；`retry.<task_type>.<delay>s`（TTL + DLX 回主交换机）；`agent-base.events`（topic） |
-| 消费 | `agent-base-worker` | 独立进程：取消息 → `task_idempotency` 占位 → 执行（超时）→ ack / 重试 / 死信 |
+| 消费 | API 内嵌 worker（默认）/ `agent-base-worker`（可选） | 取消息 → `task_idempotency` 占位 → 执行（超时）→ ack / 重试 / 死信；D1=A 默认单机单进程 |
 
 启用步骤：
 
 1. 起 RabbitMQ（compose 的 `logqueue` 服务，或本机 `docker run` 见 §4c）。
-2. 装 extra：`pip install -e ".[logqueue]"`（worker 与日志外送共用 pika）。
+2. 装 extra：`pip install -e ".[logqueue]"`（worker 与日志外送共用 aio-pika）。
 3. `.env` 设 `TASK_QUEUE_ENABLED=true`（可选 `TASK_QUEUE_TASK_TYPES` 灰度）。
-4. 启动 worker：`agent-base-worker`（参数：`--once N` 有界运行、`--queues`
+   默认 `TASK_QUEUE_EMBEDDED_WORKER=true`：API 进程在 lifespan 内启动内嵌
+   任务消费者，单机单进程即可消费（D1=A）。
+4. 可选独立 worker（扩容/隔离形态）：设 `TASK_QUEUE_EMBEDDED_WORKER=false`，
+   再启动 `agent-base-worker`（参数：`--once N` 有界运行、`--queues`
    逗号分隔队列名或 task type）。compose 下：
    ```bash
    docker compose --profile worker up -d --build
    ```
-   `worker` 服务默认不随 `docker compose up` 启动（任务队列默认关闭，worker
-   在 `TASK_QUEUE_ENABLED=false` 时会直接退出）；profile 启用后 worker 强制
-   `TASK_QUEUE_ENABLED=true`，并等待 MySQL / Redis / RabbitMQ 健康。
+   `worker` 服务默认不随 `docker compose up` 启动；profile 启用后 worker 强制
+   `TASK_QUEUE_ENABLED=true`，并等待 MySQL / Redis / RabbitMQ 健康。若同时
+   运行 API 内嵌 worker，请把 API 侧 `TASK_QUEUE_EMBEDDED_WORKER` 设为 false，
+   避免重复消费（幂等表会兜底，但会浪费吞吐）。
 5. 验证：`/health` 出现 `components["rabbitmq"]`；`/metrics` 出现
    `rabbitmq_queue_ready{queue=...}` / `rabbitmq_queue_consumers{queue=...}`；
    管理界面 http://localhost:15672 查看队列与 DLQ。
@@ -426,9 +430,9 @@ scheduler / retention 全部保留进程内 `spawn_background` 回退。开启�
   占位，已完成直接 ack，失败释放占位。
 - **超时**：单任务 `TASK_QUEUE_TASK_TIMEOUT_SECONDS`（默认 300 秒），超时按
   失败处理（重试/死信）。
-- **优雅停机**：SIGINT/SIGTERM 置停止事件，当前消息处理完后退出；未 ack
-  消息由 broker 重投。断线按指数退避重连（上限
-  `TASK_QUEUE_RECONNECT_MAX_SECONDS`，默认 30 秒）。
+- **优雅停机**：内嵌 worker 随 API lifespan 停止；独立 worker 由 SIGINT/SIGTERM
+  置停止事件。当前消息处理完后退出；未 ack 消息由 broker 重投。断线按指数
+  退避重连（上限 `TASK_QUEUE_RECONNECT_MAX_SECONDS`，默认 30 秒）。
 - **调度器**：触发仍在 API 进程内（ADR-007 修订）；`Scheduler._execute` 在
   队列支持时把 `thread_retention` / `audit_retention` 发 `retention` 队列，
   其他任务发 `scheduler` 队列；worker 侧仍用 Redis 全局锁
@@ -667,7 +671,7 @@ set_upload_scan_hook(scan)
   `pymysql.converters.escape_string`；pymysql 1.2.1 移除该符号后导入失败，
   且 BLOB 参数（记忆向量）会抛 `TypeError`。aiomysql 修复前保持上限，升级
   时需同时验证记忆向量读写与迁移链。
-- `pika>=1.5.2`：任务队列/日志外送使用其阻塞连接与 publisher confirm；
+- `aio-pika>=9.4`：任务队列/日志外送使用其异步连接与 publisher confirm（D4=A，Python ≥ 3.11）；
   低于该版本缺少所需 API/类型标注。
 - `redis>=5.0`：使用 `redis.asyncio` 与 Lua 脚本；`REDIS_ENABLED=false` 时
   不导入客户端。

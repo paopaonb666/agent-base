@@ -13,7 +13,7 @@
 ## 提示词 1：修复 cosine_similarity 数值下溢缺陷（实现修复）
 
 ```text
-角色：你在 agent-base 仓库（LangGraph 生产治理基座，Python 3.10+，main 分支）。
+角色：你在 agent-base 仓库（LangGraph 生产治理基座，Python 3.11+，main 分支）。
 
 任务：修复 src/agent_base/core/tool_routing.py 中 cosine_similarity（约 97-106 行）的
 数值鲁棒性缺陷。这是公开导出的工具函数（在 __all__ 中）。

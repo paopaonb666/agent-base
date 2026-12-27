@@ -18,13 +18,13 @@ import json
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
 
-class Grade(str, Enum):
+class Grade(StrEnum):
     """三态评级（与外部方法论的 PASS/FAIL/NEEDS_REVISION 对齐）。"""
 
     PASS = "PASS"

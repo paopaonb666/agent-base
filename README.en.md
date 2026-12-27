@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/paopaonb666/agent-base/actions/workflows/ci.yml/badge.svg)](https://github.com/paopaonb666/agent-base/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
+[![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
 
 [简体中文](README.md) | **English**
 
@@ -82,7 +82,7 @@ observability) are supplied uniformly by the foundation.
 
 ## Requirements
 
-- Python ≥ 3.10 (3.12 recommended for development)
+- Python ≥ 3.11 (3.12 recommended for development)
 - Optional: Node.js + pnpm (only for the companion frontend agent-base-ui)
 
 ## Dependencies
@@ -161,7 +161,7 @@ docker compose config --quiet  # validate compose syntax and variable interpolat
 > come from the `MYSQL_*` and `REDIS_URL` environment variables
 > (auto-skip when probing fails).
 > CI also has a cross-platform test-core job backing
-> "works on Windows / Python ≥3.10".
+> "works on Windows / Python ≥3.11".
 
 ### Configuration (.env)
 

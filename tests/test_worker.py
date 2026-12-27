@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +25,7 @@ from agent_base.entrypoints.worker import (
     handle_memory_capture,
     handle_retention,
     handle_scheduler,
+    start_embedded_worker,
 )
 from agent_base.extensions.taskqueue import TaskMessage
 from fakes import ScriptedChatModel
@@ -80,28 +82,28 @@ class FakeTaskSource:
         self.fetch_error: Exception | None = None
         self.retry_error: Exception | None = None
 
-    def open(self) -> None:
+    async def open(self) -> None:
         self.opened += 1
 
-    def fetch(self, timeout: float) -> list[TaskMessage]:
+    async def fetch(self, timeout: float) -> list[TaskMessage]:
         if self.fetch_error is not None:
             error, self.fetch_error = self.fetch_error, None
             raise error
         return self._batches.pop(0) if self._batches else []
 
-    def ack(self, message: TaskMessage) -> None:
+    async def ack(self, message: TaskMessage) -> None:
         self.acked.append(message.delivery_tag)
 
-    def nack(self, message: TaskMessage, *, requeue: bool = False) -> None:
+    async def nack(self, message: TaskMessage, *, requeue: bool = False) -> None:
         self.nacked.append((message.delivery_tag, requeue))
 
-    def retry(self, message: TaskMessage, delay_seconds: int) -> None:
+    async def retry(self, message: TaskMessage, delay_seconds: int) -> None:
         if self.retry_error is not None:
             raise self.retry_error
         self.retried.append((message.delivery_tag, delay_seconds))
         self.acked.append(message.delivery_tag)
 
-    def close(self) -> None:
+    async def close(self) -> None:
         self.closed += 1
 
 
@@ -572,6 +574,39 @@ async def test_worker_aclose_closes_source_and_sets_stop() -> None:
     await worker.aclose()
     assert source.closed == 1
     assert worker._stop.is_set()
+
+
+async def test_start_embedded_worker_respects_switch_and_stops() -> None:
+    rt = _runtime()
+    source = FakeTaskSource()
+    embedded = start_embedded_worker(rt, source=source)
+    assert embedded is not None
+    await asyncio.sleep(0.01)
+    assert source.opened == 1
+    await embedded.stop()
+    assert source.closed >= 1
+    assert embedded.task is not None and embedded.task.done()
+
+    rt.settings.task_queue.embedded_worker = False
+    assert start_embedded_worker(rt, source=FakeTaskSource()) is None
+
+
+def test_create_app_starts_embedded_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from agent_base.entrypoints.server import create_app
+
+    source = FakeTaskSource()
+    monkeypatch.setattr(worker_module, "build_task_source", lambda settings, queues=None: source)
+    app = create_app(runtime=_runtime())
+    with TestClient(app) as client:
+        assert app.state.task_worker is not None
+        deadline = time.monotonic() + 2.0
+        while source.opened == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert source.opened == 1
+        assert client.get("/health").status_code == 200
+    assert source.closed >= 1
 
 
 def test_worker_parser_and_queue_resolution() -> None:

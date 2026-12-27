@@ -59,7 +59,7 @@ async def _run_search(
         return cached
     try:
         raw = await asyncio.wait_for(manager.search(query, max_results * 2), timeout=timeout)
-    except (TimeoutError, asyncio.TimeoutError):
+    except TimeoutError:
         logger.error("web_search timed out after %.1fs", timeout)
         return []
     ranked = filter_and_rank(raw, query, max_results)

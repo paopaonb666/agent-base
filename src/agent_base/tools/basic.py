@@ -12,7 +12,7 @@ import ast
 import json
 import operator
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -55,7 +55,7 @@ def current_time(tz: str = "local") -> str:
     if tz.strip().lower() == "utc":
         # UTC 分支真按 UTC 求值（账本 解析-01）：此前是 naive 本地时间贴
         # UTC 标签——模型拿到偏差 N 小时的"UTC"时间写进回答。
-        return f"{datetime.now(timezone.utc).isoformat()} (UTC)"
+        return f"{datetime.now(UTC).isoformat()} (UTC)"
     try:
         zone = ZoneInfo(tz.strip())
     except ZoneInfoNotFoundError as exc:

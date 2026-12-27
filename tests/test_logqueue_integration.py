@@ -11,6 +11,7 @@ routing key 上，发到共享交换机的测试消息会同时投进真实队�
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 import uuid
@@ -27,7 +28,7 @@ _ROUNDTRIP_TIMEOUT_SECONDS = 15.0
 
 
 def _settings() -> LogQueueSettings:
-    pytest.importorskip("pika")
+    pytest.importorskip("aio_pika")
     url = os.environ.get("LOG_QUEUE_URL", "amqp://agentbase:agentbase@127.0.0.1:5672/%2F")
     suffix = uuid.uuid4().hex[:8]
     return LogQueueSettings(
@@ -52,15 +53,21 @@ def _open_source(settings: LogQueueSettings) -> RabbitMqSource:
 
 def _drop_topology(settings: LogQueueSettings) -> None:
     """删除本次运行的测试交换机与队列（新开一条连接，不依赖用例里的对象状态）。"""
-    import pika
 
-    connection = pika.Connection(pika.URLParameters(settings.url.get_secret_value()))
-    try:
-        channel = connection.channel()
-        channel.queue_delete(settings.queue)
-        channel.exchange_delete(settings.exchange)
-    finally:
-        connection.close()
+    async def _drop() -> None:
+        import aio_pika
+
+        connection = await aio_pika.connect(settings.url.get_secret_value())
+        try:
+            channel = await connection.channel()
+            queue = await channel.declare_queue(settings.queue, passive=True)
+            await queue.delete(if_unused=False, if_empty=False)
+            exchange = await channel.get_exchange(settings.exchange, ensure=False)
+            await exchange.delete(if_unused=False)
+        finally:
+            await connection.close()
+
+    asyncio.run(_drop())
 
 
 def _sent() -> list[str]:

@@ -49,6 +49,23 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
+from agent_base.extensions.amqp import (
+    CLOSE_TIMEOUT_SECONDS,
+    CONNECT_TIMEOUT_SECONDS,
+    AioPikaRunner,
+    AmqpError,
+    bind_queue,
+    close_quietly,
+    connect,
+    declare_exchange,
+    declare_queue,
+)
+from agent_base.extensions.amqp import (
+    build_connection_url as build_amqp_connection_url,
+)
+from agent_base.extensions.amqp import (
+    import_aio_pika as _import_aio_pika,
+)
 from agent_base.extensions.observability import (
     LOG_QUEUE_HANDLER_NAME,
     JsonFormatter,
@@ -86,13 +103,6 @@ _TRUNCATED_MARK = "…[truncated]"
 # 单条消息等待 publisher confirm 的上限（秒）：超时或被拒都按"未送达"处理，
 # 整批留给转发器重发。
 CONFIRM_TIMEOUT_SECONDS = 5.0
-# 建连（TCP + AMQP 握手）的等待上限（秒）。
-CONNECT_TIMEOUT_SECONDS = 10.0
-# broker 资源告警（Connection.Blocked）时连接最多阻塞多久：到点由 pika 关闭
-# 连接，转发器按断线退避重连——否则一次告警能把外送线程无限期挂住。
-BLOCKED_CONNECTION_TIMEOUT_SECONDS = 30.0
-# 关闭信道 / 连接各自的等待上限（秒）：关停路径不该被不回应的 broker 拖住。
-CLOSE_TIMEOUT_SECONDS = 3.0
 
 
 class LogQueueError(RuntimeError):
@@ -151,7 +161,7 @@ def _utf8_encodable(line: str) -> str:
     """保证一行能以 UTF-8 编码。
 
     孤立代理字符（Windows 上路径解码的残留）本身是合法的 ``str``，
-    ``json.dumps`` 也放行，但 pika 发布时编码会抛 ``UnicodeEncodeError``
+    ``json.dumps`` 也放行，但 aio-pika 发布时编码会抛 ``UnicodeEncodeError``
     ——那样这一批永远发不出去，整条外送通道被它堵死。把这类字符转义掉
     （产出仍是合法 JSON），而不是反复重发或丢掉整批。
     """
@@ -478,94 +488,88 @@ class LogQueueForwarder:
         logger.warning(message, *args)
 
 
-def _close_quietly(target: Any, timeout: float) -> None:
-    """关闭一个 pika 对象（信道或连接），吞掉异常。"""
-    if target is None:
-        return
-    with contextlib.suppress(Exception):
-        target.close(timeout=timeout)
+def build_connection_url(settings: LogQueueSettings) -> str:
+    """由 ``LOG_QUEUE_URL`` 构造 aio-pika 连接串（密码/vhost 可覆盖）。"""
+    return build_amqp_connection_url(
+        settings.url.get_secret_value(),
+        password=settings.password.get_secret_value(),
+        vhost=settings.vhost,
+    )
 
 
-def build_connection_parameters(pika: Any, settings: LogQueueSettings) -> Any:
-    """由 ``LOG_QUEUE_URL`` 建 pika 连接参数。
-
-    ``LOG_QUEUE_PASSWORD`` 非空时覆盖 URL 内嵌的密码。另设
-    ``blocked_connection_timeout``：broker 资源告警时连接最多阻塞那么久，
-    到点由 pika 关闭连接，调用方按断线重连——否则一次告警能把线程无限期挂住。
-    """
-    params = pika.URLParameters(settings.url.get_secret_value())
-    override = settings.password.get_secret_value()
-    if override:
-        params.credentials = pika.PlainCredentials(params.credentials.username, override)
-    if settings.vhost:
-        params.virtual_host = settings.vhost
-    params.blocked_connection_timeout = BLOCKED_CONNECTION_TIMEOUT_SECONDS
-    return params
-
-
-def declare_topology(channel: Any, settings: LogQueueSettings) -> None:
-    """幂等声明交换机 / 队列 / 绑定（均持久化）。
+async def declare_topology(channel: Any, settings: LogQueueSettings) -> tuple[Any, Any]:
+    """幂等声明交换机 / 队列 / 绑定（均持久化），返回 ``(交换机, 队列)``。
 
     发布端与消费端声明同一套：两端谁先启动都能自举，broker 重启后积压的
     日志还在。direct 交换机按 routing key 精确匹配（当前只有一个 ``app``）。
     """
-    channel.exchange_declare(settings.exchange, exchange_type="direct", durable=True)
-    channel.queue_declare(settings.queue, durable=True)
-    channel.queue_bind(settings.queue, settings.exchange, ROUTING_KEY)
+    exchange = await declare_exchange(channel, settings.exchange, exchange_type="direct")
+    queue = await declare_queue(channel, settings.queue)
+    await bind_queue(queue, exchange, ROUTING_KEY)
+    return exchange, queue
 
 
 class RabbitMqPublisher:
-    """``LogQueuePublisher`` 的 pika 适配器，刻意做薄：只做参数转换加调用 pika。
+    """``LogQueuePublisher`` 的 aio-pika 适配器（同步外观 + 专属事件循环线程）。
 
     重试、凑批、截断都在 ``LogQueueForwarder``——真实网络代码在默认测试里
     执行不到，逻辑放在这里会拉低覆盖率门。
 
-    用 ``pika.Connection``（``adapters/thread_safe_connection.py``）：它自带
-    后台 IOLoop 线程维持心跳，``BlockingConnection`` 在 pika 1.5 的 README
-    里已标为 deprecated（2.0 移除）。pika 的 IOLoop 与工作线程都是 daemon，
-    连接没关干净也不会挡住进程退出。
+    日志外送仍由后台转发线程驱动；aio-pika 连接绑定在 ``AioPikaRunner`` 的
+    专属事件循环线程上，由它维持心跳与 publisher confirm。
     """
 
     def __init__(self, settings: LogQueueSettings) -> None:
         self._settings = settings
-        # 连接 / 信道 / pika 模块本身；标 Any 是因为 pika 只在 connect() 里
-        # 延迟导入，类型在静态检查环境里未必可得。
+        self._runner: AioPikaRunner | None = None
         self._conn: Any = None
         self._channel: Any = None
-        self._pika: Any = None
-        # confirm_delivery 登记的 Ack/Nack 帧。每次 publish 只有一条在途
-        # （发一条、等一条），所以"下一个到达的 confirm 帧"就属于它。
-        self._confirms: queue.Queue[Any] = queue.Queue()
+        self._exchange: Any = None
+        self._aio_pika: Any = None
 
     def connect(self) -> None:
-        """建连 → 开信道 → 幂等声明拓扑 → 开启 publisher confirm；任一步失败都抛。"""
-        # 重连前先关掉旧连接/信道（发布失败或心跳失败后转发器会再次 connect）；
-        # 每次连接用独立的 confirm 队列，旧信道迟到的 Ack/Nack 不会误确认新消息。
+        """建连 → 开信道 → 幂等声明拓扑；任一步失败都抛。"""
         self.close()
-        pika = import_pika()
-        connection = pika.Connection(
-            build_connection_parameters(pika, self._settings), timeout=CONNECT_TIMEOUT_SECONDS
+        runner = AioPikaRunner("log-queue-amqp")
+        try:
+            conn, channel, exchange, aio_pika = runner.run(
+                self._connect_async(), timeout=CONNECT_TIMEOUT_SECONDS + 1.0
+            )
+        except Exception:
+            runner.close()
+            raise
+        self._runner, self._conn, self._channel = runner, conn, channel
+        self._exchange, self._aio_pika = exchange, aio_pika
+
+    async def _connect_async(self) -> tuple[Any, Any, Any, Any]:
+        aio_pika = import_aio_pika()
+        connection = await connect(
+            self._settings.url.get_secret_value(),
+            password=self._settings.password.get_secret_value(),
+            vhost=self._settings.vhost,
         )
         channel: Any = None
-        confirms: queue.Queue[Any] = queue.Queue()
         try:
-            channel = connection.channel()
-            declare_topology(channel, self._settings)
-            channel.confirm_delivery(confirms.put, timeout=CONFIRM_TIMEOUT_SECONDS)
+            channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
+            exchange, _queue = await declare_topology(channel, self._settings)
         except Exception:
-            # 半开的连接不能留：转发器会重连，留着就是连接泄漏。
-            _close_quietly(channel, CLOSE_TIMEOUT_SECONDS)
-            _close_quietly(connection, CLOSE_TIMEOUT_SECONDS)
+            await close_quietly(channel)
+            await close_quietly(connection)
             raise
-        self._conn, self._channel, self._pika = connection, channel, pika
-        self._confirms = confirms
+        return connection, channel, exchange, aio_pika
 
     def publish(self, messages: Sequence[str]) -> None:
         """逐条发布并等每条确认；全部确认后才返回，任何失败抛异常。"""
-        channel = self._channel
-        if channel is None or self._pika is None:
+        runner = self._runner
+        if runner is None or self._exchange is None or self._aio_pika is None:
             raise LogQueueError("log-queue: publisher is not connected")
-        pika = self._pika
+        runner.run(self._publish_async(messages))
+
+    async def _publish_async(self, messages: Sequence[str]) -> None:
+        aio_pika = self._aio_pika
+        exchange = self._exchange
+        if aio_pika is None or exchange is None:
+            raise LogQueueError("log-queue: publisher is not connected")
         for line in messages:
             headers: dict[str, str] = {}
             with contextlib.suppress(ValueError, TypeError):
@@ -577,79 +581,90 @@ class RabbitMqPublisher:
                     trace = payload.get("trace_id")
                     if isinstance(trace, str) and trace:
                         headers["trace_id"] = trace
-            properties = pika.BasicProperties(
-                delivery_mode=2,  # 持久化
+            message = aio_pika.Message(
+                body=line.encode("utf-8"),
+                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
                 content_type="application/json",
                 app_id="agent-base",
                 message_id=uuid.uuid4().hex,
                 timestamp=int(time.time()),
                 headers=headers or None,
             )
-            channel.basic_publish(self._settings.exchange, ROUTING_KEY, line, properties=properties)
             try:
-                frame = self._confirms.get(timeout=CONFIRM_TIMEOUT_SECONDS)
-            except queue.Empty as exc:
+                await exchange.publish(
+                    message, ROUTING_KEY, mandatory=False, timeout=CONFIRM_TIMEOUT_SECONDS
+                )
+            except TimeoutError as exc:
                 raise TimeoutError(
                     f"log-queue: no publisher confirm within {CONFIRM_TIMEOUT_SECONDS} seconds"
                 ) from exc
-            if isinstance(frame.method, pika.spec.Basic.Nack):
-                raise RuntimeError("log-queue: broker nacked the publish")
+            except aio_pika.exceptions.DeliveryError as exc:
+                raise RuntimeError("log-queue: broker nacked the publish") from exc
 
     def keepalive(self) -> None:
-        """空闲保活：确认连接仍然打开，断了就抛（转发器据此重连）。
-
-        pika.Connection 的后台线程自己维持心跳，这里没有 IOLoop 可驱动；
-        要做的是让空闲期发现的死连接尽快浮出来，而不是等到下一次发布。
-        """
-        if self._conn is None or not self._conn.is_open:
+        """空闲保活：确认连接仍然打开，断了就抛（转发器据此重连）。"""
+        if (
+            self._runner is None
+            or self._conn is None
+            or bool(getattr(self._conn, "is_closed", True))
+        ):
             raise ConnectionError("log-queue: connection to broker is closed")
 
     def queue_depth(self) -> int:
         """查询日志队列 Ready 数（passive declare；WP3 条目 74）。"""
-        channel = self._channel
-        if channel is None:
+        runner = self._runner
+        if runner is None or self._channel is None:
             raise LogQueueError("log-queue: publisher is not connected")
-        frame = channel.queue_declare(self._settings.queue, passive=True, timeout=1.0)
-        method = getattr(frame, "method", frame)
-        return int(getattr(method, "message_count", 0) or 0)
+        return int(runner.run(self._queue_depth_async(), timeout=2.0))
+
+    async def _queue_depth_async(self) -> int:
+        queue = await self._channel.declare_queue(self._settings.queue, passive=True, timeout=1.0)
+        result = queue.declaration_result
+        return int(getattr(result, "message_count", 0) or 0)
 
     def close(self) -> None:
         """关闭信道和连接；幂等，不抛。"""
-        channel, connection = self._channel, self._conn
-        self._channel = self._conn = self._pika = None
-        _close_quietly(channel, CLOSE_TIMEOUT_SECONDS)
-        _close_quietly(connection, CLOSE_TIMEOUT_SECONDS)
+        runner, channel, connection = self._runner, self._channel, self._conn
+        self._runner = self._conn = self._channel = self._exchange = self._aio_pika = None
+        if runner is not None:
+            with contextlib.suppress(Exception):
+                runner.run(
+                    self._close_async(channel, connection),
+                    timeout=CLOSE_TIMEOUT_SECONDS + 1.0,
+                )
+            runner.close()
+
+    @staticmethod
+    async def _close_async(channel: Any, connection: Any) -> None:
+        await close_quietly(channel)
+        await close_quietly(connection)
 
 
-def import_pika() -> Any:
-    """延迟导入 pika；未安装时抛 ``LogQueueError``（配置类错误，带安装提示）。
+def import_aio_pika() -> Any:
+    """延迟导入 aio-pika；未安装时抛 ``LogQueueError``（配置类错误，带安装提示）。
 
     延迟到"确实要用"的时刻（``LOG_QUEUE_ENABLED=true`` 的装配、消费程序
     启动）：默认关闭时零导入开销。
     """
     try:
-        import pika
-    except ImportError as exc:
-        raise LogQueueError(
-            '未安装 [logqueue] extras（缺少 pika）：pip install -e ".[logqueue]"'
-        ) from exc
-    return pika
+        return _import_aio_pika()
+    except AmqpError as exc:
+        raise LogQueueError(str(exc)) from exc
 
 
 def build_log_queue(settings: LogQueueSettings) -> LogQueueForwarder | None:
-    """按配置装配日志外送；未启用返回 ``None``（不导入 pika、不起线程）。
+    """按配置装配日志外送；未启用返回 ``None``（不导入 aio-pika、不起线程）。
 
     启用但缺客户端库抛 ``LogQueueError``（配置类错误，启动 fail-fast）。
     """
     if not settings.enabled:
         return None
-    import_pika()
+    import_aio_pika()
     return LogQueueForwarder(settings, RabbitMqPublisher(settings))
 
 
 __all__ = [
     "BACKOFF_START_SECONDS",
-    "BLOCKED_CONNECTION_TIMEOUT_SECONDS",
     "CLOSE_TIMEOUT_SECONDS",
     "CONFIRM_TIMEOUT_SECONDS",
     "CONNECT_TIMEOUT_SECONDS",
@@ -664,10 +679,10 @@ __all__ = [
     "LogQueueStats",
     "RabbitMqPublisher",
     "ShipFormatter",
-    "build_connection_parameters",
+    "build_connection_url",
     "build_log_queue",
     "declare_topology",
     "endpoint",
     "format_ship_record",
-    "import_pika",
+    "import_aio_pika",
 ]

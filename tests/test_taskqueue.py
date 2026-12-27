@@ -1,6 +1,6 @@
 """RabbitMQ 任务队列/事件总线（ADR-017，WP3）的测试。
 
-全部用 ``FakePika`` + ``FakeAmqpBroker`` 内存替身，不连真实 RabbitMQ；
+全部用 ``FakeAioPika`` + ``FakeAmqpBroker`` 内存替身，不连真实 RabbitMQ；
 真连语义走 integration 标记。
 """
 
@@ -31,22 +31,21 @@ from agent_base.extensions.taskqueue import (
     task_queue_for,
 )
 from fakes import (
+    FakeAioPika,
+    FakeAioPikaChannel,
+    FakeAioPikaConnection,
     FakeAmqpBroker,
-    FakePika,
-    FakePikaChannel,
-    FakePikaConnection,
-    FakeURLParameters,
 )
 
 
 @pytest.fixture
 def broker(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeAmqpBroker]:
     fake_broker = FakeAmqpBroker()
-    monkeypatch.setitem(sys.modules, "pika", FakePika(fake_broker))
+    monkeypatch.setitem(sys.modules, "aio_pika", FakeAioPika(fake_broker))
     yield fake_broker
 
 
-def _publisher_channel(broker: FakeAmqpBroker) -> FakePikaChannel:
+def _publisher_channel(broker: FakeAmqpBroker) -> FakeAioPikaChannel:
     [connection] = broker.connections[-1:]
     [channel] = connection.channels
     return channel
@@ -94,10 +93,12 @@ def test_sanitize_task_payload_strips_sensitive_keys_and_truncates() -> None:
     assert sanitize_task_payload(object()) is not None
 
 
-def test_declare_task_topology_declares_exchanges_queues_and_dlx(broker: FakeAmqpBroker) -> None:
+async def test_declare_task_topology_declares_exchanges_queues_and_dlx(
+    broker: FakeAmqpBroker,
+) -> None:
     settings = TaskQueueSettings()
     publisher = RabbitMqTaskPublisher(settings)
-    publisher.connect()
+    await publisher.connect()
     channel = _publisher_channel(broker)
     assert ("agent-base.tasks", "direct", {"durable": True}) in channel.declared_exchanges
     assert ("agent-base.events", "topic", {"durable": True}) in channel.declared_exchanges
@@ -121,18 +122,16 @@ def test_declare_task_topology_declares_exchanges_queues_and_dlx(broker: FakeAmq
                 "x-dead-letter-exchange": "agent-base.tasks",
                 "x-dead-letter-routing-key": task_type,
             }
-    publisher.close()
+    await publisher.close()
 
 
-def test_declare_task_topology_is_idempotent(broker: FakeAmqpBroker) -> None:
+async def test_declare_task_topology_is_idempotent(broker: FakeAmqpBroker) -> None:
     settings = TaskQueueSettings()
-    connection = FakePikaConnection(
-        FakeURLParameters("amqp://guest:guest@127.0.0.1/%2F"), broker=broker
-    )
+    connection = FakeAioPikaConnection("amqp://guest:guest@127.0.0.1/%2F", broker=broker)
     channel = connection.channel()
-    declare_task_topology(channel, settings)
+    await declare_task_topology(channel, settings)
     first = len(channel.declared_queues)
-    declare_task_topology(channel, settings)
+    await declare_task_topology(channel, settings)
     assert len(channel.declared_queues) == first * 2
     assert set(broker.queues) >= {task_queue_for(settings, t) for t in TASK_TYPES}
 
@@ -255,21 +254,29 @@ async def test_publisher_connect_failure_marks_error(broker: FakeAmqpBroker) -> 
     await publisher.close()
 
 
-def test_build_task_queue_respects_switch_and_missing_pika(
+def test_build_task_queue_respects_switch_and_missing_aio_pika(
     broker: FakeAmqpBroker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert build_task_queue(TaskQueueSettings(enabled=False)) is None
     built = build_task_queue(TaskQueueSettings(enabled=True))
     assert isinstance(built, TaskQueuePublisher)
-    monkeypatch.setitem(sys.modules, "pika", None)
-    with pytest.raises(TaskQueueError, match="pika"):
+    monkeypatch.setitem(sys.modules, "aio_pika", None)
+    with pytest.raises(TaskQueueError, match="aio-pika"):
         build_task_queue(TaskQueueSettings(enabled=True))
+
+
+async def test_source_open_missing_aio_pika_is_config_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "aio_pika", None)
+    with pytest.raises(TaskQueueError, match="aio-pika"):
+        await RabbitMqTaskSource(TaskQueueSettings()).open()
 
 
 # ── 消费端适配器 ─────────────────────────────────────────────────────────
 
 
-def _publish_raw(
+async def _publish_raw(
     publisher: RabbitMqTaskPublisher,
     task_type: str,
     payload: dict[str, Any],
@@ -281,7 +288,7 @@ def _publish_raw(
         {"task_type": task_type, "payload": payload, "message_id": message_id},
         ensure_ascii=False,
     )
-    publisher.publish(
+    await publisher.publish(
         "agent-base.tasks",
         task_type,
         body,
@@ -290,108 +297,116 @@ def _publish_raw(
     )
 
 
-def test_source_open_declares_topology_and_consumes(broker: FakeAmqpBroker) -> None:
+async def test_source_open_declares_topology_and_consumes(broker: FakeAmqpBroker) -> None:
     settings = TaskQueueSettings(prefetch_count=3)
     publisher = RabbitMqTaskPublisher(settings)
-    publisher.connect()
-    _publish_raw(publisher, "ingest", {"file_id": "f1"}, message_id="m1")
+    await publisher.connect()
+    await _publish_raw(publisher, "ingest", {"file_id": "f1"}, message_id="m1")
     source = RabbitMqTaskSource(settings)
-    source.open()
+    await source.open()
     assert broker.prefetch == 3
-    [message] = source.fetch(timeout=1.0)
+    [message] = await source.fetch(timeout=1.0)
     assert message.task_type == "ingest"
     assert message.payload == {"file_id": "f1"}
     assert message.message_id == "m1"
     assert message.attempt == 0
     assert message.headers["task_type"] == "ingest"
-    source.ack(message)
+    await source.ack(message)
     assert broker.acked == [message.delivery_tag]
-    source.close()
+    await source.close()
     assert broker.connections[-1].closed is True
 
 
-def test_source_nack_and_retry_publish_attempt_plus_one(broker: FakeAmqpBroker) -> None:
+async def test_source_nack_and_retry_publish_attempt_plus_one(
+    broker: FakeAmqpBroker,
+) -> None:
     settings = TaskQueueSettings()
     publisher = RabbitMqTaskPublisher(settings)
-    publisher.connect()
-    _publish_raw(publisher, "ingest", {"file_id": "f1"}, message_id="m1", attempt=1)
+    await publisher.connect()
+    await _publish_raw(publisher, "ingest", {"file_id": "f1"}, message_id="m1", attempt=1)
     source = RabbitMqTaskSource(settings)
-    source.open()
-    [message] = source.fetch(timeout=1.0)
+    await source.open()
+    [message] = await source.fetch(timeout=1.0)
     assert message.attempt == 1
-    source.retry(message, 30)
+    await source.retry(message, 30)
     exchange, routing_key, _body, properties = broker.published[-1]
     assert exchange == ""
     assert routing_key == "retry.ingest.30s"
     assert properties.headers["attempt"] == 2
     assert properties.message_id == "m1"
     assert broker.acked == [message.delivery_tag]
-    source.nack(message, requeue=False)
-    assert broker.nacked == [(message.delivery_tag, False)]
-    source.close()
+    await _publish_raw(publisher, "ingest", {"file_id": "f2"}, message_id="m2")
+    [second] = await source.fetch(timeout=1.0)
+    await source.nack(second, requeue=False)
+    assert broker.nacked == [(second.delivery_tag, False)]
+    await source.close()
 
 
-def test_source_retry_does_not_ack_when_broker_nacks(broker: FakeAmqpBroker) -> None:
+async def test_source_retry_does_not_ack_when_broker_nacks(
+    broker: FakeAmqpBroker,
+) -> None:
     settings = TaskQueueSettings()
     publisher = RabbitMqTaskPublisher(settings)
-    publisher.connect()
-    _publish_raw(publisher, "ingest", {"file_id": "f1"}, message_id="m1")
+    await publisher.connect()
+    await _publish_raw(publisher, "ingest", {"file_id": "f1"}, message_id="m1")
     source = RabbitMqTaskSource(settings)
-    source.open()
-    [message] = source.fetch(timeout=1.0)
+    await source.open()
+    [message] = await source.fetch(timeout=1.0)
     broker.nack_next = True
     with pytest.raises(TaskQueueError, match="nacked"):
-        source.retry(message, 30)
+        await source.retry(message, 30)
     assert broker.acked == []
-    source.close()
+    await source.close()
 
 
-def test_source_retry_confirm_timeout_closes_source(
+async def test_source_retry_confirm_timeout_closes_source(
     broker: FakeAmqpBroker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(taskqueue, "CONFIRM_TIMEOUT_SECONDS", 0.01)
     settings = TaskQueueSettings()
     publisher = RabbitMqTaskPublisher(settings)
-    publisher.connect()
-    _publish_raw(publisher, "ingest", {"file_id": "f1"}, message_id="m1")
+    await publisher.connect()
+    await _publish_raw(publisher, "ingest", {"file_id": "f1"}, message_id="m1")
     source = RabbitMqTaskSource(settings)
-    source.open()
-    [message] = source.fetch(timeout=1.0)
+    await source.open()
+    [message] = await source.fetch(timeout=1.0)
     broker.withhold_confirm = True
     with pytest.raises(TaskQueueError, match="timeout"):
-        source.retry(message, 30)
+        await source.retry(message, 30)
     assert source._channel is None
-    assert source._confirms.empty()
+    assert source._messages == {}
     assert broker.acked == []
 
 
-def test_source_fetch_raises_when_connection_dropped(broker: FakeAmqpBroker) -> None:
+async def test_source_fetch_raises_when_connection_dropped(
+    broker: FakeAmqpBroker,
+) -> None:
     source = RabbitMqTaskSource(TaskQueueSettings())
-    source.open()
+    await source.open()
     broker.connections[-1].close()
     with pytest.raises(ConnectionError, match="closed"):
-        source.fetch(timeout=0.01)
+        await source.fetch(timeout=0.01)
 
 
-def test_source_requires_open_channel(broker: FakeAmqpBroker) -> None:
+async def test_source_requires_open_channel(broker: FakeAmqpBroker) -> None:
     source = RabbitMqTaskSource(TaskQueueSettings())
     with pytest.raises(TaskQueueError, match="not open"):
-        source.ack(None)  # type: ignore[arg-type]
+        await source.ack(None)  # type: ignore[arg-type]
     with pytest.raises(TaskQueueError, match="not open"):
-        source.nack(None)  # type: ignore[arg-type]
+        await source.nack(None)  # type: ignore[arg-type]
 
 
-def test_source_open_failure_releases_connection(broker: FakeAmqpBroker) -> None:
+async def test_source_open_failure_releases_connection(broker: FakeAmqpBroker) -> None:
     broker.declare_error = ConnectionError("declare failed")
     with pytest.raises(ConnectionError, match="declare failed"):
-        RabbitMqTaskSource(TaskQueueSettings()).open()
+        await RabbitMqTaskSource(TaskQueueSettings()).open()
     assert all(connection.closed for connection in broker.connections)
 
 
-def test_build_task_source_uses_configured_queues(broker: FakeAmqpBroker) -> None:
+async def test_build_task_source_uses_configured_queues(broker: FakeAmqpBroker) -> None:
     settings = TaskQueueSettings()
     source = build_task_source(settings, queues=["tasks.ingest"])
-    source.open()
+    await source.open()
     channel = broker.connections[-1].channels[0]
     assert list(channel.consumers.values()) == ["tasks.ingest"]
-    source.close()
+    await source.close()

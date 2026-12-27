@@ -5,7 +5,7 @@
 
 ## 环境
 
-- Python ≥ 3.10（开发与 CI 主版本为 3.12）
+- Python ≥ 3.11（开发与 CI 主版本为 3.12）
 - 可选：Docker（仅验证容器构建时需要）
 - MySQL ≥ 8.0.19（本地跑全量测试必需：大量持久化测试已标 integration，
   连不上时它们跳过、覆盖率门会失守；ADR-016 起 sqlite 后端已移除）
@@ -38,7 +38,7 @@ pip-audit --skip-editable
 `.github/workflows/ci.yml` 在 push 到 `main` 与 pull_request 时触发，7 个 job：
 `lint`（ruff，3.12 单版本）、`typecheck`（mypy strict，3.12 单版本）、
 `test`（3.12 + MySQL/Redis/RabbitMQ 服务容器，全量含 integration）、
-`test-core`（ubuntu 3.10/3.13 + windows 3.13，核心集）、`audit`（pip-audit）、
+`test-core`（ubuntu 3.11/3.13 + windows 3.13，核心集）、`audit`（pip-audit）、
 `memory-package`（构建记忆包 wheel 并校验 entry points）、`docker`（构建镜像）。
 每个 job 都设了 `timeout-minutes`（10–20 分钟），卡住会失败而不是挂到默认的 6 小时；
 `test-core` 矩阵 `fail-fast: false`，一次运行能看到全部平台/版本的结果。

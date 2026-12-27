@@ -549,7 +549,7 @@ async def test_taskqueue_publisher_and_worker_propagate_trace() -> None:
         def __init__(self) -> None:
             self.calls: list[dict[str, Any]] = []
 
-        def publish(
+        async def publish(
             self,
             exchange: str,
             routing_key: str,
@@ -560,7 +560,7 @@ async def test_taskqueue_publisher_and_worker_propagate_trace() -> None:
         ) -> None:
             self.calls.append({"headers": headers, "message_id": message_id})
 
-        def close(self) -> None:
+        async def close(self) -> None:
             return None
 
     adapter = _Adapter()
@@ -573,22 +573,22 @@ async def test_taskqueue_publisher_and_worker_propagate_trace() -> None:
     captured: dict[str, str] = {}
 
     class _Source:
-        def open(self) -> None:
+        async def open(self) -> None:
             return None
 
-        def fetch(self, timeout: float) -> list[TaskMessage]:
+        async def fetch(self, timeout: float) -> list[TaskMessage]:
             return []
 
-        def ack(self, message: TaskMessage) -> None:
+        async def ack(self, message: TaskMessage) -> None:
             return None
 
-        def nack(self, message: TaskMessage, *, requeue: bool = False) -> None:
+        async def nack(self, message: TaskMessage, *, requeue: bool = False) -> None:
             return None
 
-        def retry(self, message: TaskMessage, delay_seconds: int) -> None:
+        async def retry(self, message: TaskMessage, delay_seconds: int) -> None:
             return None
 
-        def close(self) -> None:
+        async def close(self) -> None:
             return None
 
     async def handler(rt: AgentRuntime, payload: dict[str, Any]) -> str:

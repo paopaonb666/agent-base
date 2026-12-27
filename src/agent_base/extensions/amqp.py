@@ -1,93 +1,165 @@
-"""RabbitMQ 公共连接/拓扑辅助（WP3 条目 70）。
+"""RabbitMQ 公共连接/拓扑辅助（ADR-015 / ADR-017，D4=A）。
 
 日志外送（ADR-015）与任务队列（ADR-017）共用同一套连接参数、关闭与
 声明原语；本模块只做薄封装，不持有连接状态，便于两个上层各自管理
 重连与线程模型。
+
+D4=A 起统一使用 ``aio-pika``（Python ≥ 3.11）。任务队列与 worker 直接
+走原生异步接口；日志外送/日志消费仍保留后台线程/同步 CLI 形态，由
+``AioPikaRunner`` 在专属事件循环线程里驱动 aio-pika 连接。
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
-from typing import Any
+import threading
+from collections.abc import Coroutine
+from typing import Any, TypeVar
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 # 建连（TCP + AMQP 握手）等待上限（秒）。
 CONNECT_TIMEOUT_SECONDS = 10.0
 # 关闭信道 / 连接的等待上限（秒）。
 CLOSE_TIMEOUT_SECONDS = 3.0
-# broker 资源告警时连接最多阻塞多久（秒）。
-BLOCKED_CONNECTION_TIMEOUT_SECONDS = 30.0
+
+_T = TypeVar("_T")
 
 
 class AmqpError(RuntimeError):
-    """AMQP 配置/连接类错误（启用但缺 pika 等，启动 fail-fast）。"""
+    """AMQP 配置/连接类错误（启用但缺 aio-pika 等，启动 fail-fast）。"""
 
 
-def import_pika() -> Any:
-    """延迟导入 pika；未安装时抛 ``AmqpError``（带安装提示）。"""
+def import_aio_pika() -> Any:
+    """延迟导入 aio-pika；未安装时抛 ``AmqpError``（带安装提示）。"""
     try:
-        import pika
+        import aio_pika
     except ImportError as exc:
         raise AmqpError(
-            '未安装 [logqueue] extras（缺少 pika）：pip install -e ".[logqueue]"'
+            '未安装 [logqueue] extras（缺少 aio-pika）：pip install -e ".[logqueue]"'
         ) from exc
-    return pika
+    return aio_pika
 
 
-def build_connection_parameters(
-    pika: Any,
+def build_connection_url(url: str, *, password: str = "", vhost: str = "") -> str:
+    """由 AMQP URL 构造 aio-pika 连接串。
+
+    ``password`` 非空时覆盖 URL 内嵌密码；``vhost`` 非空时覆盖 URL 内嵌
+    vhost（多环境隔离）。用户名、主机、端口、查询参数原样保留；密码与
+    vhost 按 URL 规则转义，避免特殊字符破坏连接串。
+    """
+    parts = urlsplit(url)
+    raw_username = parts.username
+    raw_password = parts.password
+    username = unquote(raw_username) if raw_username is not None else "guest"
+    current_password = unquote(raw_password) if raw_password is not None else ""
+    effective_password = password or current_password
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host
+    if parts.port is not None:
+        netloc += f":{parts.port}"
+    if raw_username is not None or raw_password is not None or password:
+        if effective_password:
+            userinfo = f"{quote(username, safe='')}:{quote(effective_password, safe='')}"
+        else:
+            userinfo = quote(username, safe="")
+        netloc = f"{userinfo}@{netloc}"
+    path = parts.path
+    if vhost:
+        path = "/" + quote(vhost, safe="")
+    return urlunsplit((parts.scheme, netloc, path, parts.query, parts.fragment))
+
+
+async def connect(
     url: str,
     *,
     password: str = "",
     vhost: str = "",
-    blocked_timeout: float = BLOCKED_CONNECTION_TIMEOUT_SECONDS,
+    timeout: float = CONNECT_TIMEOUT_SECONDS,
 ) -> Any:
-    """由 AMQP URL 建 pika 连接参数。
-
-    ``password`` 非空时覆盖 URL 内嵌密码；``vhost`` 非空时覆盖 URL 内嵌
-    vhost（多环境隔离）。``blocked_connection_timeout`` 防止 broker 资源
-    告警时把发布线程无限期挂住。
-    """
-    params = pika.URLParameters(url)
-    if password:
-        params.credentials = pika.PlainCredentials(params.credentials.username, password)
-    if vhost:
-        params.virtual_host = vhost
-    params.blocked_connection_timeout = blocked_timeout
-    return params
+    """建立 aio-pika 连接（单连接，由调用方负责重连与关闭）。"""
+    aio_pika = import_aio_pika()
+    return await aio_pika.connect(
+        build_connection_url(url, password=password, vhost=vhost),
+        timeout=timeout,
+    )
 
 
-def close_quietly(target: Any, timeout: float = CLOSE_TIMEOUT_SECONDS) -> None:
-    """关闭一个 pika 对象（信道或连接），吞掉异常。"""
+async def close_quietly(target: Any, timeout: float = CLOSE_TIMEOUT_SECONDS) -> None:
+    """关闭一个 aio-pika 对象（信道或连接），吞掉异常。"""
     if target is None:
         return
     with contextlib.suppress(Exception):
-        target.close(timeout=timeout)
+        await asyncio.wait_for(target.close(), timeout=timeout)
 
 
-def declare_exchange(channel: Any, name: str, *, exchange_type: str = "direct") -> None:
-    """幂等声明持久化交换机。"""
-    channel.exchange_declare(name, exchange_type=exchange_type, durable=True)
+async def declare_exchange(channel: Any, name: str, *, exchange_type: str = "direct") -> Any:
+    """幂等声明持久化交换机，返回交换机对象。"""
+    return await channel.declare_exchange(name, type=exchange_type, durable=True)
 
 
-def declare_queue(channel: Any, name: str, *, arguments: dict[str, Any] | None = None) -> None:
-    """幂等声明持久化队列（可选 DLX/TTL 参数）。"""
-    channel.queue_declare(name, durable=True, arguments=arguments)
+async def declare_queue(channel: Any, name: str, *, arguments: dict[str, Any] | None = None) -> Any:
+    """幂等声明持久化队列（可选 DLX/TTL 参数），返回队列对象。"""
+    return await channel.declare_queue(name, durable=True, arguments=arguments)
 
 
-def bind_queue(channel: Any, queue: str, exchange: str, routing_key: str) -> None:
+async def bind_queue(queue: Any, exchange: Any, routing_key: str) -> None:
     """把队列绑定到交换机。"""
-    channel.queue_bind(queue, exchange, routing_key)
+    await queue.bind(exchange, routing_key)
+
+
+class AioPikaRunner:
+    """在专属后台线程里运行 aio-pika 事件循环的同步桥。
+
+    仅用于仍以同步接口暴露的日志外送/日志消费适配器（ADR-015）：它们
+    的调用线程是后台转发线程或 CLI 主线程，不能直接驱动 asyncio。任务
+    队列/worker 不使用本类，直接走原生异步。
+    """
+
+    def __init__(self, name: str = "amqp-loop") -> None:
+        self._loop = asyncio.new_event_loop()
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def run(self, coro: Coroutine[Any, Any, _T], *, timeout: float | None = None) -> _T:
+        """在事件循环线程里执行协程并等待结果。"""
+        if self._closed:
+            raise RuntimeError("amqp runner is closed")
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+    def close(self, timeout: float = CLOSE_TIMEOUT_SECONDS) -> None:
+        """停止事件循环线程；幂等。"""
+        if self._closed:
+            return
+        self._closed = True
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=timeout)
+        if not self._thread.is_alive():
+            self._loop.close()
 
 
 __all__ = [
-    "BLOCKED_CONNECTION_TIMEOUT_SECONDS",
     "CLOSE_TIMEOUT_SECONDS",
     "CONNECT_TIMEOUT_SECONDS",
+    "AioPikaRunner",
     "AmqpError",
     "bind_queue",
-    "build_connection_parameters",
+    "build_connection_url",
     "close_quietly",
+    "connect",
     "declare_exchange",
     "declare_queue",
-    "import_pika",
+    "import_aio_pika",
 ]

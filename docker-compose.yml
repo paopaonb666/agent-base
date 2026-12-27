@@ -99,7 +99,10 @@ services:
       LOG_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
       # 异步任务队列容器间地址（ADR-017，WP3）：与日志外送共用 RabbitMQ，
       # 但使用独立交换机/队列；TASK_QUEUE_ENABLED 仍由 .env 控制（默认 false）。
+      # D1=A 默认单机单进程：API 进程内嵌任务消费者；需要独立 worker 扩容时
+      # 在 .env 设 TASK_QUEUE_EMBEDDED_WORKER=false 并启用 worker profile。
       TASK_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
+      TASK_QUEUE_EMBEDDED_WORKER: "${TASK_QUEUE_EMBEDDED_WORKER:-true}"
     ports:
       - "${APP_PORT:-8000}:8000"
     volumes:
@@ -121,9 +124,9 @@ services:
 
   worker:
     # 异步任务队列 worker（ADR-017，WP3 条目 124）：与 app 同镜像，消费
-    # tasks.* 队列。默认不随 `docker compose up` 启动（任务队列默认关闭，
-    # worker 在 TASK_QUEUE_ENABLED=false 时会直接退出）；启用方式：
-    #   .env 设 TASK_QUEUE_ENABLED=true
+    # tasks.* 队列。D1=A 默认由 API 进程内嵌 worker 消费；本服务是可选扩容
+    # 形态，默认不随 `docker compose up` 启动。启用方式：
+    #   .env 设 TASK_QUEUE_ENABLED=true、TASK_QUEUE_EMBEDDED_WORKER=false
     #   docker compose --profile worker up -d --build
     profiles: ["worker"]
     build:

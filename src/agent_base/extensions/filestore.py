@@ -21,7 +21,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
@@ -36,7 +36,7 @@ ORPHAN_MAX_AGE_HOURS = 24
 def _utc_timestamp(value: datetime) -> float:
     """MySQL 会话时区固定 UTC：naive datetime 按 UTC 解释为 epoch 秒。"""
     if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
+        value = value.replace(tzinfo=UTC)
     return value.timestamp()
 
 
@@ -351,7 +351,7 @@ class MysqlUploadedFileStore:
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "DELETE FROM uploaded_files WHERE thread_id = '' AND created_at < %s",
-                (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=max_age_hours),),
+                (datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=max_age_hours),),
             )
             return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 

@@ -99,7 +99,7 @@ async def tree_write_lock(
         started = time.monotonic()
         try:
             await asyncio.wait_for(lock.acquire(), timeout=_TREE_LOCK_TIMEOUT_SECONDS)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             LOCK_METRICS.observe_wait("tree", time.monotonic() - started)
             LOCK_METRICS.timeout("tree")
             raise TreeBusyError("会话正忙（另一写方持锁），请稍后再试") from exc

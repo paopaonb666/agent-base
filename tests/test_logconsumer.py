@@ -1,7 +1,7 @@
 """日志外送队列消费程序的测试（ADR-015）。
 
-全部用手写替身（``FakeMessageSource`` / ``MemorySink``）或假 pika 模块
-（``FakePika`` + 内存 broker），不连真实 RabbitMQ；真连语义走 integration
+全部用手写替身（``FakeMessageSource`` / ``MemorySink``）或假 aio_pika 模块
+（``FakeAioPika`` + 内存 broker），不连真实 RabbitMQ；真连语义走 integration
 标记（见 ``test_logqueue_integration.py``）。
 """
 
@@ -29,7 +29,13 @@ from agent_base.entrypoints.logconsumer import (
     main,
 )
 from agent_base.extensions.logqueue import RabbitMqPublisher
-from fakes import FakeAmqpBroker, FakeMessageSource, FakePika, FakePikaConnection, MemorySink
+from fakes import (
+    FakeAioPika,
+    FakeAioPikaConnection,
+    FakeAmqpBroker,
+    FakeMessageSource,
+    MemorySink,
+)
 
 _TS = "2026-12-21T10:32:01+0800"
 
@@ -318,7 +324,7 @@ def test_consumer_once_mode_fails_fast_when_broker_not_up() -> None:
 
 
 def test_consumer_continuous_mode_does_not_retry_configuration_errors() -> None:
-    """缺 pika 这类配置错误：持续模式也不重试，原样抛给入口。
+    """缺 aio-pika 这类配置错误：持续模式也不重试，原样抛给入口。
 
     回归锁：首连被纳入重试循环之后，配置错误一度被当成"连不上"无限重试。
     """
@@ -366,17 +372,17 @@ def test_jsonl_sink_never_fails_on_encoding(tmp_path: Path) -> None:
     assert sink.path_for().read_text(encoding="utf-8") == "lone\\ud800surrogate\n中文 OK\n"
 
 
-# ── RabbitMqSource：pika 适配器（假 pika 模块，不碰网络） ───────────────────
+# ── RabbitMqSource：aio-pika 适配器（假 aio_pika 模块，不碰网络） ───────────────────
 
 
 @pytest.fixture
 def broker(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeAmqpBroker]:
     fake_broker = FakeAmqpBroker()
-    monkeypatch.setitem(sys.modules, "pika", FakePika(fake_broker))
+    monkeypatch.setitem(sys.modules, "aio_pika", FakeAioPika(fake_broker))
     yield fake_broker
 
 
-def _open_source(broker: FakeAmqpBroker) -> tuple[RabbitMqSource, FakePikaConnection]:
+def _open_source(broker: FakeAmqpBroker) -> tuple[RabbitMqSource, FakeAioPikaConnection]:
     source = RabbitMqSource(LogQueueSettings(), batch_size=3)
     source.open()
     return source, broker.connections[-1]
@@ -472,9 +478,9 @@ def test_source_replays_backlog_on_open(broker: FakeAmqpBroker) -> None:
 
 @contextmanager
 def _fake_cli(monkeypatch: pytest.MonkeyPatch, **settings: Any) -> Iterator[FakeAmqpBroker]:
-    """把 pika 与配置来源都换成替身；积压消息由用例直接塞进 broker。"""
+    """把 aio_pika 与配置来源都换成替身；积压消息由用例直接塞进 broker。"""
     fake_broker = FakeAmqpBroker()
-    monkeypatch.setitem(sys.modules, "pika", FakePika(fake_broker))
+    monkeypatch.setitem(sys.modules, "aio_pika", FakeAioPika(fake_broker))
     monkeypatch.setattr(
         logconsumer, "_load_settings", lambda: LogQueueSettings(enabled=False, **settings)
     )
@@ -547,10 +553,10 @@ def test_main_returns_zero_on_ctrl_c(tmp_path: Path, monkeypatch: pytest.MonkeyP
         assert main(["--out", str(tmp_path)]) == 0
 
 
-def test_main_missing_pika_is_a_configuration_error(
+def test_main_missing_aio_pika_is_a_configuration_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setitem(sys.modules, "pika", None)
+    monkeypatch.setitem(sys.modules, "aio_pika", None)
     monkeypatch.setattr(logconsumer, "_load_settings", lambda: LogQueueSettings())
     assert main(["--out", str(tmp_path)]) == 2
     assert "[logqueue]" in capsys.readouterr().err

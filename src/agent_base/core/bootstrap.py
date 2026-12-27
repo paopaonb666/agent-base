@@ -81,10 +81,10 @@ class AgentRuntime:
     # 治理状态全部回退进程内实现）；启用即承诺——装配失败直接终止启动。
     redis: RedisService | None = None
     # 日志外送队列（ADR-015）：None 表示未启用（LOG_QUEUE_ENABLED=false，
-    # 不导入 pika、不起线程）。它是进程级资源，不随快档视图复制。
+    # 不导入 aio-pika、不起线程）。它是进程级资源，不随快档视图复制。
     log_queue: LogQueueForwarder | None = None
     # 任务队列/事件总线发布端（ADR-017，WP3）：None 表示未启用
-    # （TASK_QUEUE_ENABLED=false，不导入 pika）；启用后懒连接、失败回退。
+    # （TASK_QUEUE_ENABLED=false，不导入 aio-pika）；启用后懒连接、失败回退。
     task_queue: Any = None
     # 韧性层（ADR-009）：黑名单/重试/结构化参数反馈；始终装配（保守
     # 默认），各开关在 ToolkitSettings 韧性节。
@@ -261,14 +261,14 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
     # （治理状态假共享比不可用更危险）；REDIS_ENABLED=false 时为 None，
     # 各消费方回退进程内实现。
     redis_service = await RedisService.create(resolved.redis) if resolved.redis.enabled else None
-    # 日志外送队列（ADR-015）：默认关闭即 None（不导入 pika、不起线程）。
+    # 日志外送队列（ADR-015）：默认关闭即 None（不导入 aio-pika、不起线程）。
     # 与 Redis 相反，启用后连不上 RabbitMQ **不**阻塞启动——日志是旁路
     # 数据，后台线程自动重连，/health 报 error 让它可见。处理器在入口的
     # setup_logging 里挂到 root logger 上。
     from agent_base.extensions.logqueue import build_log_queue
 
     log_queue = build_log_queue(resolved.log_queue)
-    # 任务队列/事件总线（ADR-017，WP3）：默认关闭即 None（不导入 pika）；
+    # 任务队列/事件总线（ADR-017，WP3）：默认关闭即 None（不导入 aio-pika）；
     # 启用后懒连接，发布失败由调用方回退进程内执行。
     from agent_base.extensions.taskqueue import build_task_queue
 

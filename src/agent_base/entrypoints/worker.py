@@ -88,17 +88,17 @@ def register_task_handler(task_type: str, handler: TaskHandler) -> None:
 class TaskSource(Protocol):
     """worker 消费源协议（``RabbitMqTaskSource`` 与测试替身同形）。"""
 
-    def open(self) -> None: ...
+    async def open(self) -> None: ...
 
-    def fetch(self, timeout: float) -> list[TaskMessage]: ...
+    async def fetch(self, timeout: float) -> list[TaskMessage]: ...
 
-    def ack(self, message: TaskMessage) -> None: ...
+    async def ack(self, message: TaskMessage) -> None: ...
 
-    def nack(self, message: TaskMessage, *, requeue: bool = False) -> None: ...
+    async def nack(self, message: TaskMessage, *, requeue: bool = False) -> None: ...
 
-    def retry(self, message: TaskMessage, delay_seconds: int) -> None: ...
+    async def retry(self, message: TaskMessage, delay_seconds: int) -> None: ...
 
-    def close(self) -> None: ...
+    async def close(self) -> None: ...
 
 
 # ─────────────────────────── 任务处理器 ───────────────────────────
@@ -321,14 +321,14 @@ class TaskWorker:
         handler = self._handlers.get(message.task_type)
         if handler is None:
             logger.warning("task-worker: 未知任务类型 %r，转入死信", message.task_type)
-            await asyncio.to_thread(self._source.nack, message, requeue=False)
+            await self._source.nack(message, requeue=False)
             return "dead_lettered"
         owner_token = uuid.uuid4().hex
         lease_seconds = max(int(self._timeout) + 60, 60)
         claim_state = await self._claim_idempotency(message.message_id, owner_token, lease_seconds)
         if claim_state == "done":
             self._in_progress_attempts.pop(message.message_id, None)
-            await asyncio.to_thread(self._source.ack, message)
+            await self._source.ack(message)
             return "duplicate"
         if claim_state == "in_progress":
             attempt = self._in_progress_attempts.get(message.message_id, 0) + 1
@@ -341,7 +341,7 @@ class TaskWorker:
             )
             if delay > 0:
                 await asyncio.sleep(delay)
-            await asyncio.to_thread(self._source.nack, message, requeue=True)
+            await self._source.nack(message, requeue=True)
             return "in_progress"
         try:
             headers = message.headers or {}
@@ -367,15 +367,15 @@ class TaskWorker:
                 exc,
             )
             if message.attempt + 1 >= self._max_attempts:
-                await asyncio.to_thread(self._source.nack, message, requeue=False)
+                await self._source.nack(message, requeue=False)
                 return "dead_lettered"
             delay = self._retry_delays[min(message.attempt, len(self._retry_delays) - 1)]
             try:
-                await asyncio.to_thread(self._source.retry, message, delay)
+                await self._source.retry(message, delay)
             except Exception:
                 logger.warning("task-worker: 重试投递失败，requeue 原消息", exc_info=True)
                 try:
-                    await asyncio.to_thread(self._source.nack, message, requeue=True)
+                    await self._source.nack(message, requeue=True)
                 except Exception:
                     logger.warning(
                         "task-worker: 原消息 requeue 失败，连接关闭后由 broker 重投",
@@ -385,7 +385,7 @@ class TaskWorker:
             return "retried"
         self._in_progress_attempts.pop(message.message_id, None)
         await self._complete_idempotency(message.message_id, result, owner_token)
-        await asyncio.to_thread(self._source.ack, message)
+        await self._source.ack(message)
         return "ok"
 
     async def run(self, once: int | None = None) -> int:
@@ -396,11 +396,11 @@ class TaskWorker:
         while not self._stop.is_set():
             try:
                 if not opened:
-                    await asyncio.to_thread(self._source.open)
+                    await self._source.open()
                     opened = True
                 if once is not None and processed >= once:
                     return processed
-                messages = await asyncio.to_thread(self._source.fetch, self._fetch_timeout)
+                messages = await self._source.fetch(self._fetch_timeout)
                 backoff = 1.0
                 if not messages:
                     await asyncio.sleep(0)
@@ -426,14 +426,92 @@ class TaskWorker:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, self._reconnect_max)
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(self._source.close)
+                    await self._source.close()
                 opened = False
         return processed
 
     async def aclose(self) -> None:
         self._stop.set()
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(self._source.close)
+            await self._source.close()
+
+
+class EmbeddedTaskWorker:
+    """API 进程内嵌的任务消费者（D1=A 默认单机单进程）。
+
+    生命周期跟随 ``create_app`` 的 lifespan：启动时后台运行 ``TaskWorker``，
+    关停时先置停止标志等待当前消息处理完，超时后取消（未 ack 消息由
+    broker 重投），最后关闭消费源。
+    """
+
+    def __init__(
+        self,
+        runtime: AgentRuntime,
+        *,
+        source: TaskSource | None = None,
+        shutdown_timeout: float = 5.0,
+    ) -> None:
+        self._runtime = runtime
+        self._source = (
+            source if source is not None else build_task_source(runtime.settings.task_queue)
+        )
+        self.worker = TaskWorker(runtime, self._source)
+        self._shutdown_timeout = shutdown_timeout
+        self.task: asyncio.Task[int] | None = None
+        self.last_error: BaseException | None = None
+
+    def start(self) -> None:
+        if self.task is not None:
+            return
+        self.task = asyncio.create_task(self._run(), name="agent-base-embedded-worker")
+        self.task.add_done_callback(self._on_done)
+
+    async def _run(self) -> int:
+        try:
+            return await self.worker.run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.last_error = exc
+            logger.error(
+                "task-worker: 内嵌 worker 停止：%s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return 0
+
+    def _on_done(self, task: asyncio.Task[int]) -> None:
+        if task.cancelled():
+            return
+        with contextlib.suppress(Exception):
+            task.exception()
+
+    async def stop(self) -> None:
+        self.worker.stop()
+        task = self.task
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=self._shutdown_timeout)
+            except TimeoutError:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        await self.worker.aclose()
+
+
+def start_embedded_worker(
+    runtime: AgentRuntime,
+    *,
+    source: TaskSource | None = None,
+    shutdown_timeout: float = 5.0,
+) -> EmbeddedTaskWorker | None:
+    """按 D1=A 配置启动 API 进程内嵌 worker；未启用/显式关闭返回 None。"""
+    settings = runtime.settings.task_queue
+    if not settings.enabled or not settings.embedded_worker:
+        return None
+    embedded = EmbeddedTaskWorker(runtime, source=source, shutdown_timeout=shutdown_timeout)
+    embedded.start()
+    return embedded
 
 
 # ─────────────────────────── CLI ───────────────────────────
@@ -530,6 +608,7 @@ if __name__ == "__main__":  # pragma: no cover - CLI 入口
 
 __all__ = [
     "TASK_HANDLERS",
+    "EmbeddedTaskWorker",
     "TaskHandler",
     "TaskSource",
     "TaskWorker",
@@ -540,4 +619,5 @@ __all__ = [
     "handle_scheduler",
     "main",
     "register_task_handler",
+    "start_embedded_worker",
 ]
