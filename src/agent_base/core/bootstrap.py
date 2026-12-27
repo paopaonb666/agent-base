@@ -237,8 +237,15 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
         from agent_base.core.storage.mysql_pool import create_pool, resolve_shared_pool_size
 
         try:
+            from pymysql.constants import CLIENT  # type: ignore[import-untyped]
+
             shared_pool = await create_pool(
-                resolved, component="shared", maxsize=resolve_shared_pool_size(resolved)
+                resolved,
+                component="shared",
+                maxsize=resolve_shared_pool_size(resolved),
+                # 共享池注入 CoreMysqlStore：必须保留 FOUND_ROWS，否则同值
+                # UPDATE 的 rowcount=0 会被误判为节点不存在（路由 404）。
+                client_flag=CLIENT.FOUND_ROWS,
             )
         except Exception:
             logger.warning("mysql pool: 共享池创建失败，各组件回退自建池", exc_info=True)
