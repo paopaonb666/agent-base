@@ -299,6 +299,8 @@ REDIS_COMMANDS: tuple[str, ...] = (
     "set_nx",
     "delete",
     "delete_prefix",
+    "compare_and_delete",
+    "compare_and_set",
     "publish",
     "acquire_lock",
     "release_lock",

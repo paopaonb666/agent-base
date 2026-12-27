@@ -15,7 +15,7 @@
 | ``embedding`` | ``emb:{model}:{sha256}`` | 查询 embedding 缓存 | 3600s |
 | ``embedding_lock`` | ``lock:emb:{sha256}`` | embedding 回源重建锁 | 10s |
 | ``rate_limit`` | ``rl:{scope}:{key}`` | 令牌桶计数 | 窗口长度 |
-| ``idempotency`` | ``idem:{key}`` | 幂等键占位 / 结果指针 | 幂等 TTL |
+| ``idempotency`` | ``idem:{user_id}:{key}`` | 幂等键占位 / 结果指针（按认证主体隔离） | 幂等 TTL |
 """
 
 from __future__ import annotations
@@ -84,8 +84,10 @@ def rate_limit(scope: str, key: str) -> str:
     return f"{RATE_LIMIT_PREFIX}{scope}:{key}"
 
 
-def idempotency(key: str) -> str:
-    """幂等键占位 / 结果指针键。"""
+def idempotency(key: str, *, user_id: str = "") -> str:
+    """幂等键占位 / 结果指针键；传入 user_id 时按认证主体隔离。"""
+    if user_id:
+        return f"{IDEMPOTENCY_PREFIX}{user_id}:{key}"
     return f"{IDEMPOTENCY_PREFIX}{key}"
 
 

@@ -27,14 +27,20 @@ def _settings(**overrides: Any) -> Settings:
     return Settings(**defaults)
 
 
-def _app(settings: Settings, redis: Any = None) -> FastAPI:
+def _app(settings: Settings, redis: Any = None, *, auth_backend: Any = None) -> FastAPI:
     app = FastAPI()
     app.state.runtime = SimpleNamespace(settings=settings, redis=redis)
+    if auth_backend is not None:
+        app.state.auth_backend = auth_backend
     app.add_middleware(RateLimitMiddleware, settings=settings)
 
     @app.post("/v1/agents/chat/invoke")
     async def invoke() -> dict[str, bool]:
         return {"ok": True}
+
+    @app.get("/v1/agents/chat/threads/{thread_id}")
+    async def thread(thread_id: str) -> dict[str, str]:
+        return {"id": thread_id}
 
     @app.get("/health")
     async def health() -> dict[str, bool]:
@@ -103,3 +109,35 @@ def test_rate_limit_buckets_by_user() -> None:
         assert client.post("/v1/agents/chat/invoke", headers={"X-User-Id": "u1"}).status_code == 200
         assert client.post("/v1/agents/chat/invoke", headers={"X-User-Id": "u1"}).status_code == 429
         assert client.post("/v1/agents/chat/invoke", headers={"X-User-Id": "u2"}).status_code == 200
+
+
+def test_rate_limit_uses_route_template_for_resource_ids() -> None:
+    with TestClient(_app(_settings(rate_limit_burst=1))) as client:
+        assert client.get("/v1/agents/chat/threads/t1").status_code == 200
+        assert client.get("/v1/agents/chat/threads/t2").status_code == 429
+
+
+def test_rate_limit_uses_auth_backend_identity() -> None:
+    class _FixedAuth:
+        async def authenticate(self, request: Any, settings: Any) -> str:
+            return "alice"
+
+    with TestClient(_app(_settings(rate_limit_burst=1), auth_backend=_FixedAuth())) as client:
+        assert client.post("/v1/agents/chat/invoke", headers={"X-User-Id": "u1"}).status_code == 200
+        assert client.post("/v1/agents/chat/invoke", headers={"X-User-Id": "u2"}).status_code == 429
+
+
+def test_rate_limit_redis_ttl_covers_full_refill() -> None:
+    class _RecordingRedis:
+        def __init__(self) -> None:
+            self.ttl_seconds = 0
+
+        async def rate_limit_allow(self, key: str, **kwargs: Any) -> bool:
+            self.ttl_seconds = int(kwargs["ttl_seconds"])
+            return True
+
+    redis = _RecordingRedis()
+    settings = _settings(rate_limit_requests_per_minute=1, rate_limit_burst=10)
+    with TestClient(_app(settings, redis)) as client:
+        assert client.post("/v1/agents/chat/invoke").status_code == 200
+    assert redis.ttl_seconds == 600
