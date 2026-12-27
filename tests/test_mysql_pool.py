@@ -94,6 +94,66 @@ async def test_create_pool_passes_explicit_connection_params(
     assert (captured["user"], captured["db"]) == ("u1", "db1")
 
 
+def test_mysql_timestamp_helpers_use_utc() -> None:
+    """会话时区固定 UTC：naive datetime 按 UTC 解释，不随本机时区漂移。"""
+    from datetime import datetime
+
+    from agent_base_memory.store.mysql_backend import MysqlMemoryStore
+
+    settings = _settings()
+    core = CoreMysqlStore(settings)
+    memory = MysqlMemoryStore(settings)
+    for store in (core, memory):
+        assert store._to_sql_ts(0.0) == datetime(1970, 1, 1, 0, 0, 0)
+        assert store._from_sql_ts(datetime(1970, 1, 1, 0, 0, 0)) == 0.0
+
+
+async def test_create_runtime_shared_pool_keeps_found_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """共享池注入 CoreMysqlStore 时必须保留 CLIENT.FOUND_ROWS。"""
+    from pymysql.constants import CLIENT
+
+    from agent_base.core import bootstrap
+    from agent_base.core.bootstrap import create_runtime
+
+    captured: dict[str, Any] = {}
+
+    async def fake_create_pool(
+        settings: Settings,
+        *,
+        component: str,
+        maxsize: int | None = None,
+        client_flag: int = 0,
+        **kwargs: Any,
+    ) -> FakeMySQLPool:
+        captured["component"] = component
+        captured["client_flag"] = client_flag
+        return FakeMySQLPool(maxsize=maxsize or 1)
+
+    async def fake_build_checkpointer(settings: Settings) -> Any:
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        return InMemorySaver()
+
+    monkeypatch.setattr("agent_base.core.storage.mysql_pool.create_pool", fake_create_pool)
+    monkeypatch.setattr(bootstrap, "build_checkpointer", fake_build_checkpointer)
+    settings = _settings(
+        llm_api_key="sk-test",
+        memory_enabled=False,
+        redis_enabled=False,
+        log_queue_enabled=False,
+        task_queue_enabled=False,
+        scheduler_enabled=False,
+    )
+    runtime = await create_runtime(settings)
+    try:
+        assert captured["component"] == "shared"
+        assert captured["client_flag"] & CLIENT.FOUND_ROWS
+    finally:
+        await runtime.close()
+
+
 async def test_close_pool_is_idempotent_and_none_safe() -> None:
     await close_pool(None)
     pool = FakeMySQLPool()

@@ -63,6 +63,27 @@ else
 end
 """
 
+# 条件删除（幂等占位释放）：只有当前值仍等于本请求的占位 token 才删除，
+# 防止过期后旧 owner 删掉新 owner 的占位。
+_COMPARE_AND_DELETE_LUA = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+else
+    return 0
+end
+"""
+
+# 条件写入（幂等完成）：只有当前值仍等于本请求的占位 token 才写入结果
+# 指针并刷新 TTL，防止旧 owner 覆盖新 owner 的状态。
+_COMPARE_AND_SET_LUA = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3])
+    return 1
+else
+    return 0
+end
+"""
+
 # 令牌桶（WP1 条目 29）：按时间连续补充令牌，原子执行避免并发超发。
 # KEYS[1]=桶键；ARGV[1]=每秒补充速率；ARGV[2]=桶容量；ARGV[3]=当前时间
 # （秒，浮点）；ARGV[4]=键 TTL（秒）。返回 1=放行，0=拒绝。
@@ -187,6 +208,27 @@ class RedisService:
             return 0
         result = await self._call("delete", self._client.delete, *(self._k(k) for k in keys))
         return int(result)
+
+    async def compare_and_delete(self, key: str, expected: str) -> bool:
+        """条件删除：当前值等于 ``expected`` 才删除（幂等占位释放）。"""
+        script = self._client.register_script(_COMPARE_AND_DELETE_LUA)
+        result = await self._call(
+            "compare_and_delete", script, keys=[self._k(key)], args=[expected]
+        )
+        return bool(result)
+
+    async def compare_and_set(
+        self, key: str, expected: str, value: str, *, ttl_seconds: int
+    ) -> bool:
+        """条件写入：当前值等于 ``expected`` 才写入新值并设置 TTL。"""
+        script = self._client.register_script(_COMPARE_AND_SET_LUA)
+        result = await self._call(
+            "compare_and_set",
+            script,
+            keys=[self._k(key)],
+            args=[expected, value, ttl_seconds],
+        )
+        return bool(result)
 
     async def delete_prefix(self, prefix: str) -> int:
         """删除匹配 ``<key_prefix><prefix>*`` 的全部键（SCAN，不用 KEYS）。"""

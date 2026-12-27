@@ -31,9 +31,14 @@ async def get_current_user(request: Request) -> str:
     0.4 起为 async 依赖（``AuthBackend.authenticate`` 是 async 协议，
     nonce 防重放可经 Redis 跨 worker 共享，ADR-012）。
     """
+    cached = getattr(request.state, "auth_user_id", None)
+    if isinstance(cached, str):
+        return cached
     rt = get_runtime(request)
     backend: AuthBackend = request.app.state.auth_backend
-    return str(await backend.authenticate(request, rt.settings))
+    user_id = str(await backend.authenticate(request, rt.settings))
+    request.state.auth_user_id = user_id
+    return user_id
 
 
 def require_memory(rt: AgentRuntime) -> MemoryServicePort:

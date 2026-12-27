@@ -18,6 +18,7 @@ def test_key_functions_match_documented_format() -> None:
     assert redis_keys.embedding_lock("abc") == "lock:emb:abc"
     assert redis_keys.rate_limit("invoke", "u1") == "rl:invoke:u1"
     assert redis_keys.idempotency("k1") == "idem:k1"
+    assert redis_keys.idempotency("k1", user_id="u1") == "idem:u1:k1"
 
 
 def test_prefixes_are_exported_for_scan_cleanup() -> None:
