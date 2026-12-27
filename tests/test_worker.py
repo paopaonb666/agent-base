@@ -526,11 +526,15 @@ async def test_worker_in_progress_backoff_delays_requeue(
 
 async def test_worker_run_once_and_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
     rt = _runtime()
-    source = FakeTaskSource([[_message(1)], [_message(2)]])
+    source = FakeTaskSource([[_message(1, message_id="m1")], [_message(2, message_id="m2")]])
     source.fetch_error = ConnectionError("connection reset")
     sleeps: list[float] = []
+    real_sleep = asyncio.sleep
 
     async def fake_sleep(seconds: float) -> None:
+        if seconds <= 0:
+            await real_sleep(0)
+            return
         sleeps.append(seconds)
 
     monkeypatch.setattr(worker_module.asyncio, "sleep", fake_sleep)
