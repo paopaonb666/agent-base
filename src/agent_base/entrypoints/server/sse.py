@@ -111,8 +111,8 @@ class RunLock:
 
     调用方只依赖 ``await release()``；``_event_stream`` 在 finally 释放，
     断连/异常路径都覆盖。分布式锁同时持有进程内门（防止 Redis 故障/恢复
-    窗口内同进程并发），续租任务在释放时取消；续租返回 False（锁已易主）
-    或异常持续超过 TTL 时置 ``lost`` 事件，通知流中止受保护图执行。
+    窗口内同进程并发），续租任务与租约看门狗在释放时取消；续租返回 False
+    （锁已易主）或租约到期未续租时置 ``lost`` 事件，通知流中止受保护图执行。
     """
 
     def __init__(
@@ -132,6 +132,7 @@ class RunLock:
         self._ttl_seconds = ttl_seconds
         self._renew_interval = renew_interval
         self._renewer: asyncio.Task[Any] | None = None
+        self._watchdog: asyncio.Task[Any] | None = None
         self._released = False
         self._acquired_at = time.monotonic()
         self._lost = asyncio.Event()
@@ -165,6 +166,24 @@ class RunLock:
         self._renewer = asyncio.create_task(
             self._renew_loop(interval), name=f"run-lock-renew:{self.thread_id}"
         )
+        self._watchdog = asyncio.create_task(
+            self._watchdog_loop(), name=f"run-lock-watch:{self.thread_id}"
+        )
+
+    async def _watchdog_loop(self) -> None:
+        """独立于续租心跳的租约到期看门狗：到点未续租立即置 lost。"""
+        while not self._released and not self._lost.is_set():
+            deadline = self._last_renewed_at + self._ttl_seconds
+            delay = deadline - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+                continue
+            if self._released or self._lost.is_set():
+                return
+            if time.monotonic() >= self._last_renewed_at + self._ttl_seconds:
+                logger.warning("run lock: 租约到期未续租，判定丢失（thread=%s）", self.thread_id)
+                self._lost.set()
+                return
 
     async def _renew_loop(self, interval: float) -> None:
         assert self._redis is not None and self._token is not None
@@ -198,11 +217,13 @@ class RunLock:
         if self._released:
             return
         self._released = True
-        if self._renewer is not None:
-            self._renewer.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._renewer
-            self._renewer = None
+        for task in (self._renewer, self._watchdog):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        self._renewer = None
+        self._watchdog = None
         if self.distributed:
             assert self._redis is not None and self._token is not None
             try:
@@ -241,6 +262,10 @@ async def acquire_run_lock(
             token = await redis.acquire_lock(
                 key, ttl_seconds=ttl_seconds, acquire_timeout_seconds=0.0
             )
+        except asyncio.CancelledError:
+            local.release()
+            _cleanup_run_lock(local)
+            raise
         except Exception as exc:
             local.release()
             _cleanup_run_lock(local)
