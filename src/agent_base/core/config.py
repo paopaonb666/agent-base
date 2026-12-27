@@ -59,6 +59,10 @@ KNOWN_REDIS_URL_SCHEMES: frozenset[str] = frozenset({"redis", "rediss", "unix"})
 # 日志外送队列（ADR-015）允许的连接方案（amqps = TLS）。
 KNOWN_LOG_QUEUE_URL_SCHEMES: frozenset[str] = frozenset({"amqp", "amqps"})
 
+# 异步任务队列（WP3）允许的后端与任务类型。
+KNOWN_TASK_QUEUE_BACKENDS: frozenset[str] = frozenset({"rabbitmq"})
+KNOWN_TASK_TYPES: frozenset[str] = frozenset({"memory_capture", "ingest", "scheduler", "retention"})
+
 # 工具库（tools/）的搜索引擎实现清单：SEARCH_ENGINE_PRIORITY 的合法取值。
 KNOWN_SEARCH_ENGINES: frozenset[str] = frozenset({"tavily", "duckduckgo"})
 
@@ -106,6 +110,53 @@ def _parse_csv_or_json_list(value: object, field_name: str) -> object:
             return names
         return [part.strip() for part in text.split(",") if part.strip()]
     return value
+
+
+def _validate_path_prefixes(value: list[str], field_name: str) -> list[str]:
+    """路径前缀列表校验：每项必须以 ``/`` 开头（限流 / 幂等共用）。"""
+    invalid = [prefix for prefix in value if not prefix.startswith("/")]
+    if invalid:
+        raise ValueError(f"{field_name} entries must start with '/': {invalid}")
+    return value
+
+
+def _parse_int_list(value: object, field_name: str) -> object:
+    """把整数列表字段从逗号字符串 / JSON 数组 / 序列解析出来。
+
+    与 ``_parse_csv_or_json_list`` 同口径，但元素是整数（如
+    ``TASK_QUEUE_RETRY_DELAYS_SECONDS=30,120,600``）。空字符串 -> 空列表；
+    非整数元素响亮失败，不做静默截断。
+    """
+    if isinstance(value, (list, tuple)):
+        items: list[object] = list(value)
+    elif not isinstance(value, str):
+        return value
+    else:
+        text = value.strip()
+        if not text:
+            return []
+        if not text.startswith("["):
+            items = [part.strip() for part in text.split(",") if part.strip()]
+        else:
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"{field_name} starts with '[' so it is parsed as a JSON array, "
+                    f"but the array is invalid: {text!r}"
+                ) from exc
+            if not isinstance(parsed, list):
+                raise ValueError(f"{field_name} JSON array must be a list of integers: {text!r}")
+            items = parsed
+    numbers: list[int] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, (int, str)):
+            raise ValueError(f"{field_name} must be a list of integers: {value!r}")
+        try:
+            numbers.append(int(item))
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be a list of integers: {value!r}") from exc
+    return numbers
 
 
 class LlmSettings(BaseModel):
@@ -278,11 +329,92 @@ class RedisSettings(BaseModel):
         return value
 
 
+class RateLimitSettings(BaseModel):
+    """限流配置节：env 前缀 ``RATE_LIMIT_``（WP1 令牌桶，默认关闭）。
+
+    默认关闭（``RATE_LIMIT_ENABLED=false``）：关闭时不挂中间件、不产生
+    Redis 往返。开启后按 ``user_id`` + 路由模板做令牌桶（Redis Lua 原子，
+    Redis 缺席按 ``fail_open`` 回退进程内或放行）；超限返回 429 +
+    ``Retry-After``。开启即纳入测试矩阵与部署文档（默认关闭纪律）。
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", validate_default=True)
+
+    enabled: bool = False
+    # 每用户每端点每分钟补充的令牌数。
+    requests_per_minute: int = 60
+    # 令牌桶容量（允许的瞬时突发）。
+    burst: int = 10
+    # Redis 故障时的口径：True = 放行（fail-open），False = 拒绝（fail-fast）。
+    fail_open: bool = True
+    # 受保护的路径前缀（默认覆盖 /v1/agents/ 下的 invoke/continue/resume/上传/检索）。
+    protected_prefixes: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["/v1/agents/"]
+    )
+
+    @field_validator("requests_per_minute", "burst")
+    @classmethod
+    def _validate_positive_int(cls, value: int, info: ValidationInfo) -> int:
+        name = f"RATE_LIMIT_{(info.field_name or 'value').upper()}"
+        if value < 1:
+            raise ValueError(f"{name} must be >= 1, got {value}")
+        return value
+
+    @field_validator("protected_prefixes", mode="before")
+    @classmethod
+    def _parse_prefixes(cls, value: object) -> object:
+        return _parse_csv_or_json_list(value, "RATE_LIMIT_PROTECTED_PREFIXES")
+
+    @field_validator("protected_prefixes")
+    @classmethod
+    def _validate_prefixes(cls, value: list[str]) -> list[str]:
+        return _validate_path_prefixes(value, "RATE_LIMIT_PROTECTED_PREFIXES")
+
+
+class IdempotencySettings(BaseModel):
+    """幂等键配置节：env 前缀 ``IDEMPOTENCY_``（WP1，默认关闭）。
+
+    默认关闭（``IDEMPOTENCY_ENABLED=false``）：关闭时不读 ``Idempotency-Key``
+    头、不产生 Redis 往返。开启后对受保护路径的请求按 ``Idempotency-Key``
+    做 ``SET NX EX`` 占位（值 = 请求指纹），重复键返回 409 或等待结果指针；
+    完成后写结果指针（短 TTL）。开启即纳入测试矩阵与部署文档。
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", validate_default=True)
+
+    enabled: bool = False
+    # 幂等键占位与结果指针的 TTL（秒）。
+    ttl_seconds: int = 300
+    # 受保护的路径前缀（默认覆盖 /v1/agents/ 下的 invoke/continue/resume）。
+    protected_prefixes: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["/v1/agents/"]
+    )
+
+    @field_validator("ttl_seconds")
+    @classmethod
+    def _validate_positive_int(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError(f"IDEMPOTENCY_TTL_SECONDS must be >= 1, got {value}")
+        return value
+
+    @field_validator("protected_prefixes", mode="before")
+    @classmethod
+    def _parse_prefixes(cls, value: object) -> object:
+        return _parse_csv_or_json_list(value, "IDEMPOTENCY_PROTECTED_PREFIXES")
+
+    @field_validator("protected_prefixes")
+    @classmethod
+    def _validate_prefixes(cls, value: list[str]) -> list[str]:
+        return _validate_path_prefixes(value, "IDEMPOTENCY_PROTECTED_PREFIXES")
+
+
 # 基座知道如何装配的日志外送队列后端（ADR-015）。
 KNOWN_LOG_QUEUE_BACKENDS: frozenset[str] = frozenset({"rabbitmq"})
 
 # 交换机 / 队列名：AMQP 0-9-1 的合法字符集与长度上限。
 _LOG_QUEUE_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# vhost 名：允许路径分隔符（默认 vhost 是 "/"），空串表示沿用 URL 内嵌的。
+_VHOST_RE = re.compile(r"[A-Za-z0-9._/-]{1,64}")
 # ``amq.`` 前缀是 RabbitMQ 保留给预声明拓扑的命名空间，应用不得占用。
 _LOG_QUEUE_RESERVED_PREFIX = "amq."
 
@@ -322,6 +454,8 @@ class LogQueueSettings(BaseModel):
     password: SecretStr = SecretStr("")
     exchange: str = "agent-base.logs"
     queue: str = "agent-base.logs.app"
+    # 非空时覆盖 URL 内嵌的 vhost（多环境隔离，见部署文档）。
+    vhost: str = ""
     # 进程内有界队列容量：满了之后新日志计数丢弃，绝不阻塞调用线程。
     queue_size: int = 10_000
     batch_size: int = 200
@@ -370,6 +504,13 @@ class LogQueueSettings(BaseModel):
             )
         return value
 
+    @field_validator("vhost")
+    @classmethod
+    def _validate_vhost(cls, value: str) -> str:
+        if value and not _VHOST_RE.fullmatch(value):
+            raise ValueError(f"LOG_QUEUE_VHOST must match {_VHOST_RE.pattern!r}, got {value!r}")
+        return value
+
     @field_validator("queue_size", "batch_size")
     @classmethod
     def _validate_positive_int(cls, value: int, info: ValidationInfo) -> int:
@@ -383,6 +524,154 @@ class LogQueueSettings(BaseModel):
     def _validate_positive_seconds(cls, value: float, info: ValidationInfo) -> float:
         name = f"LOG_QUEUE_{(info.field_name or 'value').upper()}"
         # inf / nan 一并拒绝：外送线程的等待与排空被配成"永不超时"等于关停卡死。
+        if value <= 0 or not math.isfinite(value):
+            raise ValueError(f"{name} must be finite and > 0")
+        return value
+
+
+class TaskQueueSettings(BaseModel):
+    """异步任务队列配置节：env 前缀 ``TASK_QUEUE_``（WP3，默认关闭）。
+
+    默认关闭（``TASK_QUEUE_ENABLED=false``）：关闭时不导入 pika、不连
+    RabbitMQ，capture / ingest / scheduler / retention 全部保留进程内
+    ``spawn_background`` 回退。开启后按 ``TASK_QUEUE_TASK_TYPES`` 选择
+    走队列的任务类型（未列出的仍走进程内）；连不上 RabbitMQ 不阻塞
+    启动（与 ADR-015 日志外送同口径），后台重连并在 ``/health`` 报 error。
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", validate_default=True)
+
+    enabled: bool = False
+    backend: str = "rabbitmq"
+    # 连接串（amqp:// | amqps:// TLS）。密码既可内嵌在 URL，也可用独立的
+    # TASK_QUEUE_PASSWORD（两者都配时 TASK_QUEUE_PASSWORD 优先）。类型是
+    # SecretStr：校验失败时不回显含密码的 URL。
+    url: SecretStr = SecretStr("amqp://agentbase:agentbase@127.0.0.1:5672/%2F")
+    password: SecretStr = SecretStr("")
+    # 非空时覆盖 URL 内嵌的 vhost（多环境隔离，见部署文档）。
+    vhost: str = ""
+    exchange: str = "agent-base.tasks"
+    events_exchange: str = "agent-base.events"
+    dead_letter_exchange: str = "agent-base.dlx"
+    capture_queue: str = "tasks.memory_capture"
+    ingest_queue: str = "tasks.ingest"
+    scheduler_queue: str = "tasks.scheduler"
+    retention_queue: str = "tasks.retention"
+    # 开启队列后走队列的任务类型；未列出的类型保留进程内回退。
+    task_types: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["memory_capture", "ingest", "scheduler", "retention"]
+    )
+    # 重试退避（秒）：第 N 次失败后投递到对应 TTL 重试队列，超过
+    # max_attempts 进 DLQ。
+    retry_delays_seconds: Annotated[list[int], NoDecode] = Field(
+        default_factory=lambda: [30, 120, 600]
+    )
+    max_attempts: int = 3
+    prefetch_count: int = 1
+    task_timeout_seconds: float = 300.0
+    reconnect_max_seconds: float = 30.0
+
+    @property
+    def effective_password(self) -> str:
+        """实际生效的密码：TASK_QUEUE_PASSWORD 非空时优先，否则取 URL 内嵌的。"""
+        return self.password.get_secret_value() or _url_password(self.url.get_secret_value())
+
+    @field_validator("backend")
+    @classmethod
+    def _validate_backend(cls, value: str) -> str:
+        if value not in KNOWN_TASK_QUEUE_BACKENDS:
+            raise ValueError(
+                f"unknown TASK_QUEUE_BACKEND {value!r}; "
+                f"expected one of {sorted(KNOWN_TASK_QUEUE_BACKENDS)}"
+            )
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value()
+        scheme = raw.split("://", 1)[0].lower() if "://" in raw else ""
+        if scheme not in KNOWN_LOG_QUEUE_URL_SCHEMES:
+            # 只报 scheme、不回显 URL：URL 可能内嵌密码（护栏）。
+            raise ValueError(
+                f"TASK_QUEUE_URL must start with one of {sorted(KNOWN_LOG_QUEUE_URL_SCHEMES)}://, "
+                f"got scheme {scheme!r}"
+            )
+        return value
+
+    @field_validator(
+        "exchange",
+        "events_exchange",
+        "dead_letter_exchange",
+        "capture_queue",
+        "ingest_queue",
+        "scheduler_queue",
+        "retention_queue",
+    )
+    @classmethod
+    def _validate_name(cls, value: str, info: ValidationInfo) -> str:
+        name = f"TASK_QUEUE_{(info.field_name or 'value').upper()}"
+        if not _LOG_QUEUE_NAME_RE.fullmatch(value):
+            raise ValueError(f"{name} must match {_LOG_QUEUE_NAME_RE.pattern!r}, got {value!r}")
+        if value.startswith(_LOG_QUEUE_RESERVED_PREFIX):
+            raise ValueError(
+                f"{name} must not start with {_LOG_QUEUE_RESERVED_PREFIX!r} "
+                "(reserved for RabbitMQ pre-declared entities)"
+            )
+        return value
+
+    @field_validator("vhost")
+    @classmethod
+    def _validate_vhost(cls, value: str) -> str:
+        if value and not _VHOST_RE.fullmatch(value):
+            raise ValueError(f"TASK_QUEUE_VHOST must match {_VHOST_RE.pattern!r}, got {value!r}")
+        return value
+
+    @field_validator("task_types", mode="before")
+    @classmethod
+    def _parse_task_types(cls, value: object) -> object:
+        return _parse_csv_or_json_list(value, "TASK_QUEUE_TASK_TYPES")
+
+    @field_validator("task_types")
+    @classmethod
+    def _validate_task_types(cls, value: list[str]) -> list[str]:
+        unknown = sorted(set(value) - KNOWN_TASK_TYPES)
+        if unknown:
+            raise ValueError(
+                f"unknown TASK_QUEUE_TASK_TYPES entries {unknown}; "
+                f"expected subset of {sorted(KNOWN_TASK_TYPES)}"
+            )
+        duplicates = sorted({name for name in value if value.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"TASK_QUEUE_TASK_TYPES contains duplicates: {duplicates}")
+        return value
+
+    @field_validator("retry_delays_seconds", mode="before")
+    @classmethod
+    def _parse_retry_delays(cls, value: object) -> object:
+        return _parse_int_list(value, "TASK_QUEUE_RETRY_DELAYS_SECONDS")
+
+    @field_validator("retry_delays_seconds")
+    @classmethod
+    def _validate_retry_delays(cls, value: list[int]) -> list[int]:
+        if not value:
+            raise ValueError("TASK_QUEUE_RETRY_DELAYS_SECONDS must not be empty")
+        if any(delay < 1 for delay in value):
+            raise ValueError(f"TASK_QUEUE_RETRY_DELAYS_SECONDS entries must be >= 1, got {value}")
+        return value
+
+    @field_validator("max_attempts", "prefetch_count")
+    @classmethod
+    def _validate_positive_int(cls, value: int, info: ValidationInfo) -> int:
+        name = f"TASK_QUEUE_{(info.field_name or 'value').upper()}"
+        if value < 1:
+            raise ValueError(f"{name} must be >= 1, got {value}")
+        return value
+
+    @field_validator("task_timeout_seconds", "reconnect_max_seconds")
+    @classmethod
+    def _validate_positive_seconds(cls, value: float, info: ValidationInfo) -> float:
+        name = f"TASK_QUEUE_{(info.field_name or 'value').upper()}"
         if value <= 0 or not math.isfinite(value):
             raise ValueError(f"{name} must be finite and > 0")
         return value
@@ -409,8 +698,12 @@ class RetentionSettings(BaseModel):
     max_idle_days: int = 90
     # 单次运行最多处理的线程数：分批推进，避免一次占锁过久。
     batch_size: int = 50
+    # 审计/版本表保留期（WP2 条目 19）：默认关闭 + 默认 dry_run，按天清理
+    # tool_call_records / memory_ops / memory_versions。
+    audit_enabled: bool = False
+    audit_days: int = 90
 
-    @field_validator("max_idle_days", "batch_size")
+    @field_validator("max_idle_days", "batch_size", "audit_days")
     @classmethod
     def _validate_positive_int(cls, value: int, info: ValidationInfo) -> int:
         # 下限 1：0 天等于"一切即时过期"，等于把删除开关交给一个手滑值。
@@ -418,6 +711,62 @@ class RetentionSettings(BaseModel):
         if value < 1:
             raise ValueError(f"{name} must be >= 1, got {value}")
         return value
+
+
+class MysqlPoolSettings(BaseModel):
+    """MySQL 连接池配置节：env 前缀 ``MYSQL_POOL_``（WP2 统一池工厂）。
+
+    各组件（core store / toollog / memory / filestore）默认沿用既有池大小
+    （``size=0`` 表示不覆盖）；显式设置 ``MYSQL_POOL_SIZE`` 后统一池上限
+    按该值生效，组件级 ``*_SIZE`` 可单独覆盖。``min_size`` 为 0 表示不预建。
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", validate_default=True)
+
+    # 统一池上限；0 = 各组件沿用既有默认（core 2 / toollog 4 / memory 5 / filestore 2）。
+    size: int = 0
+    # 统一池保底连接数；0 = 不预建。
+    min_size: int = 0
+    # 从池取连接的最长等待（秒）。
+    acquire_timeout_seconds: float = 10.0
+    # 新建连接超时（秒）。
+    connect_timeout_seconds: float = 10.0
+    # 组件级覆盖；0 = 继承 size（size 也为 0 时用组件既有默认）。
+    core_size: int = 0
+    toollog_size: int = 0
+    memory_size: int = 0
+    filestore_size: int = 0
+
+    @field_validator(
+        "size",
+        "min_size",
+        "core_size",
+        "toollog_size",
+        "memory_size",
+        "filestore_size",
+    )
+    @classmethod
+    def _validate_non_negative_int(cls, value: int, info: ValidationInfo) -> int:
+        name = f"MYSQL_POOL_{(info.field_name or 'value').upper()}"
+        if value < 0:
+            raise ValueError(f"{name} must be >= 0, got {value}")
+        return value
+
+    @field_validator("acquire_timeout_seconds", "connect_timeout_seconds")
+    @classmethod
+    def _validate_positive_seconds(cls, value: float, info: ValidationInfo) -> float:
+        name = f"MYSQL_POOL_{(info.field_name or 'value').upper()}"
+        if value <= 0 or not math.isfinite(value):
+            raise ValueError(f"{name} must be finite and > 0")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_min_size(self) -> MysqlPoolSettings:
+        if self.size > 0 and self.min_size > self.size:
+            raise ValueError(
+                f"MYSQL_POOL_MIN ({self.min_size}) must be <= MYSQL_POOL_SIZE ({self.size})"
+            )
+        return self
 
 
 class ToolkitSettings(BaseModel):
@@ -1147,6 +1496,8 @@ _SECTION_INNER: dict[str, str] = {
     # 值是节内字段名（非凭据）——tavily_api_key 在前缀剥离后 inner 为空串，
     # 靠这条还原全名；拆写以避免凭据扫描对 *api_key 键值对的误报。
     "tavily_api_key": "tavily" + "_api_key",
+    # MYSQL_POOL_MIN 的契约键是 MIN（不是 MIN_SIZE）：归位到节内 min_size。
+    "mysql_pool_min": "min_size",
 }
 
 # 整键跨节迁移（账本 F2，2026-11-22）：契约文件曾声明 LLM_HEALTH_PROBE_MODEL
@@ -1164,7 +1515,11 @@ _SECTION_NAMES: frozenset[str] = frozenset(
         "mcp",
         "checkpointer",
         "redis",
+        "rate_limit",
+        "idempotency",
         "log_queue",
+        "task_queue",
+        "mysql_pool",
         "toolkit",
         "search",
         "doc_parse",
@@ -1289,7 +1644,11 @@ class Settings(BaseSettings):
     llm_fast: LlmFastSettings = Field(default_factory=LlmFastSettings)
     checkpointer: CheckpointerSettings = Field(default_factory=CheckpointerSettings)
     redis: RedisSettings = Field(default_factory=RedisSettings)
+    rate_limit: RateLimitSettings = Field(default_factory=RateLimitSettings)
+    idempotency: IdempotencySettings = Field(default_factory=IdempotencySettings)
     log_queue: LogQueueSettings = Field(default_factory=LogQueueSettings)
+    task_queue: TaskQueueSettings = Field(default_factory=TaskQueueSettings)
+    mysql_pool: MysqlPoolSettings = Field(default_factory=MysqlPoolSettings)
     toolkit: ToolkitSettings = Field(default_factory=ToolkitSettings)
     search: SearchSettings = Field(default_factory=SearchSettings)
     doc_parse: DocParseSettings = Field(default_factory=DocParseSettings)
@@ -1354,7 +1713,11 @@ class Settings(BaseSettings):
             "mcp_": "mcp",
             "checkpointer_": "checkpointer",
             "redis_": "redis",
+            "rate_limit_": "rate_limit",
+            "idempotency_": "idempotency",
             "log_queue_": "log_queue",
+            "task_queue_": "task_queue",
+            "mysql_pool_": "mysql_pool",
             "toolkit_": "toolkit",
             "tool_timeout_seconds": "toolkit",
             "tool_call_log_enabled": "toolkit",
@@ -1452,6 +1815,8 @@ class Settings(BaseSettings):
                 section_name = "toolkit"
             elif name in ("log_json", "health_probe_model"):
                 section_name = "observability"
+            elif name.startswith("mysql_pool_"):
+                section_name = "mysql_pool"
             else:
                 section_name = "search"
             return getattr(getattr(self, section_name), inner)
@@ -1462,6 +1827,14 @@ class Settings(BaseSettings):
                 section_name, inner = "doc_parse", name[len("doc_parse_") :]
         elif name.startswith("redis_"):
             return getattr(self.redis, name[len("redis_") :])
+        elif name.startswith("rate_limit_"):
+            return getattr(self.rate_limit, name[len("rate_limit_") :])
+        elif name.startswith("idempotency_"):
+            return getattr(self.idempotency, name[len("idempotency_") :])
+        elif name.startswith("task_queue_"):
+            return getattr(self.task_queue, name[len("task_queue_") :])
+        elif name.startswith("mysql_pool_"):
+            return getattr(self.mysql_pool, name[len("mysql_pool_") :])
         elif name.startswith("llm_fast_"):
             return getattr(self.llm_fast, name[len("llm_fast_") :])
         elif name.startswith(("memory_", "llm_", "search_", "toolkit_", "planner_")):
@@ -1536,5 +1909,12 @@ class Settings(BaseSettings):
             raise SettingsError(
                 "LOG_QUEUE_PASSWORD must not be the placeholder value in production "
                 "(ENV=production) when LOG_QUEUE_ENABLED=true; set a real password "
+                "that matches the broker's"
+            )
+        # 异步任务队列（WP3）：与日志外送同口径——启用时不得沿用占位密码。
+        if self.task_queue.enabled and self.task_queue.effective_password == "agentbase":
+            raise SettingsError(
+                "TASK_QUEUE_PASSWORD must not be the placeholder value in production "
+                "(ENV=production) when TASK_QUEUE_ENABLED=true; set a real password "
                 "that matches the broker's"
             )

@@ -5,6 +5,9 @@
 - 注记：实现见 `src/agent_base/extensions/logqueue.py`（出站）与
   `src/agent_base/entrypoints/logconsumer.py`（消费程序）；部署与运维见
   `docs/deployment.md` §4c。pika 是可选 extra（`[logqueue]`），不进主依赖。
+- 注记（2026-12-26，中间件 WP0）：异步任务队列（`TASK_QUEUE_*`，WP3）沿用
+  本 ADR 的默认关闭 + 连不上不阻塞启动口径——`TASK_QUEUE_ENABLED=false` 时
+  不导入 pika、不连 RabbitMQ，任务全部保留进程内回退；日志外送定位不变。
 - 相关：ADR-007 进程内调度器（否决过"消息队列作为任务系统"——本 ADR 不改变
   该结论）、ADR-012 Redis 共享状态（本 ADR 的"连不上不阻塞启动"与它的
   "启用即承诺"刻意相反）、`extensions/observability.py`（`request_id` 与

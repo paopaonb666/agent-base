@@ -8,6 +8,9 @@
   内联等待 `PUBLISH`——每流一个有界镜像队列 + 单消费者协程按事件发出顺序
   逐条发布（队列满丢弃并计数、发布异常只记 warning，主流不被 Redis 往返
   阻塞）；Pub/Sub at-most-once / best-effort 语义不变。
+- 注记（2026-12-26，中间件 WP0）：新增的 Redis 协调能力（限流 `RATE_LIMIT_*`）
+  遵守默认关闭纪律——`RATE_LIMIT_ENABLED=false` 时不挂中间件、不产生 Redis
+  往返；开启即纳入测试矩阵与部署文档（见 `CONTRIBUTING.md`）。
 - 相关：ADR-007 进程内调度器（否决过消息队列——本 ADR 回应其边界）、
   `docs/deployment.md` §4（单进程口径表与部署要点，本 ADR 兑现其中
   nonce 防重放与 SSE 镜像两项）、ADR-004 记忆精排（memory 包依赖收敛的
