@@ -132,15 +132,17 @@ class MemoryToolCallRecorder:
 class MySqlToolCallRecorder:
     """MySQL 审计表：写请求桥接到装配时的事件循环异步执行（aiomysql）。"""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, pool: Any = None) -> None:
         self._settings = settings
         self._loop = asyncio.get_running_loop()
         self._table_ready = False
         # 持有 task 引用防止被事件循环 GC（asyncio 官方约定）。
         self._tasks: set[asyncio.Task[None]] = set()
         # 小连接池（审查 P2-8）：此前每条记录一次 TCP+认证握手（高频
-        # 工具调用下纯浪费）；池化后写路径与 list_* 复用连接。池懒建。
-        self._pool_handle: Any = None
+        # 工具调用下纯浪费）；池化后写路径与 list_* 复用连接。池懒建；
+        # 可注入共享池（WP2 条目 1），未注入时经统一池工厂自建。
+        self._pool_handle: Any = pool
+        self._owns_pool = pool is None
 
     def record(self, record: ToolCallRecord) -> None:
         try:
@@ -155,23 +157,21 @@ class MySqlToolCallRecorder:
         task.add_done_callback(self._tasks.discard)
 
     async def _acquire_conn(self) -> Any:
-        """从小连接池取连接（懒建；审查 P2-8）。"""
+        """从小连接池取连接（懒建；审查 P2-8；WP2 统一池工厂）。"""
         if self._pool_handle is None:
-            import aiomysql  # type: ignore[import-untyped]
+            from agent_base.core.storage.mysql_pool import create_pool
 
-            s = self._settings
-            self._pool_handle = await aiomysql.create_pool(
-                host=s.checkpointer_mysql_host,
-                port=s.checkpointer_mysql_port,
-                user=s.checkpointer_mysql_user,
-                password=s.checkpointer_mysql_password.get_secret_value(),
-                db=s.checkpointer_mysql_database,
-                autocommit=True,
-                minsize=1,
-                maxsize=4,
-                pool_recycle=3600,
-            )
+            self._pool_handle = await create_pool(self._settings, component="toollog")
+            self._owns_pool = True
         return await self._pool_handle.acquire()
+
+    async def aclose(self) -> None:
+        """关闭自建池（注入的共享池由运行时统一关闭）。"""
+        if self._pool_handle is not None and self._owns_pool:
+            from agent_base.core.storage.mysql_pool import close_pool
+
+            await close_pool(self._pool_handle)
+            self._pool_handle = None
 
     async def _write(self, record: ToolCallRecord) -> None:
         conn = None
@@ -260,7 +260,7 @@ class MySqlToolCallRecorder:
             self._pool_handle.release(conn)
 
 
-def build_tool_call_recorder(settings: Settings) -> ToolCallRecorder | None:
+def build_tool_call_recorder(settings: Settings, *, pool: Any = None) -> ToolCallRecorder | None:
     """按 settings 装配审计记录器；总开关关闭或后端未知时返回 None。"""
     if not settings.toolkit.call_log_enabled:
         return None
@@ -268,7 +268,7 @@ def build_tool_call_recorder(settings: Settings) -> ToolCallRecorder | None:
     if backend == "memory":
         return MemoryToolCallRecorder()
     if backend == "mysql":
-        return MySqlToolCallRecorder(settings)
+        return MySqlToolCallRecorder(settings, pool=pool)
     logger.warning("toollog: unknown checkpointer backend %r; tool call audit disabled", backend)
     return None
 

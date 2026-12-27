@@ -85,11 +85,13 @@ async def build_memory_plugin(
     llm: BaseChatModel | None,
     fast_llm: ChatInvokerPort | None,
     redis: RedisService | None = None,
+    mysql_pool: Any = None,
 ) -> MemoryPlugin | None:
     """装配记忆服务；未启用返回 None，启用但实现缺失抛错。
 
     ``redis``（ADR-012）：按实现的签名选择性透传——0.2+ 的记忆包接受
     它并外置捕获锁/注入快照；0.1 老实现（三参签名）按原样调用。
+    ``mysql_pool``（WP2 条目 1）：按签名选择性透传共享 MySQL 连接池。
     """
     if not settings.memory.enabled:
         return None
@@ -99,11 +101,13 @@ async def build_memory_plugin(
     builder = entry.load()
     kwargs: dict[str, Any] = {"settings": settings, "llm": llm, "fast_llm": fast_llm}
     try:
-        accepts_redis = "redis" in inspect.signature(builder).parameters
+        params: Any = inspect.signature(builder).parameters
     except (TypeError, ValueError):  # pragma: no cover - 非函数式 builder 防御
-        accepts_redis = False
-    if accepts_redis:
+        params = {}
+    if "redis" in params:
         kwargs["redis"] = redis
+    if "mysql_pool" in params:
+        kwargs["mysql_pool"] = mysql_pool
     plugin = await builder(**kwargs)
     if plugin is None or not isinstance(plugin, MemoryPlugin):
         raise MemoryPluginError(

@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agent_base_memory.store.memory_backend import MemoryMemoryStore
 from agent_base_memory.store.models import (
@@ -45,13 +45,13 @@ if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
 logger = logging.getLogger(__name__)
 
 
-async def build_memory_store(settings: Settings) -> MemoryStore | None:
-    """按 settings 装配记忆存储（跟随 checkpointer 后端）。"""
+async def build_memory_store(settings: Settings, *, pool: Any = None) -> MemoryStore | None:
+    """按 settings 装配记忆存储（跟随 checkpointer 后端；可注入共享池）。"""
     backend = settings.checkpointer.backend
     if backend == "memory":
         return MemoryMemoryStore()
     if backend == "mysql":
-        return MysqlMemoryStore(settings)
+        return MysqlMemoryStore(settings, pool=pool)
     logger.warning("memory: unknown checkpointer backend %r; memory store disabled", backend)
     return None
 

@@ -41,6 +41,7 @@ from agent_base.entrypoints.server.serializers import IMAGE_STORED_FORMATS, _ser
 from agent_base.entrypoints.server.sse import (
     _SSE_HEADERS,
     SSE_QUEUE_MAXSIZE,
+    RunLockUnavailable,
     _build_capture_hook,
     _event_stream,
     _heartbeat,
@@ -52,6 +53,18 @@ from agent_base.extensions.filestore import UploadedFileInfo
 from agent_base.extensions.observability import new_request_id
 
 router = APIRouter(prefix="/v1/agents", tags=["agents"])
+
+
+async def _claim_run_lock(rt: Any, full_thread_id: str) -> Any:
+    """认领线程运行权：忙 409；Redis 运行锁不可用 503（不静默降级）。"""
+    try:
+        lock = await acquire_run_lock(full_thread_id, redis=rt.redis)
+    except RunLockUnavailable as exc:
+        raise HTTPException(status_code=503, detail="运行锁服务不可用，请稍后重试") from exc
+    if lock is None:
+        raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
+    return lock
+
 
 # 线程列表端点的扫描/数量上限（旧版回退路径仍用）：alist 按 checkpoint
 # 粒度迭代（一个线程有多轮 checkpoint），无上限会在大库上退化成全表遍历。
@@ -192,9 +205,7 @@ async def resume_thread(
     )
     # 同线程运行互斥（修订）：恢复流与前一个在途流互斥。决策校验不落
     # 写、放在认领之前——认领点与流启动之间无 await，败方拿到干净的 409。
-    run_lock = await acquire_run_lock(full_thread_id)
-    if run_lock is None:
-        raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
+    run_lock = await _claim_run_lock(rt, full_thread_id)
     return StreamingResponse(
         _event_stream(
             graph,
@@ -286,9 +297,7 @@ async def continue_thread(
     )
     # 同线程运行互斥（修订）：续跑流与在途流互斥（快照校验不落写，
     # 放在认领之前；认领点与流启动之间无 await）。
-    run_lock = await acquire_run_lock(full_thread_id)
-    if run_lock is None:
-        raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
+    run_lock = await _claim_run_lock(rt, full_thread_id)
     return StreamingResponse(
         _event_stream(graph, None, config, thread_id, on_complete, bus=rt.redis, run_lock=run_lock),
         media_type="text/event-stream",
@@ -566,9 +575,7 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
     # 会交错写同一 checkpointer 线程（事件混流、checkpoint 互相覆盖）。
     # 认领点在一切可抛校验之后（此前的 400/503 不会泄露锁）；锁由
     # _event_stream 在流终结时释放，中途异常在下方 except 释放后重抛。
-    run_lock = await acquire_run_lock(full_thread_id)
-    if run_lock is None:
-        raise HTTPException(status_code=409, detail="该线程已有任务在运行中，请等待完成后再试")
+    run_lock = await _claim_run_lock(rt, full_thread_id)
     try:
         # 审批互斥（账本 C3）：pending interrupt 在席时普通 invoke 不得开新轮
         # ——物化会覆盖丢弃审批、state 留下悬空 ai(tool_calls)（该分支此后
@@ -710,7 +717,7 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
         if attachment_message is not None:
             messages_input.insert(-1, attachment_message)
     except BaseException:
-        run_lock.release()
+        await run_lock.release()
         raise
     # 会话索引写入已前移为原子认领（见上方：claim 在树写临界区之前一次
     # 性完成插入或刷新——树分支的 get→upsert 两步形态在此不再保留，退回

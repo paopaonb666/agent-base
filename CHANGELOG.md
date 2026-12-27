@@ -36,6 +36,27 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
   补充注记；新增回归锁 `tests/test_config_middleware.py` 与
   `tests/test_middleware_fakes.py`。
 
+### Changed（中间件 P0：run lock 分布式化与 MySQL 连接池统一）
+
+- **run lock 分布式化 + 续租（条目 27/28）**：`acquire_run_lock` 在 Redis
+  在场时改用 `lock:run:{thread_id}` 非阻塞 `SET NX PX` + token + Lua 安全
+  释放，后台任务按 TTL/3 续租（锁易主或释放时停止）；Redis 缺席或故障回退
+  进程内锁，单进程语义不变。新增 `core/redis_keys.py` 统一键命名。
+- **统一 MySQL 连接池工厂（条目 1/3/21）**：新增
+  `core/storage/mysql_pool.py`（`create_pool` / `close_pool` /
+  `resolve_pool_size` / `resolve_shared_pool_size`），显式 `utf8mb4`、
+  `SET time_zone = '+00:00'`、`connect_timeout` 与 `pool_recycle`；池大小
+  按组件覆盖 > `MYSQL_POOL_SIZE` > 既有默认解析。`create_runtime` 在 mysql
+  后端下建共享池注入 core store / filestore / toollog / memory 插件
+  （`AgentRuntime.mysql_pool`，失败回退各组件自建池）。
+- **filestore 池化（条目 2）**：`MysqlUploadedFileStore` 从每次操作
+  `aiomysql.connect` 改为从连接池取连接并归还；本机 bench（MySQL 5.7.44 /
+  `--schema runtime`）POST /files p50 7.37 → 4.43 ms、GET raw 3.27 → 0.73 ms、
+  DELETE file 11.22 → 6.56 ms；invoke 同机 A/B 无稳定回归。
+- 新增回归测试 `tests/test_run_lock.py`、`tests/test_mysql_pool.py`，更新
+  `tests/test_filestore.py` 与 `tests/test_miner_continue_endpoint.py`；bench
+  结果 `experiments/api_bench/results-p0-after{,2,3}.{json,md}`。
+
 ### Changed（perf：嵌入查询缓存）
 
 - 记忆包 `CachedEmbedding`（0.2.1）：查询侧的单条 embedding 调用（召回 /
