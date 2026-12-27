@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -398,6 +399,11 @@ class MemoryPipeline:
         """
         candidate_blocks: list[str] = []
         existing_blocks: list[str] = []
+        # WP3 条目 96：候选查询向量一次批量 embed，再逐条用向量检索；
+        # 后续 ADD 去重复核复用同一向量，整轮 consolidate 只 embed 一次。
+        embeddings = await self._service.embed_queries(
+            [candidate.content for candidate in candidates]
+        )
         for index, candidate in enumerate(candidates):
             similar = await self._service.search(
                 user_id=user_id,
@@ -405,6 +411,8 @@ class MemoryPipeline:
                 query=candidate.content,
                 top_k=3,
                 use_rerank=False,  # 整合是高频后台路径，旁路精排保延迟（ADR-004）
+                query_embedding=embeddings[index],
+                embed_query=False,
             )
             payload = json.dumps(
                 {"content": candidate.content, "kind": candidate.kind}, ensure_ascii=False
@@ -470,6 +478,8 @@ class MemoryPipeline:
                     query=candidate.content,
                     top_k=1,
                     use_rerank=False,
+                    query_embedding=embeddings[index],
+                    embed_query=False,
                 )
                 if similar and similar[0].score >= self._settings.memory.recall_min_score:
                     decision = {"op": "NONE"}
@@ -762,11 +772,11 @@ class MemoryPipeline:
         # 1) 抽取 + 批量整合（合并计为一次 extract 审计 + 一次 consolidate
         # 审计——目录 #74：候选裁决合并为单次 LLM 调用，解析失败自动回退
         # 逐候选路径）。
+        accepted: list[str] = []
         if force or self._settings.memory.capture_enabled:
             extracted = await _run("extract", self.extract_candidates(transcript))
             if extracted:
                 detail["candidates"] = len(extracted)
-                accepted: list[str] = []
                 results = await _run(
                     "consolidate",
                     self.consolidate_batch(
@@ -779,17 +789,16 @@ class MemoryPipeline:
                     detail["ops"][candidate.content[:50]] = op
                     if op in ("ADD", "UPDATE"):
                         accepted.append(candidate.content)
-                # 2) 画像合并（用被接受的记忆作为事实源）。
-                if self._settings.memory.profile_enabled and accepted:
-                    updated = await _run("profile", self.merge_profile(user_id, accepted))
-                    detail["profile_updated"] = bool(updated)
 
-        # 3) 滚动摘要（独立于抽取：即使本轮不抽取，长会话也需要摘要）。
-        if (
-            self._settings.memory.summary_enabled
-            and human_count >= self._settings.memory.summary_trigger_messages
-        ):
-            summary_updated = await _run(
+        # 2) 画像合并与 3) 滚动摘要互不依赖（WP3 条目 95）：并行执行，
+        # 各自失败隔离（_run 捕获异常并记审计），审计顺序在落库前恢复。
+        profile_coro = (
+            _run("profile", self.merge_profile(user_id, accepted))
+            if self._settings.memory.profile_enabled and accepted
+            else None
+        )
+        summary_coro = (
+            _run(
                 "summary",
                 self.update_summary(
                     user_id,
@@ -802,7 +811,20 @@ class MemoryPipeline:
                     messages=messages,
                 ),
             )
-            detail["summary_updated"] = bool(summary_updated)
+            if self._settings.memory.summary_enabled
+            and human_count >= self._settings.memory.summary_trigger_messages
+            else None
+        )
+        if profile_coro is not None and summary_coro is not None:
+            profile_result, summary_result = await asyncio.gather(profile_coro, summary_coro)
+            detail["profile_updated"] = bool(profile_result)
+            detail["summary_updated"] = bool(summary_result)
+        elif profile_coro is not None:
+            detail["profile_updated"] = bool(await profile_coro)
+        elif summary_coro is not None:
+            detail["summary_updated"] = bool(await summary_coro)
+        op_order = {"extract": 0, "consolidate": 1, "profile": 2, "summary": 3}
+        pending_ops.sort(key=lambda entry: op_order.get(str(entry.get("op")), 99))
         await self._service.record_ops(pending_ops)
         return detail
 

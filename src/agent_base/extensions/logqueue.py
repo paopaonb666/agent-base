@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import queue
@@ -241,6 +242,7 @@ class LogQueueForwarder:
         # 连接标志与重试批只有后台线程（或测试直接调 _run_once）触碰。
         self._connected = False
         self._retry: list[str] = []
+        self._ready_depth: int | None = None
         self.handler = LogQueueHandler(self)
         self._thread: threading.Thread | None = None
         if start_thread:
@@ -281,15 +283,38 @@ class LogQueueForwarder:
         with self._lock:
             return "ok" if self._healthy else "error"
 
-    def render_metrics(self) -> str:
-        """Prometheus 文本（不带 label，风格同 extensions/metrics.py）。"""
+    async def refresh_depth(self) -> None:
+        """在线程中采集队列深度并缓存，供 /metrics 渲染时零阻塞读取。"""
+        depth_fn = getattr(self._publisher, "queue_depth", None)
+        if depth_fn is None or self.health() != "ok":
+            return
+        try:
+            depth = await asyncio.to_thread(depth_fn)
+        except Exception:
+            return
+        self._ready_depth = int(depth)
+
+    def render_metrics(self, *, include_depth: bool = True) -> str:
+        """Prometheus 文本（不带 label，风格同 extensions/metrics.py）。
+
+        ``include_depth=False`` 时只渲染缓存深度（/metrics 先 await
+        ``refresh_depth()`` 在线程中采集）；默认保留同步采集以兼容直接调用。
+        """
         stats = self.stats()
-        return (
+        body = (
             f"log_queue_published_total {stats.published}\n"
             f"log_queue_dropped_total {stats.dropped}\n"
             f"log_queue_publish_failures_total {stats.failures}\n"
             f"log_queue_pending {stats.pending}\n"
         )
+        if include_depth:
+            depth_fn = getattr(self._publisher, "queue_depth", None)
+            if depth_fn is not None and self.health() == "ok":
+                with contextlib.suppress(Exception):
+                    body += f"log_queue_ready {int(depth_fn())}\n"
+        elif self._ready_depth is not None:
+            body += f"log_queue_ready {self._ready_depth}\n"
+        return body
 
     # -- 生命周期 ------------------------------------------------------------
 
@@ -542,11 +567,23 @@ class RabbitMqPublisher:
             raise LogQueueError("log-queue: publisher is not connected")
         pika = self._pika
         for line in messages:
+            headers: dict[str, str] = {}
+            with contextlib.suppress(ValueError, TypeError):
+                payload = json.loads(line)
+                if isinstance(payload, dict):
+                    rid = payload.get("request_id")
+                    if isinstance(rid, str) and rid and rid != "-":
+                        headers["request_id"] = rid
+                    trace = payload.get("trace_id")
+                    if isinstance(trace, str) and trace:
+                        headers["trace_id"] = trace
             properties = pika.BasicProperties(
                 delivery_mode=2,  # 持久化
                 content_type="application/json",
                 app_id="agent-base",
                 message_id=uuid.uuid4().hex,
+                timestamp=int(time.time()),
+                headers=headers or None,
             )
             channel.basic_publish(self._settings.exchange, ROUTING_KEY, line, properties=properties)
             try:
@@ -566,6 +603,15 @@ class RabbitMqPublisher:
         """
         if self._conn is None or not self._conn.is_open:
             raise ConnectionError("log-queue: connection to broker is closed")
+
+    def queue_depth(self) -> int:
+        """查询日志队列 Ready 数（passive declare；WP3 条目 74）。"""
+        channel = self._channel
+        if channel is None:
+            raise LogQueueError("log-queue: publisher is not connected")
+        frame = channel.queue_declare(self._settings.queue, passive=True, timeout=1.0)
+        method = getattr(frame, "method", frame)
+        return int(getattr(method, "message_count", 0) or 0)
 
     def close(self) -> None:
         """关闭信道和连接；幂等，不抛。"""

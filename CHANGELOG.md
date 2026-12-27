@@ -117,6 +117,48 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
 - 新增测试 `tests/test_middleware_wp2.py`；bench 结果
   `experiments/api_bench/results-wp2-after.{json,md}`。
 
+### Changed（中间件 WP3：RabbitMQ 任务队列与事件总线）
+
+- **定位升级（条目 49/50/69/70）**：新增 ADR-017，RabbitMQ 从"仅日志外送"
+  升级为任务 + 领域事件总线（修订 ADR-007：触发仍在进程内，执行可队列化；
+  ADR-015 日志外送保留）；新增 `extensions/amqp.py` 公共连接/拓扑原语与
+  `extensions/taskqueue.py`（`TaskQueuePublisher` / `RabbitMqTaskSource` /
+  `TaskQueuePublisher` 指标与健康）；拓扑含 `agent-base.tasks`（direct）、
+  `agent-base.events`（topic）、`agent-base.dlx`、四个任务队列、`dlq.*` 与
+  `retry.<task_type>.<delay>s`（TTL + DLX 回主交换机）。
+- **任务队列化（条目 51–54/66/72/130）**：`TASK_QUEUE_ENABLED=false` 默认
+  关闭；开启后 capture（`sse.py`）、ingest 与孤儿清理（`routes/files.py`）、
+  scheduler/retention（`extensions/scheduler.py`）按 `TASK_QUEUE_TASK_TYPES`
+  发任务消息，payload 只带引用并经 `sanitize_task_payload` 脱敏/截断（上限
+  16 KB）；入队失败回退进程内 `spawn_background`。
+- **worker 进程（条目 59–63/124）**：新增 `agent-base-worker`
+  （`entrypoints/worker.py`）：`TASK_HANDLERS` 注册表、`--once`/`--queues`、
+  `task_idempotency` 消费幂等、单任务超时、TTL 重试/死信、断线重连、优雅
+  停机；`pyproject.toml` 增加脚本入口，`docker-compose.yml` 增加 `worker`
+  服务（`profiles: ["worker"]`）与 app/worker 的 `TASK_QUEUE_URL` 容器地址。
+- **消息属性与日志外送（条目 57/58/73/74）**：任务/事件消息统一
+  `delivery_mode=2` / `content_type=application/json` / `message_id` /
+  `timestamp` / `headers`；日志外送补 `timestamp` 与 `headers`
+  （`request_id`/`trace_id`）；`JsonlSink` 支持 `LOG_QUEUE_RETENTION_DAYS`
+  保留清理；`LogConsumer` 写盘失败达到 `--max-write-failures`（默认 5）后
+  ack 丢弃并告警；`/metrics` 增加 `log_queue_ready{queue}`。
+- **可观测（条目 64/74）**：`/health` 增加 `components["rabbitmq"]`（1 秒
+  超时 ping）；`/metrics` 增加 `rabbitmq_queue_ready{queue}` /
+  `rabbitmq_queue_consumers{queue}`（任务队列 + DLQ）。
+- **记忆管线（条目 95/96/101）**：`capture_turn` 的画像合并与滚动摘要并行
+  执行（失败隔离、审计顺序恢复）；`consolidate_batch` 批量 embed 一次并复用
+  向量（`MemoryService.embed_queries` / `search_many` / `search` 新增
+  `query_embedding` 与 `embed_query` 参数）；审计批量写已在 WP2 落地。
+- **文档与运维（条目 65/71/76/123）**：`docs/deployment.md` 新增 §4g（任务
+  队列/worker/积压告警/vhost 隔离/集群 HA/日志保留）；ADR-007/015 补修订
+  注记；`.env.example` 补 `LOG_QUEUE_RETENTION_DAYS`。
+- 新增测试 `tests/test_taskqueue.py`、`tests/test_worker.py`，扩展
+  `tests/test_logconsumer.py` 与 `tests/test_memory_pipeline.py`；bench 结果
+  `experiments/api_bench/results-wp3-after.{json,md}`。
+- 延后条目（已在本地审计文档说明）：67（优先级队列）、68（DLQ 重放 API）、
+  102（画像合并进 consolidate LLM）、103（episodic 过期归档定时任务）、
+  104（记忆去重定期任务）、108（摘要阈值调参，需真实对话数据）。
+
 ### Changed（perf：嵌入查询缓存）
 
 - 记忆包 `CachedEmbedding`（0.2.1）：查询侧的单条 embedding 调用（召回 /

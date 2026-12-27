@@ -2,6 +2,11 @@
 
 - 状态：已采纳（0.3.x）
 - 日期：2026-11-01
+- 注记（2026-12-26，中间件 WP3 / ADR-017）：调度**触发**仍在进程内（定时
+  循环不变）；`TASK_QUEUE_ENABLED=true` 时 `Scheduler._execute` 可把任务
+  执行发布到 RabbitMQ（`tasks.scheduler` / `tasks.retention`），由独立
+  worker 消费并保留 Redis 全局锁去重；入队失败回退进程内执行。原"否决
+  消息队列作为任务系统"的结论修订为"触发在进程内，执行可队列化"。
 - 相关：ADR-002 模块契约、`docs/agent-dev/agent-dev-knowledge.md` §Loop 3 事件驱动循环、
   `docs/agent-dev/integration-review.md` §3.4、`entrypoints/server/background.py`、
   `scripts/memory_nightly_capture.py`

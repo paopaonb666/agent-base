@@ -97,6 +97,9 @@ services:
       # 日志外送队列容器间地址（ADR-015）：覆盖 .env 里指向 127.0.0.1 的开发
       # 地址。密码含特殊字符时需在 URL 里做百分号编码，或改用 LOG_QUEUE_PASSWORD。
       LOG_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
+      # 异步任务队列容器间地址（ADR-017，WP3）：与日志外送共用 RabbitMQ，
+      # 但使用独立交换机/队列；TASK_QUEUE_ENABLED 仍由 .env 控制（默认 false）。
+      TASK_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
     ports:
       - "${APP_PORT:-8000}:8000"
     volumes:
@@ -114,6 +117,43 @@ services:
       - sh
       - -c
       - python -m alembic upgrade head && python -m alembic -c memory-alembic/alembic.ini upgrade head && exec python -m uvicorn agent_base.entrypoints.server:app --host 0.0.0.0 --port 8000
+    restart: unless-stopped
+
+  worker:
+    # 异步任务队列 worker（ADR-017，WP3 条目 124）：与 app 同镜像，消费
+    # tasks.* 队列。默认不随 `docker compose up` 启动（任务队列默认关闭，
+    # worker 在 TASK_QUEUE_ENABLED=false 时会直接退出）；启用方式：
+    #   .env 设 TASK_QUEUE_ENABLED=true
+    #   docker compose --profile worker up -d --build
+    profiles: ["worker"]
+    build:
+      context: .
+    image: agent-base:local
+    env_file:
+      - .env
+    environment:
+      CHECKPOINTER_BACKEND: mysql
+      CHECKPOINTER_MYSQL_HOST: mysql
+      CHECKPOINTER_MYSQL_PORT: "3306"
+      CHECKPOINTER_MYSQL_DATABASE: ${MYSQL_DATABASE:-agent_base}
+      CHECKPOINTER_MYSQL_USER: ${MYSQL_USER:-agent}
+      CHECKPOINTER_MYSQL_PASSWORD: ${MYSQL_PASSWORD:-agent}
+      REDIS_URL: redis://redis:6379/0
+      LOG_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
+      TASK_QUEUE_ENABLED: "true"
+      TASK_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      logqueue:
+        condition: service_healthy
+    command: ["agent-base-worker"]
+    # 镜像默认 HEALTHCHECK 探 HTTP :8000/health；worker 不起 HTTP 服务，
+    # 继承该检查会永远 unhealthy，显式禁用。
+    healthcheck:
+      disable: true
     restart: unless-stopped
 
 volumes:

@@ -83,6 +83,9 @@ class AgentRuntime:
     # 日志外送队列（ADR-015）：None 表示未启用（LOG_QUEUE_ENABLED=false，
     # 不导入 pika、不起线程）。它是进程级资源，不随快档视图复制。
     log_queue: LogQueueForwarder | None = None
+    # 任务队列/事件总线发布端（ADR-017，WP3）：None 表示未启用
+    # （TASK_QUEUE_ENABLED=false，不导入 pika）；启用后懒连接、失败回退。
+    task_queue: Any = None
     # 韧性层（ADR-009）：黑名单/重试/结构化参数反馈；始终装配（保守
     # 默认），各开关在 ToolkitSettings 韧性节。
     tool_resilience: ToolResilience | None = None
@@ -134,6 +137,7 @@ class AgentRuntime:
             tool_recorder=self.tool_recorder,
             file_store=self.file_store,
             redis=self.redis,
+            task_queue=self.task_queue,
             memory=self.memory,
             thread_index=self.thread_index,
             plan_store=self.plan_store,
@@ -216,6 +220,8 @@ class AgentRuntime:
         # 日志外送队列放最后关：其他组件关闭时打的日志仍能被外送。
         if self.log_queue is not None:
             await self.log_queue.aclose()
+        if self.task_queue is not None and hasattr(self.task_queue, "close"):
+            await self.task_queue.close()
 
 
 async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
@@ -262,6 +268,11 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
     from agent_base.extensions.logqueue import build_log_queue
 
     log_queue = build_log_queue(resolved.log_queue)
+    # 任务队列/事件总线（ADR-017，WP3）：默认关闭即 None（不导入 pika）；
+    # 启用后懒连接，发布失败由调用方回退进程内执行。
+    from agent_base.extensions.taskqueue import build_task_queue
+
+    task_queue = build_task_queue(resolved.task_queue)
     # 基座自有存储（S1/M10）：线程索引与计划快照的数据面由基座自己拥有，
     # 不随 MEMORY_ENABLED 关闭，也不依赖记忆包是否安装。装配失败只降级
     # （这两张表是体验增强面，不阻塞服务启动）。
@@ -350,6 +361,7 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
         file_store=file_store,
         redis=redis_service,
         log_queue=log_queue,
+        task_queue=task_queue,
         memory=memory_service,
         thread_index=core_store,
         plan_store=core_store,

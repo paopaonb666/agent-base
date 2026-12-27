@@ -335,6 +335,47 @@ class MemoryService:
             exclude_profile=exclude_profile,
         )
 
+    async def embed_queries(self, queries: Sequence[str]) -> list[list[float] | None]:
+        """批量取查询向量（WP3 条目 96）：一次 ``embed`` 调用，失败逐项降级 None。"""
+        if not queries:
+            return []
+        embedder = self.embedder if not isinstance(self.embedder, NullEmbedding) else None
+        if embedder is None:
+            return [None] * len(queries)
+        try:
+            vectors = await embedder.embed([query or " " for query in queries])
+        except Exception:
+            return [None] * len(queries)
+        if not vectors or len(vectors) != len(queries):
+            return [None] * len(queries)
+        return [list(vector) if vector is not None else None for vector in vectors]
+
+    async def search_many(
+        self,
+        *,
+        user_id: str,
+        agent_id: str | None,
+        queries: Sequence[str],
+        top_k: int | None = None,
+        use_rerank: bool = True,
+    ) -> list[list[ScoredMemory]]:
+        """批量检索（WP3 条目 96）：查询向量只 embed 一次，再逐条混合检索。"""
+        if not queries:
+            return []
+        embeddings = await self.embed_queries(queries)
+        return [
+            await self.search(
+                user_id=user_id,
+                agent_id=agent_id,
+                query=query,
+                top_k=top_k,
+                use_rerank=use_rerank,
+                query_embedding=embeddings[index],
+                embed_query=False,
+            )
+            for index, query in enumerate(queries)
+        ]
+
     async def search(
         self,
         *,
@@ -343,11 +384,15 @@ class MemoryService:
         query: str,
         top_k: int | None = None,
         use_rerank: bool = True,
+        query_embedding: list[float] | None = None,
+        embed_query: bool = True,
     ) -> list[ScoredMemory]:
         """混合检索（注入路径与搜索端点共用）；精排见 ADR-004。
 
         ``use_rerank=False`` 供高频/后台路径（整合裁决的相似检索）旁路
         精排保延迟；精排客户端未启用或不可用时自动退化为现状排序。
+        ``query_embedding`` 由调用方预取（批量检索复用向量）；``embed_query``
+        为 False 时即使向量缺席也不再调用 embedder（降级关键词路径）。
         """
         started = time.perf_counter()
         embedder = self.embedder if not isinstance(self.embedder, NullEmbedding) else None
@@ -360,8 +405,7 @@ class MemoryService:
         # 拿到 query embedding**——embedder 类型非 Null 但端点故障/冷却
         # （embed 返回 None）时向量分量缺失，全额门槛会拒杀相关记忆。
         # 预取一次并下传 recall_memories，避免双重 embed 调用。
-        query_embedding: list[float] | None = None
-        if embedder is not None:
+        if query_embedding is None and embed_query and embedder is not None:
             try:
                 vectors = await embedder.embed([query or " "])
                 query_embedding = vectors[0] if vectors else None
@@ -377,12 +421,15 @@ class MemoryService:
             # 精排之前——再放宽一半，相关性证据门槛仍由 recall_memories
             # 的双条件保留，噪音由精排阶段压下去。
             min_score = min_score / 2
+        # embed_query=False 且没有预取向量时，下游 recall_memories 也不得
+        # 再调用 embedder（否则批量检索/整合裁决会逐条重复请求并可能抛错）。
+        recall_embedder = embedder if (embed_query or query_embedding is not None) else None
         results = await recall_memories(
             self.store,
             user_id=user_id,
             agent_id=agent_id,
             query=query,
-            embedder=embedder,
+            embedder=recall_embedder,
             query_embedding=query_embedding,
             top_k=final_k * self._settings.memory.rerank_fetch_multiplier
             if active_reranker is not None

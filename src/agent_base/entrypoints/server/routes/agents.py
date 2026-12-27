@@ -205,6 +205,7 @@ async def resume_thread(
         full_thread_id=full_thread_id,
         turn_node_id=turn_node_id,
         redis=rt.redis,
+        task_queue=rt.task_queue,
     )
     # 同线程运行互斥（修订）：恢复流与前一个在途流互斥。决策校验不落
     # 写、放在认领之前——认领点与流启动之间无 await，败方拿到干净的 409。
@@ -297,6 +298,7 @@ async def continue_thread(
         full_thread_id=full_thread_id,
         turn_node_id=None,
         redis=rt.redis,
+        task_queue=rt.task_queue,
     )
     # 同线程运行互斥（修订）：续跑流与在途流互斥（快照校验不落写，
     # 放在认领之前；认领点与流启动之间无 await）。
@@ -757,6 +759,7 @@ async def invoke(module: str, body: InvokeRequest, request: Request) -> Streamin
         full_thread_id=full_thread_id,
         turn_node_id=turn_node_id,
         redis=rt.redis,
+        task_queue=rt.task_queue,
     )
     return StreamingResponse(
         _event_stream(

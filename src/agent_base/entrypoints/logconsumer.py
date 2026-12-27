@@ -24,12 +24,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import queue
 import sys
 import time
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
@@ -49,15 +50,23 @@ from agent_base.extensions.logqueue import (
 FETCH_TIMEOUT_SECONDS = 2.0
 # 写盘失败后重投的重试间隔（秒）。
 RETRY_DELAY_SECONDS = 1.0
+# 单条消息写盘失败的最大重投次数（WP3 条目 58）：超过后丢弃并告警，
+# 避免磁盘满时无限 requeue 死循环。
+MAX_WRITE_FAILURES = 5
 # 断线重连的退避上限（秒）：1、2、4… 封顶。
 RECONNECT_MAX_SECONDS = 30.0
 
 
 class Message(NamedTuple):
-    """一条待处理的投递：``delivery_tag`` 用于确认 / 重投，``body`` 是原样的一行。"""
+    """一条待处理的投递：``delivery_tag`` 用于确认 / 重投，``body`` 是原样的一行。
+
+    ``message_id`` 是跨重投稳定的消息身份（优先取 broker 的 message_id，
+    缺席时用 body 哈希），用于累计写盘失败次数。
+    """
 
     delivery_tag: int
     body: str
+    message_id: str = ""
 
 
 class MessageSource(Protocol):
@@ -121,7 +130,16 @@ class RabbitMqSource:
 
     def _on_message(self, channel: Any, method: Any, properties: Any, body: bytes) -> None:
         # 在 pika 的信道工作线程上执行：只入队。解码永不失败（坏字节替换）。
-        self._deliveries.put(Message(method.delivery_tag, body.decode("utf-8", errors="replace")))
+        message_id = str(getattr(properties, "message_id", "") or "")
+        if not message_id:
+            message_id = hashlib.sha256(body).hexdigest()
+        self._deliveries.put(
+            Message(
+                method.delivery_tag,
+                body.decode("utf-8", errors="replace"),
+                message_id,
+            )
+        )
 
     def fetch(self, timeout: float) -> list[Message]:
         """取一批：先等首条（至多 ``timeout``），再凑到批大小或 ``timeout`` 用尽。
@@ -186,8 +204,10 @@ def _close(target: Any) -> None:
 class JsonlSink:
     """按本地日期追加写 ``<out>/agent-base-YYYYMMDD.jsonl``（UTF-8），写完 flush。"""
 
-    def __init__(self, out_dir: str | Path) -> None:
+    def __init__(self, out_dir: str | Path, *, retention_days: int = 0) -> None:
         self._dir = Path(out_dir)
+        self._retention_days = max(0, int(retention_days))
+        self._last_cleanup_day: str | None = None
 
     @property
     def directory(self) -> Path:
@@ -197,9 +217,33 @@ class JsonlSink:
         """某个日期对应的文件路径（缺省今天）。"""
         return self._dir / f"agent-base-{(day or datetime.now()):%Y%m%d}.jsonl"
 
+    def cleanup(self, now: datetime | None = None) -> int:
+        """删除超过保留天数的日志文件（WP3 条目 73）；返回删除数。"""
+        if self._retention_days <= 0:
+            return 0
+        today = (now or datetime.now()).date()
+        cutoff = today - timedelta(days=self._retention_days)
+        removed = 0
+        for path in self._dir.glob("agent-base-*.jsonl"):
+            stem = path.stem
+            date_text = stem.removeprefix("agent-base-")
+            try:
+                file_day = datetime.strptime(date_text, "%Y%m%d").date()
+            except ValueError:
+                continue
+            if file_day < cutoff:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                    removed += 1
+        return removed
+
     def write(self, lines: Sequence[str]) -> None:
         # errors="backslashreplace"：落盘不因个别字符失败——内容问题重投多少次
         # 都是一样的结果，不能让它变成消费程序的死循环。
+        today = f"{datetime.now():%Y%m%d}"
+        if self._retention_days > 0 and self._last_cleanup_day != today:
+            self.cleanup()
+            self._last_cleanup_day = today
         with open(
             self.path_for(), "a", encoding="utf-8", errors="backslashreplace", newline="\n"
         ) as handle:
@@ -233,6 +277,7 @@ class LogConsumer:
         fetch_timeout: float = FETCH_TIMEOUT_SECONDS,
         retry_delay: float = RETRY_DELAY_SECONDS,
         sleep: Callable[[float], None] = time.sleep,
+        max_write_failures: int = MAX_WRITE_FAILURES,
     ) -> None:
         self._source = source
         self._sink = sink
@@ -241,6 +286,14 @@ class LogConsumer:
         self._fetch_timeout = fetch_timeout
         self._retry_delay = retry_delay
         self._sleep = sleep
+        self._max_write_failures = max(1, int(max_write_failures))
+        self._write_failures: dict[str, int] = {}
+
+    @staticmethod
+    def _message_key(message: Message) -> str:
+        if message.message_id:
+            return message.message_id
+        return hashlib.sha256(message.body.encode("utf-8", errors="replace")).hexdigest()
 
     def run(self, once: int | None = None) -> int:
         """消费循环，返回已确认的条数；``once`` 给定时处理满 N 条即返回。
@@ -266,7 +319,8 @@ class LogConsumer:
                 if not messages:
                     continue
                 limit = len(messages) if once is None else min(once - processed, len(messages))
-                if self._handle(messages[:limit]) == "acked":
+                outcome = self._handle(messages[:limit])
+                if outcome in ("acked", "dropped"):
                     processed += limit
                 else:
                     self._sleep(self._retry_delay)
@@ -288,19 +342,44 @@ class LogConsumer:
                 opened = False
 
     def _handle(self, messages: Sequence[Message]) -> str:
-        """一批的完整处理；返回 ``"acked"`` 或 ``"requeued"``。"""
+        """一批的完整处理；返回 ``"acked"`` / ``"requeued"`` / ``"dropped"``。"""
         lines = [message.body for message in messages]
         try:
             self._sink.write(lines)
         except OSError as exc:
-            # 只有写盘失败才重新投递。内容不是合法 JSON 也照常写入并确认：
-            # 内容问题重投多少次都是错的，会无限循环。
-            self._source.nack(messages)
-            print(
-                f"log-consumer: write failed ({exc}); requeued {len(messages)} message(s)",
-                file=sys.stderr,
-            )
-            return "requeued"
+            # 只有写盘失败才重新投递；单条消息连续失败超过上限后丢弃并告警
+            # （WP3 条目 58：磁盘满时避免无限 requeue 死循环）。
+            for message in messages:
+                key = self._message_key(message)
+                self._write_failures[key] = self._write_failures.get(key, 0) + 1
+            exhausted = [
+                message
+                for message in messages
+                if self._write_failures[self._message_key(message)] >= self._max_write_failures
+            ]
+            exhausted_keys = {self._message_key(message) for message in exhausted}
+            retry = [
+                message for message in messages if self._message_key(message) not in exhausted_keys
+            ]
+            if exhausted:
+                self._source.ack(exhausted)
+                for message in exhausted:
+                    self._write_failures.pop(self._message_key(message), None)
+                print(
+                    f"log-consumer: write failed ({exc}); dropped {len(exhausted)} "
+                    f"message(s) after {self._max_write_failures} attempts",
+                    file=sys.stderr,
+                )
+            if retry:
+                self._source.nack(retry)
+                print(
+                    f"log-consumer: write failed ({exc}); requeued {len(retry)} message(s)",
+                    file=sys.stderr,
+                )
+                return "requeued"
+            return "dropped"
+        for message in messages:
+            self._write_failures.pop(self._message_key(message), None)
         try:
             self._source.ack(messages)
         except KeyboardInterrupt:
@@ -362,6 +441,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="exit after processing N messages",
     )
+    parser.add_argument(
+        "--max-write-failures",
+        type=_positive_int,
+        default=MAX_WRITE_FAILURES,
+        metavar="N",
+        help=f"drop a message after N write failures (default {MAX_WRITE_FAILURES})",
+    )
     parser.add_argument("--quiet", action="store_true", help="do not print each line")
     return parser
 
@@ -387,11 +473,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     # --once N 时不必预取整批：批大小收到 N 以内（多取的不会被确认，断开后由 broker 重投）。
     batch_size = args.batch_size if args.once is None else min(args.batch_size, args.once)
+    sink = JsonlSink(out_dir, retention_days=settings.retention_days)
+    sink.cleanup()
     consumer = LogConsumer(
         RabbitMqSource(settings, batch_size=batch_size),
-        JsonlSink(out_dir),
+        sink,
         batch_size=batch_size,
         print_line=None if args.quiet else print,
+        max_write_failures=args.max_write_failures,
     )
     try:
         consumer.run(once=args.once)

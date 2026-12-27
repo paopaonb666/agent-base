@@ -600,3 +600,67 @@ def test_main_rejects_non_positive_counts(
     ):
         main(["--out", str(tmp_path), flag, "0"])
     assert exc_info.value.code == 2
+
+
+# ── WP3：写盘失败上限与日志保留清理 ──────────────────────────────────────
+
+
+def test_jsonl_sink_cleanup_removes_old_files(tmp_path: Path) -> None:
+    old = tmp_path / "agent-base-20200101.jsonl"
+    keep = tmp_path / "agent-base-20261226.jsonl"
+    other = tmp_path / "notes.txt"
+    old.write_text("old", encoding="utf-8")
+    keep.write_text("keep", encoding="utf-8")
+    other.write_text("x", encoding="utf-8")
+    sink = JsonlSink(tmp_path, retention_days=30)
+    assert sink.cleanup(now=datetime(2026, 12, 27)) == 1
+    assert not old.exists()
+    assert keep.exists() and other.exists()
+    assert JsonlSink(tmp_path, retention_days=0).cleanup(now=datetime(2026, 12, 27)) == 0
+
+
+def test_consumer_drops_message_after_max_write_failures(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sink = MemorySink()
+    sink.error = OSError("disk full")
+    source = FakeMessageSource([])
+    consumer = LogConsumer(source, sink, print_line=None, max_write_failures=2)
+    assert consumer._handle([_msg(1)]) == "requeued"
+    assert source.nacked == [1]
+    assert source.acked == []
+    assert consumer._handle([_msg(1)]) == "dropped"
+    assert source.acked == [1]
+    assert source.nacked == [1]
+    assert "dropped 1 message(s) after 2 attempts" in capsys.readouterr().err
+
+
+def test_consumer_retry_count_survives_redelivery_with_new_tag() -> None:
+    sink = MemorySink()
+    sink.error = OSError("disk full")
+    source = FakeMessageSource([])
+    consumer = LogConsumer(source, sink, print_line=None, max_write_failures=2)
+    body = _msg(1).body
+    assert consumer._handle([Message(10, body, "stable-id")]) == "requeued"
+    assert consumer._handle([Message(11, body, "stable-id")]) == "dropped"
+    assert source.acked == [11]
+    assert source.nacked == [10]
+
+
+def test_consumer_run_counts_dropped_as_processed() -> None:
+    sink = MemorySink()
+    sink.error = OSError("disk full")
+    source = FakeMessageSource([[_msg(1)], [_msg(1)]])
+    sleeps: list[float] = []
+    consumer = LogConsumer(
+        source,
+        sink,
+        print_line=None,
+        retry_delay=0.0,
+        sleep=sleeps.append,
+        max_write_failures=2,
+    )
+    assert consumer.run(once=1) == 1
+    assert source.nacked == [1]
+    assert source.acked == [1]
+    assert sleeps == [0.0]
