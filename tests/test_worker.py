@@ -450,7 +450,13 @@ async def test_worker_pending_claim_is_not_stolen() -> None:
         await release.wait()
         return {"ok": True}
 
-    worker = TaskWorker(rt, source, handlers={"ingest": handler}, timeout_seconds=5.0)
+    worker = TaskWorker(
+        rt,
+        source,
+        handlers={"ingest": handler},
+        timeout_seconds=5.0,
+        in_progress_backoff_start=0.0,
+    )
     first = asyncio.create_task(worker.handle(_message(1, message_id="same")))
     await started.wait()
     assert await worker.handle(_message(2, message_id="same")) == "in_progress"
@@ -484,6 +490,38 @@ async def test_worker_in_progress_requeues() -> None:
     assert await worker.handle(_message(1)) == "in_progress"
     assert source.nacked == [(1, True)]
     assert called == []
+
+
+async def test_worker_in_progress_backoff_delays_requeue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BusyStore:
+        async def claim_task_idempotency(self, task_id: str) -> bool:
+            return False
+
+        async def get_task_idempotency(self, task_id: str) -> str | None:
+            return "pending"
+
+    rt = _runtime()
+    rt.thread_index = BusyStore()  # type: ignore[assignment]
+    source = FakeTaskSource()
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(worker_module.asyncio, "sleep", fake_sleep)
+    worker = TaskWorker(
+        rt,
+        source,
+        handlers={"ingest": lambda rt, payload: None},  # type: ignore[arg-type]
+        in_progress_backoff_start=1.0,
+        in_progress_backoff_max=4.0,
+    )
+    assert await worker.handle(_message(1)) == "in_progress"
+    assert await worker.handle(_message(2)) == "in_progress"
+    assert sleeps == [1.0, 2.0]
+    assert source.nacked == [(1, True), (2, True)]
 
 
 async def test_worker_run_once_and_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:

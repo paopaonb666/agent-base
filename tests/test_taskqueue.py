@@ -346,6 +346,25 @@ def test_source_retry_does_not_ack_when_broker_nacks(broker: FakeAmqpBroker) -> 
     source.close()
 
 
+def test_source_retry_confirm_timeout_closes_source(
+    broker: FakeAmqpBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(taskqueue, "CONFIRM_TIMEOUT_SECONDS", 0.01)
+    settings = TaskQueueSettings()
+    publisher = RabbitMqTaskPublisher(settings)
+    publisher.connect()
+    _publish_raw(publisher, "ingest", {"file_id": "f1"}, message_id="m1")
+    source = RabbitMqTaskSource(settings)
+    source.open()
+    [message] = source.fetch(timeout=1.0)
+    broker.withhold_confirm = True
+    with pytest.raises(TaskQueueError, match="timeout"):
+        source.retry(message, 30)
+    assert source._channel is None
+    assert source._confirms.empty()
+    assert broker.acked == []
+
+
 def test_source_fetch_raises_when_connection_dropped(broker: FakeAmqpBroker) -> None:
     source = RabbitMqTaskSource(TaskQueueSettings())
     source.open()

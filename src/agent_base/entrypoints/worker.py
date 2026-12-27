@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import inspect
 import logging
 import signal
 import sys
@@ -63,6 +64,20 @@ FETCH_TIMEOUT_SECONDS = 2.0
 RECONNECT_MAX_SECONDS = 30.0
 # scheduler 任务在 worker 侧的 Redis 全局锁 TTL（秒）。
 SCHEDULER_LOCK_TTL_SECONDS = 300
+# in_progress 重复投递的退避起点/上限（秒）：避免立即 nack 造成热循环。
+IN_PROGRESS_BACKOFF_START_SECONDS = 1.0
+IN_PROGRESS_BACKOFF_MAX_SECONDS = 30.0
+
+
+def _supports_owner_kwargs(fn: Any) -> bool:
+    """检查存储方法是否接受 owner_token 关键字（兼容旧测试替身）。"""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "owner_token" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 def register_task_handler(task_type: str, handler: TaskHandler) -> None:
@@ -230,6 +245,8 @@ class TaskWorker:
         retry_delays: Sequence[int] | None = None,
         fetch_timeout: float = FETCH_TIMEOUT_SECONDS,
         reconnect_max_seconds: float = RECONNECT_MAX_SECONDS,
+        in_progress_backoff_start: float = IN_PROGRESS_BACKOFF_START_SECONDS,
+        in_progress_backoff_max: float = IN_PROGRESS_BACKOFF_MAX_SECONDS,
     ) -> None:
         self._rt = runtime
         self._source = source
@@ -244,6 +261,9 @@ class TaskWorker:
         )
         self._fetch_timeout = fetch_timeout
         self._reconnect_max = reconnect_max_seconds
+        self._in_progress_backoff_start = max(0.0, in_progress_backoff_start)
+        self._in_progress_backoff_max = max(0.0, in_progress_backoff_max)
+        self._in_progress_attempts: dict[str, int] = {}
         self._stop = asyncio.Event()
 
     def stop(self) -> None:
@@ -261,11 +281,11 @@ class TaskWorker:
         claim = getattr(store, "claim_task_idempotency", None)
         if store is None or claim is None:
             return "unsupported"
-        try:
+        if _supports_owner_kwargs(claim):
             claimed = bool(
                 await claim(message_id, owner_token=owner_token, lease_seconds=lease_seconds)
             )
-        except TypeError:
+        else:
             claimed = bool(await claim(message_id))
         if claimed:
             return "claimed"
@@ -280,9 +300,9 @@ class TaskWorker:
         complete = getattr(store, "complete_task_idempotency", None)
         if complete is None:
             return
-        try:
+        if _supports_owner_kwargs(complete):
             await complete(message_id, str(result)[:255], owner_token=owner_token)
-        except TypeError:
+        else:
             await complete(message_id, str(result)[:255])
 
     async def _release_idempotency(self, message_id: str, owner_token: str) -> None:
@@ -291,9 +311,9 @@ class TaskWorker:
         if release is None:
             return
         with contextlib.suppress(Exception):
-            try:
+            if _supports_owner_kwargs(release):
                 await release(message_id, owner_token=owner_token)
-            except TypeError:
+            else:
                 await release(message_id)
 
     async def handle(self, message: TaskMessage) -> str:
@@ -307,9 +327,20 @@ class TaskWorker:
         lease_seconds = max(int(self._timeout) + 60, 60)
         claim_state = await self._claim_idempotency(message.message_id, owner_token, lease_seconds)
         if claim_state == "done":
+            self._in_progress_attempts.pop(message.message_id, None)
             await asyncio.to_thread(self._source.ack, message)
             return "duplicate"
         if claim_state == "in_progress":
+            attempt = self._in_progress_attempts.get(message.message_id, 0) + 1
+            self._in_progress_attempts[message.message_id] = attempt
+            if len(self._in_progress_attempts) > 1024:
+                self._in_progress_attempts.pop(next(iter(self._in_progress_attempts)), None)
+            delay = min(
+                self._in_progress_backoff_start * (2 ** (attempt - 1)),
+                self._in_progress_backoff_max,
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
             await asyncio.to_thread(self._source.nack, message, requeue=True)
             return "in_progress"
         try:
@@ -326,6 +357,7 @@ class TaskWorker:
                     handler(self._rt, message.payload), timeout=self._timeout
                 )
         except Exception as exc:
+            self._in_progress_attempts.pop(message.message_id, None)
             await self._release_idempotency(message.message_id, owner_token)
             logger.warning(
                 "task-worker: 任务 %s（%s）失败：%s: %s",
@@ -342,9 +374,16 @@ class TaskWorker:
                 await asyncio.to_thread(self._source.retry, message, delay)
             except Exception:
                 logger.warning("task-worker: 重试投递失败，requeue 原消息", exc_info=True)
-                await asyncio.to_thread(self._source.nack, message, requeue=True)
+                try:
+                    await asyncio.to_thread(self._source.nack, message, requeue=True)
+                except Exception:
+                    logger.warning(
+                        "task-worker: 原消息 requeue 失败，连接关闭后由 broker 重投",
+                        exc_info=True,
+                    )
                 return "in_progress"
             return "retried"
+        self._in_progress_attempts.pop(message.message_id, None)
         await self._complete_idempotency(message.message_id, result, owner_token)
         await asyncio.to_thread(self._source.ack, message)
         return "ok"
