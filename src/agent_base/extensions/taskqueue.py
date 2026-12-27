@@ -542,6 +542,9 @@ class RabbitMqTaskSource:
         try:
             frame = self._confirms.get(timeout=CONFIRM_TIMEOUT_SECONDS)
         except queue.Empty as exc:
+            # 超时后旧信道的迟到 confirm 可能污染下一次重试：关闭连接并
+            # 重置 confirm 队列；原消息未 ack，由 broker 在连接关闭后重投。
+            self.close()
             raise TaskQueueError("task-worker: retry publish confirm timeout") from exc
         if isinstance(frame.method, pika.spec.Basic.Nack):
             raise TaskQueueError("task-worker: broker nacked retry publish")
