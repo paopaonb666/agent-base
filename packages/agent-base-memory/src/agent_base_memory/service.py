@@ -86,6 +86,7 @@ class MemoryService:
         self.embedder = embedder
         self._settings = settings
         self._health_probe_cache: tuple[float, str] | None = None
+        self._search_cache_version = 0
         self._llm = llm
         # 检索精排（ADR-004）：默认按 settings 装配（未启用 → NullReranker）；
         # 参数注入供测试与自定义实现替换。
@@ -159,6 +160,14 @@ class MemoryService:
             return None
         return vectors[0]
 
+    def search_cache_version(self) -> int:
+        """检索工具缓存版本：任何写入/撤销/管线变更都会递增。"""
+        return self._search_cache_version
+
+    def invalidate_search_cache(self) -> None:
+        """显式失效检索工具缓存（服务层写入与直接 store 编辑共用）。"""
+        self._search_cache_version += 1
+
     async def add_memory(
         self,
         *,
@@ -206,6 +215,7 @@ class MemoryService:
             )
         )
         MEMORY_METRICS.observe("add", "ok", time.perf_counter() - started)
+        self.invalidate_search_cache()
         return record
 
     async def update_memory(
@@ -264,6 +274,7 @@ class MemoryService:
                 )
             )
         MEMORY_METRICS.observe("update", "ok", time.perf_counter() - started)
+        self.invalidate_search_cache()
         return updated
 
     async def delete_memory(self, memory_id: str) -> bool:
@@ -284,6 +295,8 @@ class MemoryService:
                 )
             )
         MEMORY_METRICS.observe("delete", "ok", time.perf_counter() - started)
+        if deleted:
+            self.invalidate_search_cache()
         return deleted
 
     # -- 版本史（锐评 #7） ---------------------------------------------------------
@@ -496,13 +509,16 @@ class MemoryService:
         日志。分块是用户级知识资产（``thread_id`` 仅作出处标注）——
         删除线程不回收分块，知识独立于会话存活。
         """
-        return await self.knowledge.ingest_document(
+        result = await self.knowledge.ingest_document(
             file_id=file_id,
             user_id=user_id,
             agent_id=agent_id,
             text=text,
             thread_id=thread_id,
         )
+        if result:
+            self.invalidate_search_cache()
+        return result
 
     async def search_knowledge(
         self,
@@ -532,7 +548,10 @@ class MemoryService:
         """撤销一份文档的知识库分块（用户级知识资产的显式收回路径，
         修复"传错文件无法撤回"的边界：DELETE /v1/agents/{module}/files/{id}）。
         """
-        return await self.knowledge.revoke_document(file_id=file_id, user_id=user_id)
+        result = await self.knowledge.revoke_document(file_id=file_id, user_id=user_id)
+        if result:
+            self.invalidate_search_cache()
+        return result
 
     async def list_file_chunks(
         self, *, user_id: str, file_id: str, limit: int = 200
@@ -646,6 +665,8 @@ class MemoryService:
             if len(chunks) < batch:
                 break
         logger.info("memory: 向量回填完成，共 %s 条（含知识库分块）", total)
+        if total:
+            self.invalidate_search_cache()
         return total
 
     # -- 用户画像（M6c）：委托 profile.py ----------------------------------------
@@ -660,6 +681,7 @@ class MemoryService:
         跳过 embedding 省一次 API 调用；检索侧已按 id 前缀排除画像。
         """
         await self.profile.save_profile(user_id, profile)
+        self.invalidate_search_cache()
 
     # -- 形成管线编排（M6c）：委托 orchestrator.py -------------------------------
     async def capture_turn(
@@ -680,7 +702,7 @@ class MemoryService:
         ``force=True`` 旁路 ``MEMORY_CAPTURE_ENABLED`` 门控（夜间批脚本）。
         树模式的摘要键控参数（ADR-013）见 orchestrator.capture_turn。
         """
-        return await self.orchestrator.capture_turn(
+        result = await self.orchestrator.capture_turn(
             user_id=user_id,
             agent_id=agent_id,
             thread_id=thread_id,
@@ -690,6 +712,9 @@ class MemoryService:
             prior_summary_nodes=prior_summary_nodes,
             covered_message_count=covered_message_count,
         )
+        if result is not None:
+            self.invalidate_search_cache()
+        return result
 
     async def compose_context(self, *, user_id: str, agent_id: str, thread_id: str) -> str | None:
         """线程级**冻结**注入段（M6d + T2.1）：画像 + 记忆块。
@@ -734,10 +759,14 @@ class MemoryService:
     async def purge_thread(self, thread_id: str) -> None:
         """线程删除的级联清理（滚动摘要 + 知识库分块 + 注入快照；跨会话记忆保留）。"""
         await self.orchestrator.purge_thread(thread_id)
+        self.invalidate_search_cache()
 
     async def purge_nodes(self, node_ids: Sequence[str]) -> int:
         """会话消息树删除的摘要级联（ADR-013）：按节点 id 清 node_summaries。"""
-        return await self.orchestrator.purge_nodes(node_ids)
+        result = await self.orchestrator.purge_nodes(node_ids)
+        if result:
+            self.invalidate_search_cache()
+        return result
 
     async def aclose(self) -> None:
         closer = getattr(self.store, "aclose", None)

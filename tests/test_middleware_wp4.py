@@ -162,11 +162,22 @@ def test_cors_whitelist_rejects_unknown_method_and_header() -> None:
         )
         assert allowed.status_code == 200
         assert "POST" in allowed.headers["access-control-allow-methods"]
-        bad_method = client.options(
+        allowed_put = client.options(
             "/v1/agents/chat/invoke",
             headers={
                 "Origin": "http://localhost:3000",
                 "Access-Control-Request-Method": "PUT",
+                "Access-Control-Request-Headers": "traceparent",
+            },
+        )
+        assert allowed_put.status_code == 200
+        assert "PUT" in allowed_put.headers["access-control-allow-methods"]
+        assert "traceparent" in allowed_put.headers["access-control-allow-headers"].lower()
+        bad_method = client.options(
+            "/v1/agents/chat/invoke",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "TRACE",
             },
         )
         assert bad_method.status_code == 400
@@ -409,6 +420,62 @@ def test_memory_tool_search_cache_and_invalidation() -> None:
         await save.ainvoke({"content": "用户的部署环境是 Ubuntu 22.04"})
         await search.ainvoke({"query": "不存在"})
         assert calls == 2
+
+    asyncio.run(run())
+
+
+def test_memory_tool_search_cache_invalidated_by_service_mutation() -> None:
+    service = MemoryService(
+        store=MemoryMemoryStore(), embedder=HashEmbedding(), settings=_settings()
+    )
+    calls = 0
+    original = service.search
+
+    async def counting(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return await original(*args, **kwargs)
+
+    service.search = counting  # type: ignore[method-assign]
+    search, _save, _block, _delete, _knowledge = build_memory_tools(service)
+    set_memory_scope("alice", "chat:t1")
+
+    async def run() -> None:
+        await search.ainvoke({"query": "不存在"})
+        await search.ainvoke({"query": "不存在"})
+        assert calls == 1
+        await service.add_memory(user_id="alice", agent_id="chat", content="新事实")
+        await search.ainvoke({"query": "不存在"})
+        assert calls == 2
+
+    asyncio.run(run())
+
+
+def test_memory_tool_search_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_base_memory import tools as tools_module
+
+    monkeypatch.setattr(tools_module, "TOOL_SEARCH_CACHE_MAX_ENTRIES", 2)
+    service = MemoryService(
+        store=MemoryMemoryStore(), embedder=HashEmbedding(), settings=_settings()
+    )
+    calls = 0
+    original = service.search
+
+    async def counting(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return await original(*args, **kwargs)
+
+    service.search = counting  # type: ignore[method-assign]
+    search, _save, _block, _delete, _knowledge = build_memory_tools(service)
+    set_memory_scope("alice", "chat:t1")
+
+    async def run() -> None:
+        for query in ("q1", "q2", "q3"):
+            await search.ainvoke({"query": query})
+        assert calls == 3
+        await search.ainvoke({"query": "q1"})
+        assert calls == 4
 
     asyncio.run(run())
 

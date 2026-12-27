@@ -151,7 +151,7 @@ class MemoryToolCallRecorder:
                 and (since_ts is None or ts >= since_ts)
                 and (until_ts is None or ts <= until_ts)
             ]
-        end = len(matched) - max(0, offset)
+        end = max(0, len(matched) - max(0, offset))
         start = max(0, end - max(1, limit))
         return [r.as_dict() for r, _ts in matched[start:end]]
 

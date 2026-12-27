@@ -44,6 +44,8 @@ KNOWLEDGE_SNIPPET_CHARS = 400
 # 记忆/知识库检索工具结果缓存 TTL（秒，WP4 条目 106）：同一轮或相邻轮
 # 重复检索直接复用；写操作（save/update_block/delete）清空缓存。
 TOOL_SEARCH_CACHE_TTL_SECONDS = 30.0
+# 检索工具缓存容量上限（WP4 条目 106）：有界 + 主动清理过期项。
+TOOL_SEARCH_CACHE_MAX_ENTRIES = 512
 
 
 def set_memory_scope(user_id: str, thread_id: str) -> None:
@@ -117,8 +119,34 @@ def build_memory_tools(memory: MemoryService) -> list[BaseTool]:
     """构建记忆工具集（绑定到运行时的 MemoryService 实例）。"""
 
     search_cache: dict[tuple[str, str, str, int], tuple[float, str]] = {}
+    cache_version = [0]
+
+    def _service_version() -> int:
+        getter = getattr(memory, "search_cache_version", None)
+        return int(getter()) if getter is not None else 0
+
+    def _sync_version() -> None:
+        current = _service_version()
+        if current != cache_version[0]:
+            search_cache.clear()
+            cache_version[0] = current
+
+    def _prune_cache(now: float) -> None:
+        expired = [
+            key
+            for key, (stored_at, _) in search_cache.items()
+            if now - stored_at >= TOOL_SEARCH_CACHE_TTL_SECONDS
+        ]
+        for key in expired:
+            search_cache.pop(key, None)
+        overflow = len(search_cache) - TOOL_SEARCH_CACHE_MAX_ENTRIES
+        if overflow > 0:
+            oldest = sorted(search_cache.items(), key=lambda item: item[1][0])[:overflow]
+            for key, _ in oldest:
+                search_cache.pop(key, None)
 
     def _cache_get(kind: str, user_id: str, query: str, limit: int) -> str | None:
+        _sync_version()
         key = (kind, user_id, query, limit)
         hit = search_cache.get(key)
         if hit is None:
@@ -129,10 +157,20 @@ def build_memory_tools(memory: MemoryService) -> list[BaseTool]:
         return hit[1]
 
     def _cache_put(kind: str, user_id: str, query: str, limit: int, value: str) -> None:
-        search_cache[(kind, user_id, query, limit)] = (time.monotonic(), value)
+        _sync_version()
+        now = time.monotonic()
+        search_cache[(kind, user_id, query, limit)] = (now, value)
+        _prune_cache(now)
 
     def _invalidate_cache() -> None:
         search_cache.clear()
+        cache_version[0] = _service_version()
+
+    def _invalidate_service_cache() -> None:
+        invalidate = getattr(memory, "invalidate_search_cache", None)
+        if invalidate is not None:
+            invalidate()
+        _invalidate_cache()
 
     async def memory_search(query: str, limit: int = 5, **_kwargs: Any) -> str:
         # 检索是用户级的（S1 复杂任务评审）：跨模块可见——chat 写入的
@@ -201,7 +239,7 @@ def build_memory_tools(memory: MemoryService) -> list[BaseTool]:
                 version=version,
             )
         )
-        _invalidate_cache()
+        _invalidate_service_cache()
         return f"记忆块 {label!r} 已更新（v{version}，{len(merged)}/{char_limit} 字符）"
 
     async def memory_delete(memory_id: str, **_kwargs: Any) -> str:

@@ -291,6 +291,7 @@ async def put_memory_block(
         version=(existing.version if existing else 0) + 1,
     )
     await memory.store.upsert_block(block)
+    memory.invalidate_search_cache()
     return {
         "agent_id": block.agent_id,
         "label": block.label,
@@ -311,6 +312,8 @@ async def delete_memory_block(
     """删除一个常驻记忆块。"""
     memory = _service(request)
     deleted = await memory.store.delete_block(user_id, module or "*", label)
+    if deleted:
+        memory.invalidate_search_cache()
     return {"deleted": deleted}
 
 

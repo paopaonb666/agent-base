@@ -547,12 +547,15 @@ QPS 扩容。
 
 ### 4h.4 MySQL 最小权限账号（条目 125）
 
-生产不要用 `root`。应用账号只需业务表 DML；迁移账号额外需要 DDL：
+生产不要用 `root`。应用账号需要业务表 DML，以及运行时建表所需的
+`CREATE`（core / memory / filestore / toollog 启动时执行
+`CREATE TABLE IF NOT EXISTS`；MySQL 即使表已存在也会检查该权限）；迁移账号
+额外需要完整 DDL：
 
 ```sql
 -- 应用账号（API / worker 共用；密码用密钥管理系统注入，勿写进仓库）
 CREATE USER 'agent_base_app'@'%' IDENTIFIED BY '***';
-GRANT SELECT, INSERT, UPDATE, DELETE ON agent_base.* TO 'agent_base_app'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE ON agent_base.* TO 'agent_base_app'@'%';
 
 -- 迁移账号（仅部署/升级时使用）
 CREATE USER 'agent_base_migrate'@'%' IDENTIFIED BY '***';
@@ -561,9 +564,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES
 ```
 
 应用侧配置 `CHECKPOINTER_MYSQL_USER=agent_base_app` 与对应密码；迁移时临时
-使用 `agent_base_migrate`。不要授予 `GRANT OPTION`、`FILE`、`SUPER` 或全局
-`*.*` 权限；只读报表另建只读账号。生产启动时 `ensure_production_ready`
-会拒绝占位密码（`agent`）与缺失连接参数。
+使用 `agent_base_migrate`。若合规要求应用账号完全无 DDL，需在发布流程中
+先用迁移账号预建全部表，并确认所用 MySQL 版本对 `CREATE TABLE IF NOT EXISTS`
+的权限检查策略（部分版本仍要求 `CREATE`），否则启动建表会失败。不要授予
+`GRANT OPTION`、`FILE`、`SUPER` 或全局 `*.*` 权限；只读报表另建只读账号。
+生产启动时 `ensure_production_ready` 会拒绝占位密码（`agent`）与缺失连接参数。
 
 ### 4h.5 密钥轮换窗口（条目 126）
 
