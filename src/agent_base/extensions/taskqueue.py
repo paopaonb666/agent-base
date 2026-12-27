@@ -2,8 +2,8 @@
 
 定位：RabbitMQ 从"仅日志外送"升级为**任务 + 领域事件总线**，但调度触发
 仍在进程内（ADR-007 修订：触发在进程内，执行可队列化）。默认关闭
-（``TASK_QUEUE_ENABLED=false``）：关闭时不导入 pika、不连 broker，所有
-任务保留进程内 ``spawn_background`` 回退。
+（``TASK_QUEUE_ENABLED=false``）：关闭时不导入 aio-pika、不连 broker，所有
+任务保留进程内 ``spawn_background`` 回退。D4=A 起客户端统一为 aio-pika。
 
 拓扑（全部持久化）：
 
@@ -24,8 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import queue
-import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -33,14 +31,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from agent_base.extensions.amqp import (
-    CONNECT_TIMEOUT_SECONDS,
     AmqpError,
     bind_queue,
-    build_connection_parameters,
     close_quietly,
+    connect,
     declare_exchange,
     declare_queue,
-    import_pika,
+    import_aio_pika,
 )
 from agent_base.extensions.observability import get_trace_id, new_trace_id
 
@@ -129,15 +126,24 @@ def sanitize_task_payload(value: Any, *, depth: int = 0) -> Any:
     return str(value)[:MAX_STRING_CHARS]
 
 
-def declare_task_topology(channel: Any, settings: TaskQueueSettings) -> None:
-    """幂等声明任务/事件/DLX 拓扑（WP3 条目 50/55/56）。"""
-    declare_exchange(channel, settings.exchange, exchange_type="direct")
-    declare_exchange(channel, settings.events_exchange, exchange_type="topic")
-    declare_exchange(channel, settings.dead_letter_exchange, exchange_type="direct")
+async def declare_task_topology(channel: Any, settings: TaskQueueSettings) -> dict[str, Any]:
+    """幂等声明任务/事件/DLX 拓扑（WP3 条目 50/55/56）。
+
+    返回 ``{"tasks": 交换机, "events": 交换机, "dlx": 交换机, "queues": {队列名: 队列}}``，
+    供发布端复用交换机对象、消费端复用已声明队列（避免重复声明参数不一致）。
+    """
+    tasks_exchange = await declare_exchange(channel, settings.exchange, exchange_type="direct")
+    events_exchange = await declare_exchange(
+        channel, settings.events_exchange, exchange_type="topic"
+    )
+    dlx_exchange = await declare_exchange(
+        channel, settings.dead_letter_exchange, exchange_type="direct"
+    )
+    queues: dict[str, Any] = {}
     for task_type in TASK_TYPES:
         queue_name = task_queue_for(settings, task_type)
         dead_letter = dlq_name(task_type)
-        declare_queue(
+        queue = await declare_queue(
             channel,
             queue_name,
             arguments={
@@ -145,11 +151,12 @@ def declare_task_topology(channel: Any, settings: TaskQueueSettings) -> None:
                 "x-dead-letter-routing-key": dead_letter,
             },
         )
-        bind_queue(channel, queue_name, settings.exchange, task_type)
-        declare_queue(channel, dead_letter)
-        bind_queue(channel, dead_letter, settings.dead_letter_exchange, dead_letter)
+        queues[queue_name] = queue
+        await bind_queue(queue, tasks_exchange, task_type)
+        dead_queue = await declare_queue(channel, dead_letter)
+        await bind_queue(dead_queue, dlx_exchange, dead_letter)
         for delay in settings.retry_delays_seconds:
-            declare_queue(
+            await declare_queue(
                 channel,
                 retry_queue_name(task_type, delay),
                 arguments={
@@ -158,6 +165,12 @@ def declare_task_topology(channel: Any, settings: TaskQueueSettings) -> None:
                     "x-dead-letter-routing-key": task_type,
                 },
             )
+    return {
+        "tasks": tasks_exchange,
+        "events": events_exchange,
+        "dlx": dlx_exchange,
+        "queues": queues,
+    }
 
 
 class TaskMessage(NamedTuple):
@@ -179,48 +192,48 @@ class _Depth:
 
 
 class RabbitMqTaskPublisher:
-    """``TaskQueuePublisher`` 的阻塞式 pika 适配器（线程安全连接）。"""
+    """``TaskQueuePublisher`` 的 aio-pika 异步适配器。"""
 
     def __init__(self, settings: TaskQueueSettings) -> None:
         self._settings = settings
         self._conn: Any = None
         self._channel: Any = None
-        self._pika: Any = None
-        self._confirms: queue.Queue[Any] = queue.Queue()
-        self._lock = threading.Lock()
+        self._aio_pika: Any = None
+        self._exchanges: dict[str, Any] = {}
+        self._lock = asyncio.Lock()
 
     @property
     def is_open(self) -> bool:
-        return self._conn is not None and bool(getattr(self._conn, "is_open", False))
+        return self._conn is not None and not bool(getattr(self._conn, "is_closed", True))
 
-    def connect(self) -> None:
-        with self._lock:
-            self._connect_locked()
+    async def connect(self) -> None:
+        async with self._lock:
+            await self._connect_locked()
 
-    def _connect_locked(self) -> None:
-        self.close()
-        pika = import_pika()
-        params = build_connection_parameters(
-            pika,
+    async def _connect_locked(self) -> None:
+        await self._close_locked()
+        aio_pika = import_aio_pika()
+        connection = await connect(
             self._settings.url.get_secret_value(),
             password=self._settings.effective_password,
             vhost=self._settings.vhost,
         )
-        connection = pika.Connection(params, timeout=CONNECT_TIMEOUT_SECONDS)
         channel: Any = None
-        confirms: queue.Queue[Any] = queue.Queue()
         try:
-            channel = connection.channel()
-            declare_task_topology(channel, self._settings)
-            channel.confirm_delivery(confirms.put, timeout=CONFIRM_TIMEOUT_SECONDS)
-        except Exception:
-            close_quietly(channel)
-            close_quietly(connection)
+            channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
+            topology = await declare_task_topology(channel, self._settings)
+        except BaseException:
+            await close_quietly(channel)
+            await close_quietly(connection)
             raise
-        self._conn, self._channel, self._pika = connection, channel, pika
-        self._confirms = confirms
+        self._conn, self._channel, self._aio_pika = connection, channel, aio_pika
+        self._exchanges = {
+            self._settings.exchange: topology["tasks"],
+            self._settings.events_exchange: topology["events"],
+            self._settings.dead_letter_exchange: topology["dlx"],
+        }
 
-    def publish(
+    async def publish(
         self,
         exchange: str,
         routing_key: str,
@@ -229,57 +242,70 @@ class RabbitMqTaskPublisher:
         message_id: str,
         headers: dict[str, Any],
     ) -> None:
-        with self._lock:
+        async with self._lock:
             if not self.is_open:
-                self._connect_locked()
+                await self._connect_locked()
             channel = self._channel
-            pika = self._pika
-            if channel is None or pika is None:
+            aio_pika = self._aio_pika
+            if channel is None or aio_pika is None:
                 raise TaskQueueError("task-queue: publisher is not connected")
-            properties = pika.BasicProperties(
-                delivery_mode=2,
+            exchange_obj = self._exchanges.get(exchange)
+            if exchange_obj is None:
+                exchange_obj = await channel.get_exchange(exchange, ensure=False)
+            message = aio_pika.Message(
+                body=body.encode("utf-8"),
+                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
                 content_type="application/json",
                 app_id="agent-base",
                 message_id=message_id,
                 timestamp=int(time.time()),
                 headers=headers,
             )
-            channel.basic_publish(exchange, routing_key, body, properties=properties)
             try:
-                frame = self._confirms.get(timeout=CONFIRM_TIMEOUT_SECONDS)
-            except queue.Empty as exc:
+                await exchange_obj.publish(
+                    message,
+                    routing_key,
+                    mandatory=False,
+                    timeout=CONFIRM_TIMEOUT_SECONDS,
+                )
+            except TimeoutError as exc:
                 # 确认超时后旧信道的迟到 confirm 可能污染下一次发布：关掉连接，
                 # 下次发布重新建连（与日志外送的重连口径一致）。
-                self.close()
+                await self._close_locked()
                 raise TimeoutError(
                     f"task-queue: no publisher confirm within {CONFIRM_TIMEOUT_SECONDS} seconds"
                 ) from exc
-            if isinstance(frame.method, pika.spec.Basic.Nack):
-                self.close()
-                raise TaskQueueError("task-queue: broker nacked the publish")
+            except aio_pika.exceptions.DeliveryError as exc:
+                await self._close_locked()
+                raise TaskQueueError("task-queue: broker nacked the publish") from exc
 
-    def queue_depths(self, queues: Sequence[str]) -> dict[str, _Depth]:
-        with self._lock:
+    async def queue_depths(self, queues: Sequence[str]) -> dict[str, _Depth]:
+        async with self._lock:
             if not self.is_open:
-                self._connect_locked()
+                await self._connect_locked()
             channel = self._channel
             if channel is None:
                 raise TaskQueueError("task-queue: publisher is not connected")
             depths: dict[str, _Depth] = {}
             for queue_name in queues:
-                frame = channel.queue_declare(queue_name, passive=True, timeout=1.0)
-                method = getattr(frame, "method", frame)
+                queue = await channel.declare_queue(queue_name, passive=True, timeout=1.0)
+                result = queue.declaration_result
                 depths[queue_name] = _Depth(
-                    ready=int(getattr(method, "message_count", 0) or 0),
-                    consumers=int(getattr(method, "consumer_count", 0) or 0),
+                    ready=int(getattr(result, "message_count", 0) or 0),
+                    consumers=int(getattr(result, "consumer_count", 0) or 0),
                 )
             return depths
 
-    def close(self) -> None:
+    async def close(self) -> None:
+        async with self._lock:
+            await self._close_locked()
+
+    async def _close_locked(self) -> None:
         channel, connection = self._channel, self._conn
-        self._channel = self._conn = self._pika = None
-        close_quietly(channel)
-        close_quietly(connection)
+        self._channel = self._conn = self._aio_pika = None
+        self._exchanges = {}
+        await close_quietly(channel)
+        await close_quietly(connection)
 
 
 class TaskQueuePublisher:
@@ -338,8 +364,7 @@ class TaskQueuePublisher:
             if value:
                 merged_headers[str(key)] = str(value)
         try:
-            await asyncio.to_thread(
-                self._adapter.publish,
+            await self._adapter.publish(
                 self._settings.exchange,
                 task_type,
                 body,
@@ -373,8 +398,7 @@ class TaskQueuePublisher:
             separators=(",", ":"),
         )
         try:
-            await asyncio.to_thread(
-                self._adapter.publish,
+            await self._adapter.publish(
                 self._settings.events_exchange,
                 event_type,
                 body,
@@ -399,7 +423,7 @@ class TaskQueuePublisher:
     async def refresh_depths(self) -> dict[str, _Depth]:
         """查询队列深度（passive declare）；失败记 error 并抛出。"""
         try:
-            depths = await asyncio.to_thread(self._adapter.queue_depths, self._all_queues())
+            depths = await self._adapter.queue_depths(self._all_queues())
         except Exception as exc:
             self._last_error = f"{type(exc).__name__}: {exc}"
             raise TaskQueueError(f"task-queue depth query failed: {self._last_error}") from exc
@@ -423,11 +447,11 @@ class TaskQueuePublisher:
         if self._closed:
             return
         self._closed = True
-        await asyncio.to_thread(self._adapter.close)
+        await self._adapter.close()
 
 
 class RabbitMqTaskSource:
-    """``TaskSource`` 的 pika 适配器：消费任务队列、ack/重试/死信。"""
+    """``TaskSource`` 的 aio-pika 异步适配器：消费任务队列、ack/重试/死信。"""
 
     def __init__(self, settings: TaskQueueSettings, *, queues: Sequence[str] | None = None) -> None:
         self._settings = settings
@@ -438,39 +462,45 @@ class RabbitMqTaskSource:
         )
         self._conn: Any = None
         self._channel: Any = None
-        self._deliveries: queue.Queue[TaskMessage] = queue.Queue()
-        self._confirms: queue.Queue[Any] = queue.Queue()
+        self._aio_pika: Any = None
+        self._default_exchange: Any = None
+        self._deliveries: asyncio.Queue[TaskMessage] = asyncio.Queue()
+        self._messages: dict[int, Any] = {}
 
-    def open(self) -> None:
-        self.close()
-        pika = import_pika()
-        params = build_connection_parameters(
-            pika,
+    async def open(self) -> None:
+        await self.close()
+        try:
+            aio_pika = import_aio_pika()
+        except AmqpError as exc:
+            raise TaskQueueError(str(exc)) from exc
+        connection = await connect(
             self._settings.url.get_secret_value(),
             password=self._settings.effective_password,
             vhost=self._settings.vhost,
         )
-        connection = pika.Connection(params, timeout=CONNECT_TIMEOUT_SECONDS)
         channel: Any = None
-        confirms: queue.Queue[Any] = queue.Queue()
         try:
-            channel = connection.channel()
-            declare_task_topology(channel, self._settings)
-            channel.basic_qos(prefetch_count=self._settings.prefetch_count)
-            # 重试投递必须先拿到 broker confirm 再 ack 原消息，避免原消息
-            # 已确认而重试消息未持久化的空洞。
-            channel.confirm_delivery(confirms.put, timeout=CONFIRM_TIMEOUT_SECONDS)
+            channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
+            topology = await declare_task_topology(channel, self._settings)
+            await channel.set_qos(prefetch_count=self._settings.prefetch_count)
+            default_exchange = await channel.get_exchange("", ensure=False)
+            queues = topology["queues"]
             for queue_name in self._queues:
-                channel.basic_consume(queue_name, self._on_message)
-        except Exception:
-            close_quietly(channel)
-            close_quietly(connection)
+                queue = queues.get(queue_name)
+                if queue is None:
+                    queue = await channel.declare_queue(queue_name, durable=True)
+                await queue.consume(self._on_message)
+        except BaseException:
+            await close_quietly(channel)
+            await close_quietly(connection)
             raise
-        self._conn, self._channel, self._confirms = connection, channel, confirms
+        self._conn, self._channel, self._aio_pika = connection, channel, aio_pika
+        self._default_exchange = default_exchange
 
-    def _on_message(self, channel: Any, method: Any, properties: Any, body: bytes) -> None:
+    async def _on_message(self, incoming: Any) -> None:
+        body = incoming.body
         raw = body.decode("utf-8", errors="replace")
-        headers = dict(getattr(properties, "headers", None) or {})
+        headers = dict(getattr(incoming, "headers", None) or {})
         try:
             parsed = json.loads(raw)
         except ValueError:
@@ -480,14 +510,14 @@ class RabbitMqTaskSource:
         task_type = str(
             parsed.get("task_type")
             or headers.get("task_type")
-            or getattr(method, "routing_key", "")
+            or getattr(incoming, "routing_key", "")
             or "unknown"
         )
         payload = parsed.get("payload")
         if not isinstance(payload, dict):
             payload = {}
         message_id = str(
-            getattr(properties, "message_id", "")
+            getattr(incoming, "message_id", "")
             or parsed.get("message_id")
             or headers.get("message_id")
             or uuid.uuid4().hex
@@ -496,9 +526,11 @@ class RabbitMqTaskSource:
             attempt = int(headers.get("attempt", 0) or 0)
         except (TypeError, ValueError):
             attempt = 0
-        self._deliveries.put(
+        delivery_tag = int(getattr(incoming, "delivery_tag", 0) or 0)
+        self._messages[delivery_tag] = incoming
+        self._deliveries.put_nowait(
             TaskMessage(
-                delivery_tag=int(method.delivery_tag),
+                delivery_tag=delivery_tag,
                 task_type=task_type,
                 payload=payload,
                 message_id=message_id,
@@ -508,65 +540,72 @@ class RabbitMqTaskSource:
             )
         )
 
-    def fetch(self, timeout: float) -> list[TaskMessage]:
+    async def fetch(self, timeout: float) -> list[TaskMessage]:
         try:
-            first = self._deliveries.get(timeout=timeout)
-        except queue.Empty:
-            if self._conn is None or not getattr(self._conn, "is_open", False):
+            first = await asyncio.wait_for(self._deliveries.get(), timeout=timeout)
+        except TimeoutError:
+            if self._conn is None or bool(getattr(self._conn, "is_closed", True)):
                 raise ConnectionError("task-worker: connection to broker is closed") from None
             return []
         return [first]
 
-    def ack(self, message: TaskMessage) -> None:
-        channel = self._require_channel()
-        channel.basic_ack(message.delivery_tag)
+    async def ack(self, message: TaskMessage) -> None:
+        self._require_channel()
+        incoming = self._messages.pop(message.delivery_tag, None)
+        if incoming is None:
+            raise TaskQueueError("task-worker: message is not tracked")
+        await incoming.ack()
 
-    def nack(self, message: TaskMessage, *, requeue: bool = False) -> None:
-        channel = self._require_channel()
-        channel.basic_nack(message.delivery_tag, requeue=requeue)
+    async def nack(self, message: TaskMessage, *, requeue: bool = False) -> None:
+        self._require_channel()
+        incoming = self._messages.pop(message.delivery_tag, None)
+        if incoming is None:
+            raise TaskQueueError("task-worker: message is not tracked")
+        await incoming.nack(requeue=requeue)
 
-    def retry(self, message: TaskMessage, delay_seconds: int) -> None:
+    async def retry(self, message: TaskMessage, delay_seconds: int) -> None:
         """投递到 TTL 重试队列并确认原消息（attempt+1）。"""
-        channel = self._require_channel()
-        pika = import_pika()
+        self._require_channel()
+        aio_pika = self._aio_pika or import_aio_pika()
         headers = dict(message.headers)
         headers["attempt"] = message.attempt + 1
-        properties = pika.BasicProperties(
-            delivery_mode=2,
+        retry_message = aio_pika.Message(
+            body=message.body.encode("utf-8"),
+            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
             content_type="application/json",
             app_id="agent-base",
             message_id=message.message_id,
             timestamp=int(time.time()),
             headers=headers,
         )
-        channel.basic_publish(
-            "",
-            retry_queue_name(message.task_type, delay_seconds),
-            message.body,
-            properties=properties,
-        )
         try:
-            frame = self._confirms.get(timeout=CONFIRM_TIMEOUT_SECONDS)
-        except queue.Empty as exc:
+            await self._default_exchange.publish(
+                retry_message,
+                retry_queue_name(message.task_type, delay_seconds),
+                mandatory=False,
+                timeout=CONFIRM_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
             # 超时后旧信道的迟到 confirm 可能污染下一次重试：关闭连接并
-            # 重置 confirm 队列；原消息未 ack，由 broker 在连接关闭后重投。
-            self.close()
+            # 清空本地投递；原消息未 ack，由 broker 在连接关闭后重投。
+            await self.close()
             raise TaskQueueError("task-worker: retry publish confirm timeout") from exc
-        if isinstance(frame.method, pika.spec.Basic.Nack):
-            raise TaskQueueError("task-worker: broker nacked retry publish")
-        channel.basic_ack(message.delivery_tag)
+        except aio_pika.exceptions.DeliveryError as exc:
+            raise TaskQueueError("task-worker: broker nacked retry publish") from exc
+        await self.ack(message)
 
-    def close(self) -> None:
+    async def close(self) -> None:
         channel, connection = self._channel, self._conn
-        self._channel = self._conn = None
-        self._confirms = queue.Queue()
-        close_quietly(channel)
-        close_quietly(connection)
+        self._channel = self._conn = self._aio_pika = None
+        self._default_exchange = None
+        self._messages.clear()
         while True:
             try:
                 self._deliveries.get_nowait()
-            except queue.Empty:
+            except asyncio.QueueEmpty:
                 break
+        await close_quietly(channel)
+        await close_quietly(connection)
 
     def _require_channel(self) -> Any:
         if self._channel is None:
@@ -575,11 +614,11 @@ class RabbitMqTaskSource:
 
 
 def build_task_queue(settings: TaskQueueSettings) -> TaskQueuePublisher | None:
-    """按配置装配任务发布端；未启用返回 None（不导入 pika）。"""
+    """按配置装配任务发布端；未启用返回 None（不导入 aio-pika）。"""
     if not settings.enabled:
         return None
     try:
-        import_pika()
+        import_aio_pika()
     except AmqpError as exc:
         raise TaskQueueError(str(exc)) from exc
     return TaskQueuePublisher(settings)

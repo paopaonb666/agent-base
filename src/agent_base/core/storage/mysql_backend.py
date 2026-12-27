@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from agent_base.core.storage.ddl import _MYSQL_DDLS
@@ -94,7 +94,7 @@ class CoreMysqlStore(_CoreSqlStoreBase):
 
     def _to_sql_ts(self, seconds: float) -> Any:
         # 会话时区固定 UTC（mysql_pool init_command）：写入 naive UTC。
-        return datetime.fromtimestamp(seconds, tz=timezone.utc).replace(tzinfo=None)
+        return datetime.fromtimestamp(seconds, tz=UTC).replace(tzinfo=None)
 
     def _from_sql_ts(self, value: Any) -> float:
         # pre-1970 的值在 Windows 上 timestamp() 抛 OSError 22（R4-6）：
@@ -103,7 +103,7 @@ class CoreMysqlStore(_CoreSqlStoreBase):
         try:
             dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             return dt.timestamp()
         except (TypeError, ValueError, OSError):
             logger.warning("mysql core store: 无法解析时间戳 %r，按当前时间兜底", value)

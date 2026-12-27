@@ -32,7 +32,7 @@ jobs:
         run: ruff format --check src tests examples packages
 
   typecheck:
-    # mypy 的 python_version 在 pyproject.toml 固定为 3.10，与运行解释器无关；
+    # mypy 的 python_version 在 pyproject.toml 固定为 3.11，与运行解释器无关；
     # 单版本（3.12，CI 主版本）即可覆盖 strict 检查。
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -44,7 +44,7 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
-        # logqueue extra 装上 pika：它的真实类型参与 strict 检查（同 [mcp] extras）。
+        # logqueue extra 装上 aio-pika：它的真实类型参与 strict 检查（同 [mcp] extras）。
         run: |
           pip install -e ".[dev,doc,search,mcp,logqueue]"
           # The memory subsystem is a separate distribution in this repo and is
@@ -112,7 +112,7 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install
         run: |
-          # logqueue extra：integration 标记的日志外送测试需要 pika（否则被 importorskip 跳过）。
+          # logqueue extra：integration 标记的日志外送测试需要 aio-pika（否则被 importorskip 跳过）。
           pip install -e ".[dev,doc,search,mcp,logqueue]"
           # The memory subsystem is a separate distribution in this repo and is
           # not on PyPI: install it editable so the full suite exercises it.
@@ -123,17 +123,14 @@ jobs:
         run: pytest -m "integration or not integration"
 
   test-core:
-    # 跨平台核心集（默认排除 integration）：为 requires-python >=3.10
+    # 跨平台核心集（默认排除 integration）：为 requires-python >=3.11
     # 与"Windows 可用"的宣称提供 CI 背书。
     strategy:
       # 一个矩阵项失败不取消其余项：一次运行就能看到全部平台/版本的结果。
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.13"]
-        exclude:
-          - os: windows-latest
-            python-version: "3.10"
+        python-version: ["3.11", "3.13"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -163,7 +160,7 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
-        # logqueue extra 的 pika 一并审计（可选依赖也是依赖）。
+        # logqueue extra 的 aio-pika 一并审计（可选依赖也是依赖）。
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,doc,search,mcp,logqueue]"

@@ -552,16 +552,23 @@ class LogQueueSettings(BaseModel):
 class TaskQueueSettings(BaseModel):
     """异步任务队列配置节：env 前缀 ``TASK_QUEUE_``（WP3，默认关闭）。
 
-    默认关闭（``TASK_QUEUE_ENABLED=false``）：关闭时不导入 pika、不连
+    默认关闭（``TASK_QUEUE_ENABLED=false``）：关闭时不导入 aio-pika、不连
     RabbitMQ，capture / ingest / scheduler / retention 全部保留进程内
     ``spawn_background`` 回退。开启后按 ``TASK_QUEUE_TASK_TYPES`` 选择
     走队列的任务类型（未列出的仍走进程内）；连不上 RabbitMQ 不阻塞
     启动（与 ADR-015 日志外送同口径），后台重连并在 ``/health`` 报 error。
+
+    D1=A 默认单机单进程：``embedded_worker=true`` 时 API 进程内嵌任务
+    消费者；需要独立扩容 worker 时显式设为 false 并运行
+    ``agent-base-worker``。
     """
 
     model_config = SettingsConfigDict(extra="ignore", validate_default=True)
 
     enabled: bool = False
+    # D1=A：默认在 API 进程内嵌任务消费者（单机单进程）；设为 false 时
+    # 由独立 agent-base-worker 进程消费（可选扩容形态）。
+    embedded_worker: bool = True
     backend: str = "rabbitmq"
     # 连接串（amqp:// | amqps:// TLS）。密码既可内嵌在 URL，也可用独立的
     # TASK_QUEUE_PASSWORD（两者都配时 TASK_QUEUE_PASSWORD 优先）。类型是

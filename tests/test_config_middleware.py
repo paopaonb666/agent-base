@@ -87,6 +87,7 @@ def test_retention_audit_defaults() -> None:
 def test_task_queue_defaults() -> None:
     tq = _settings().task_queue
     assert tq.enabled is False
+    assert tq.embedded_worker is True
     assert tq.backend == "rabbitmq"
     assert tq.url.get_secret_value() == "amqp://agentbase:agentbase@127.0.0.1:5672/%2F"
     assert tq.password.get_secret_value() == ""
@@ -167,6 +168,7 @@ def test_retention_audit_env_lift(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_task_queue_env_lift(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TASK_QUEUE_ENABLED", "true")
+    monkeypatch.setenv("TASK_QUEUE_EMBEDDED_WORKER", "false")
     monkeypatch.setenv("TASK_QUEUE_URL", "amqp://user:pw@rabbit:5672/prod")
     monkeypatch.setenv("TASK_QUEUE_PASSWORD", "secret")
     monkeypatch.setenv("TASK_QUEUE_VHOST", "staging")
@@ -185,6 +187,7 @@ def test_task_queue_env_lift(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TASK_QUEUE_RECONNECT_MAX_SECONDS", "5")
     tq = _settings().task_queue
     assert tq.enabled is True
+    assert tq.embedded_worker is False
     assert tq.url.get_secret_value() == "amqp://user:pw@rabbit:5672/prod"
     assert tq.password.get_secret_value() == "secret"
     assert tq.effective_password == "secret"

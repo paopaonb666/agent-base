@@ -322,8 +322,7 @@ class _TimeoutTool(BaseTool):
                     outcome = "ok"
                     error_text = ""
                     return value
-                # 3.10 上 asyncio.TimeoutError 与内置 TimeoutError 是不同类型，两者都要接住。
-                except (TimeoutError, asyncio.TimeoutError) as exc:
+                except TimeoutError as exc:
                     outcome = "timeout"
                     error_text = f"tool {self.name!r} exceeded {self.timeout}s timeout"
                     if self._should_retry(attempt, attempts, timeout=True):

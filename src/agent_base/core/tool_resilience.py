@@ -30,7 +30,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import random
 import re
@@ -57,12 +56,11 @@ SCHEMA_ERROR_MAX_CHARS = 1000
 
 ErrorClass = str  # "transient" | "schema" | "permanent"
 
-# 瞬时错误的类型基底：内置网络/超时族（asyncio.TimeoutError 在 3.11+
-# 与 TimeoutError 同一类型，3.10 仍需单独列出）。
+# 瞬时错误的类型基底：内置网络/超时族（Python 3.11+ 起 asyncio.TimeoutError
+# 与内置 TimeoutError 是同一类型）。
 _TRANSIENT_BASE_TYPES: tuple[type[BaseException], ...] = (
     ConnectionError,
     TimeoutError,
-    asyncio.TimeoutError,
 )
 
 # 不 import httpx/openai（它们不是基座的直接依赖），按 MRO 名字匹配

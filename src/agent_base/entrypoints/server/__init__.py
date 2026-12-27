@@ -293,11 +293,22 @@ def create_app(
         if scheduler_obj is not None:
             scheduler_obj.start()
         app.state.scheduler = scheduler_obj
+
+        # D1=A：默认单机单进程——任务队列启用且未显式关闭内嵌 worker 时，
+        # 在 API 进程内启动消费者；独立 agent-base-worker 仅作可选扩容。
+        embedded_worker = None
+        if rt.settings.task_queue.enabled and rt.settings.task_queue.embedded_worker:
+            from agent_base.entrypoints.worker import start_embedded_worker
+
+            embedded_worker = start_embedded_worker(rt)
+        app.state.task_worker = embedded_worker
         try:
             yield
         finally:
             # H4：优雅关闭必须释放运行时资源（MySQL 池、httpx client、
             # toollog 写线程），否则全部泄漏到进程退出。
+            if embedded_worker is not None:
+                await embedded_worker.stop()
             if scheduler_obj is not None:
                 await scheduler_obj.stop()
             await rt.close()

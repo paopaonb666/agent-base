@@ -37,13 +37,18 @@ from typing import Any, NamedTuple, Protocol
 from pydantic import ValidationError
 
 from agent_base.core.config import LogQueueSettings, Settings
+from agent_base.extensions.amqp import (
+    CLOSE_TIMEOUT_SECONDS,
+    AioPikaRunner,
+    close_quietly,
+    connect,
+)
 from agent_base.extensions.logqueue import (
     CONNECT_TIMEOUT_SECONDS,
     LogQueueError,
-    build_connection_parameters,
     declare_topology,
     endpoint,
-    import_pika,
+    import_aio_pika,
 )
 
 # 每轮等首条消息的上限（秒）：到期返回空批，循环回去再看连接是否还活着。
@@ -90,52 +95,68 @@ class LogSink(Protocol):
 
 
 class RabbitMqSource:
-    """``MessageSource`` 的 pika 适配器，刻意做薄（同 ``RabbitMqPublisher``）。
+    """``MessageSource`` 的 aio-pika 适配器（同步外观 + 专属事件循环线程）。
 
-    消费循环在调用线程里（``fetch`` 阻塞等待本地队列）；pika 的 IOLoop 在
-    它自己的后台线程，投递回调在信道的工作线程上执行——回调只把消息放进
-    本地队列，不做任何阻塞操作。
+    消费循环在调用线程里（``fetch`` 阻塞等待本地队列）；aio-pika 连接绑定
+    在 ``AioPikaRunner`` 的专属事件循环线程上，投递回调只把消息放进本地
+    队列，不做任何阻塞操作。
     """
 
     def __init__(self, settings: LogQueueSettings, *, batch_size: int = 100) -> None:
         self._settings = settings
         self._batch_size = batch_size
+        self._runner: AioPikaRunner | None = None
         self._conn: Any = None
         self._channel: Any = None
         self._deliveries: queue.Queue[Message] = queue.Queue()
+        self._messages: dict[int, Any] = {}
 
     def open(self) -> None:
         """建连 → 声明与发布端相同的拓扑 → 设 prefetch → 开始消费；任一步失败都抛。"""
         # 重连前先关掉旧连接并丢弃旧信道的本地投递队列：delivery_tag 是信道
         # 作用域的，旧消息若留到新信道上确认会误确认别的消息。
         self.close()
-        pika = import_pika()
-        connection = pika.Connection(
-            build_connection_parameters(pika, self._settings), timeout=CONNECT_TIMEOUT_SECONDS
+        runner = AioPikaRunner("log-consumer-amqp")
+        try:
+            conn, channel = runner.run(self._open_async(), timeout=CONNECT_TIMEOUT_SECONDS + 1.0)
+        except Exception:
+            runner.close()
+            raise
+        self._runner, self._conn, self._channel = runner, conn, channel
+
+    async def _open_async(self) -> tuple[Any, Any]:
+        import_aio_pika()
+        connection = await connect(
+            self._settings.url.get_secret_value(),
+            password=self._settings.password.get_secret_value(),
+            vhost=self._settings.vhost,
         )
         channel: Any = None
         try:
-            channel = connection.channel()
-            declare_topology(channel, self._settings)
+            channel = await connection.channel(publisher_confirms=False)
+            _exchange, queue = await declare_topology(channel, self._settings)
             # prefetch = 批大小：最多先取一批未确认的消息，写盘失败重投时
             # 不会压太多；也让空闲的消费者不多占消息。
-            channel.basic_qos(prefetch_count=self._batch_size)
-            channel.basic_consume(self._settings.queue, self._on_message)
-        except Exception:
-            # 半开的连接不能留。
-            _close(channel)
-            _close(connection)
+            await channel.set_qos(prefetch_count=self._batch_size)
+            await queue.consume(self._on_message)
+        except BaseException:
+            # 半开的连接不能留（含取消）。
+            await close_quietly(channel)
+            await close_quietly(connection)
             raise
-        self._conn, self._channel = connection, channel
+        return connection, channel
 
-    def _on_message(self, channel: Any, method: Any, properties: Any, body: bytes) -> None:
-        # 在 pika 的信道工作线程上执行：只入队。解码永不失败（坏字节替换）。
-        message_id = str(getattr(properties, "message_id", "") or "")
+    async def _on_message(self, incoming: Any) -> None:
+        # 在 aio-pika 的事件循环线程上执行：只入队。解码永不失败（坏字节替换）。
+        body = incoming.body
+        message_id = str(getattr(incoming, "message_id", "") or "")
         if not message_id:
             message_id = hashlib.sha256(body).hexdigest()
+        delivery_tag = int(getattr(incoming, "delivery_tag", 0) or 0)
+        self._messages[delivery_tag] = incoming
         self._deliveries.put(
             Message(
-                method.delivery_tag,
+                delivery_tag,
                 body.decode("utf-8", errors="replace"),
                 message_id,
             )
@@ -151,7 +172,7 @@ class RabbitMqSource:
         try:
             first = self._deliveries.get(timeout=timeout)
         except queue.Empty:
-            if self._conn is None or not self._conn.is_open:
+            if self._conn is None or bool(getattr(self._conn, "is_closed", True)):
                 raise ConnectionError("log-consumer: connection to broker is closed") from None
             return []
         batch = [first]
@@ -166,39 +187,58 @@ class RabbitMqSource:
         return batch
 
     def ack(self, messages: Sequence[Message]) -> None:
-        channel = self._require_channel()
+        self._require_channel()
+        self._require_runner().run(self._ack_async(messages))
+
+    async def _ack_async(self, messages: Sequence[Message]) -> None:
         for message in messages:
-            channel.basic_ack(message.delivery_tag)
+            incoming = self._messages.pop(message.delivery_tag, None)
+            if incoming is not None:
+                await incoming.ack()
 
     def nack(self, messages: Sequence[Message]) -> None:
         """整批重投（``requeue=True``）：只有写盘失败才走这里。"""
-        channel = self._require_channel()
+        self._require_channel()
+        self._require_runner().run(self._nack_async(messages))
+
+    async def _nack_async(self, messages: Sequence[Message]) -> None:
         for message in messages:
-            channel.basic_nack(message.delivery_tag, requeue=True)
+            incoming = self._messages.pop(message.delivery_tag, None)
+            if incoming is not None:
+                await incoming.nack(requeue=True)
 
     def close(self) -> None:
         """幂等，不抛。未确认的消息随信道关闭由 broker 重投。"""
-        channel, connection = self._channel, self._conn
-        self._channel = self._conn = None
-        _close(channel)
-        _close(connection)
+        runner, channel, connection = self._runner, self._channel, self._conn
+        self._runner = self._channel = self._conn = None
+        self._messages.clear()
         while True:
             try:
                 self._deliveries.get_nowait()
             except queue.Empty:
                 break
+        if runner is not None:
+            with contextlib.suppress(Exception):
+                runner.run(
+                    self._close_async(channel, connection),
+                    timeout=CLOSE_TIMEOUT_SECONDS + 1.0,
+                )
+            runner.close()
+
+    @staticmethod
+    async def _close_async(channel: Any, connection: Any) -> None:
+        await close_quietly(channel)
+        await close_quietly(connection)
 
     def _require_channel(self) -> Any:
         if self._channel is None:
             raise LogQueueError("log-consumer: source is not open")
         return self._channel
 
-
-def _close(target: Any) -> None:
-    """关闭一个 pika 对象（信道或连接），吞掉异常。"""
-    if target is not None:
-        with contextlib.suppress(Exception):
-            target.close()
+    def _require_runner(self) -> AioPikaRunner:
+        if self._runner is None:
+            raise LogQueueError("log-consumer: source is not open")
+        return self._runner
 
 
 class JsonlSink:
@@ -325,7 +365,7 @@ class LogConsumer:
                 else:
                     self._sleep(self._retry_delay)
             except LogQueueError:
-                # 配置类错误（缺 pika 等）：重试没有意义，任何模式下都直接抛给入口。
+                # 配置类错误（缺 aio-pika 等）：重试没有意义，任何模式下都直接抛给入口。
                 raise
             except Exception as exc:
                 if once is not None:

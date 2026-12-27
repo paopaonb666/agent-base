@@ -25,6 +25,7 @@ from pydantic import ValidationError
 
 from agent_base.core.config import LogQueueSettings, Settings, SettingsError, _url_password
 from agent_base.extensions import logqueue
+from agent_base.extensions.amqp import AioPikaRunner
 from agent_base.extensions.logqueue import (
     FIELD_MAX_CHARS,
     LogQueueError,
@@ -38,13 +39,14 @@ from agent_base.extensions.logqueue import (
 )
 from agent_base.extensions.observability import JsonFormatter, request_id
 from fakes import (
+    FakeAioPika,
+    FakeAioPikaChannel,
+    FakeAioPikaConnection,
+    FakeAioPikaExchange,
+    FakeAioPikaIncomingMessage,
+    FakeAioPikaQueue,
     FakeAmqpBroker,
     FakeLogQueuePublisher,
-    FakePika,
-    FakePikaChannel,
-    FakePikaConnection,
-    _FakeBasicAck,
-    _FakeFrame,
 )
 
 # ── 7.2 配置用例 ─────────────────────────────────────────────────────────
@@ -174,17 +176,20 @@ def test_config_production_error_does_not_name_the_password() -> None:
     assert "agentbase" not in str(exc_info.value)
 
 
-def test_build_connection_parameters_applies_vhost_override() -> None:
-    """LOG_QUEUE_VHOST 非空时覆盖 URL 内嵌 vhost（多环境隔离）。"""
-    fake_pika = FakePika(FakeAmqpBroker())
-    params = logqueue.build_connection_parameters(
-        fake_pika, LogQueueSettings(url="amqp://u:p@127.0.0.1:5672/%2F", vhost="prod")
+def test_build_connection_url_applies_vhost_and_password_override() -> None:
+    """LOG_QUEUE_VHOST / LOG_QUEUE_PASSWORD 非空时覆盖 URL 内嵌值（多环境隔离）。"""
+    url = logqueue.build_connection_url(
+        LogQueueSettings(url="amqp://u:p@127.0.0.1:5672/%2F", vhost="prod")
     )
-    assert params.virtual_host == "prod"
-    default = logqueue.build_connection_parameters(
-        fake_pika, LogQueueSettings(url="amqp://u:p@127.0.0.1:5672/%2F")
+    assert url == "amqp://u:p@127.0.0.1:5672/prod"
+    default = logqueue.build_connection_url(LogQueueSettings(url="amqp://u:p@127.0.0.1:5672/%2F"))
+    assert default == "amqp://u:p@127.0.0.1:5672/%2F"
+    bare = logqueue.build_connection_url(LogQueueSettings(url="amqp://127.0.0.1:5672/%2F"))
+    assert bare == "amqp://127.0.0.1:5672/%2F"
+    overridden = logqueue.build_connection_url(
+        LogQueueSettings(url="amqp://u:p@127.0.0.1:5672/%2F", password="p@ss word", vhost="prod")
     )
-    assert default.virtual_host == "/"
+    assert overridden == "amqp://u:p%40ss%20word@127.0.0.1:5672/prod"
 
 
 def test_config_url_password_tolerates_malformed_url() -> None:
@@ -459,13 +464,13 @@ async def test_closed_handler_ignores_records() -> None:
 
 
 def test_disabled_builds_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """未启用零开销：返回 None，且全程不导入 pika（任何导入都会失败）。"""
-    monkeypatch.setitem(sys.modules, "pika", None)
+    """未启用零开销：返回 None，且全程不导入 aio-pika（任何导入都会失败）。"""
+    monkeypatch.setitem(sys.modules, "aio_pika", None)
     assert build_log_queue(LogQueueSettings()) is None
 
 
-def test_enabled_without_pika_fails_fast(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "pika", None)
+def test_enabled_without_aio_pika_fails_fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "aio_pika", None)
     with pytest.raises(LogQueueError, match=re.escape("[logqueue]")):
         build_log_queue(LogQueueSettings(enabled=True))
 
@@ -701,14 +706,14 @@ async def test_background_thread_ships_and_stops() -> None:
 
 
 async def test_build_enabled_wires_publisher(monkeypatch: pytest.MonkeyPatch) -> None:
-    """启用路径：导入 pika、以 RabbitMqPublisher 装配转发器、处理器挂名就绪。"""
-    fake_pika = FakePika(FakeAmqpBroker())
-    monkeypatch.setitem(sys.modules, "pika", fake_pika)  # 不依赖本机装没装 extra
+    """启用路径：导入 aio_pika、以 RabbitMqPublisher 装配转发器、处理器挂名就绪。"""
+    fake_aio_pika = FakeAioPika(FakeAmqpBroker())
+    monkeypatch.setitem(sys.modules, "aio_pika", fake_aio_pika)  # 不依赖本机装没装 extra
     # raising=False：RabbitMqPublisher 在阶段 4 才落位，本锁只关心装配接线。
     monkeypatch.setattr(logqueue, "RabbitMqPublisher", FakeLogQueuePublisher, raising=False)
     forwarder = build_log_queue(LogQueueSettings(enabled=True, flush_interval_seconds=0.01))
     assert forwarder is not None
-    assert logqueue.import_pika() is fake_pika
+    assert logqueue.import_aio_pika() is fake_aio_pika
     assert isinstance(FakeLogQueuePublisher(), LogQueuePublisher)
     assert isinstance(forwarder.handler, LogQueueHandler)
     assert forwarder.handler.get_name() == "agent_base.logqueue"
@@ -716,14 +721,14 @@ async def test_build_enabled_wires_publisher(monkeypatch: pytest.MonkeyPatch) ->
     await forwarder.aclose()
 
 
-# ── RabbitMqPublisher：pika 适配器（假 pika 模块，不碰网络） ───────────────
+# ── RabbitMqPublisher：aio-pika 适配器（假 aio_pika 模块，不碰网络） ───────
 
 
 @pytest.fixture
 def broker(monkeypatch: pytest.MonkeyPatch) -> FakeAmqpBroker:
-    """把 pika 换成内存 broker 替身：``import pika`` 取回的就是它。"""
+    """把 aio_pika 换成内存 broker 替身：``import aio_pika`` 取回的就是它。"""
     fake_broker = FakeAmqpBroker()
-    monkeypatch.setitem(sys.modules, "pika", FakePika(fake_broker))
+    monkeypatch.setitem(sys.modules, "aio_pika", FakeAioPika(fake_broker))
     return fake_broker
 
 
@@ -737,14 +742,11 @@ def test_publisher_connect_declares_topology_and_confirms(broker: FakeAmqpBroker
     """建连后幂等声明同一套拓扑（均持久化）并开启 publisher confirm。"""
     _connected(broker)
     [connection] = broker.connections
-    assert connection.parameters.blocked_connection_timeout == (
-        logqueue.BLOCKED_CONNECTION_TIMEOUT_SECONDS
-    )
     [channel] = connection.channels
+    assert channel.publisher_confirms is True
     assert channel.declared_exchanges == [("agent-base.logs", "direct", {"durable": True})]
     assert channel.declared_queues == [("agent-base.logs.app", {"durable": True})]
     assert channel.declared_binds == [("agent-base.logs.app", "agent-base.logs", "app")]
-    assert channel.confirm_callback is not None
 
 
 def test_publisher_password_override_beats_url(broker: FakeAmqpBroker) -> None:
@@ -806,6 +808,55 @@ def test_publisher_connect_failure_releases_connection(broker: FakeAmqpBroker, s
     assert all(connection.closed for connection in broker.connections)
 
 
+def test_publisher_connect_timeout_closes_partial_connection(
+    broker: FakeAmqpBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """建连超时取消拓扑声明：半开连接必须关闭，不能留给后续探测泄漏。"""
+
+    async def slow_declare(self: Any, *args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(FakeAioPikaChannel, "declare_exchange", slow_declare)
+    monkeypatch.setattr(logqueue, "CONNECT_TIMEOUT_SECONDS", 0.05)
+    with pytest.raises(TimeoutError):
+        RabbitMqPublisher(LogQueueSettings(enabled=True)).connect()
+    assert all(connection.closed for connection in broker.connections)
+
+
+def test_aio_pika_runner_timeout_waits_for_cancellation_cleanup() -> None:
+    """run 超时后必须等协程取消清理完成，再让调用方停掉事件循环。"""
+    runner = AioPikaRunner("test-amqp")
+    started = threading.Event()
+    cleaned: list[bool] = []
+    errors: list[BaseException] = []
+
+    async def slow() -> None:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)
+            cleaned.append(True)
+            raise
+
+    def run() -> None:
+        try:
+            runner.run(slow(), timeout=0.2)
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+        assert started.wait(timeout=2.0)
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], TimeoutError)
+        assert cleaned == [True]
+    finally:
+        runner.close()
+
+
 def test_publisher_reconnect_closes_previous_connection(broker: FakeAmqpBroker) -> None:
     """发布失败后重连：旧连接必须关闭，不能泄漏。"""
     publisher = _connected(broker)
@@ -818,22 +869,21 @@ def test_publisher_reconnect_closes_previous_connection(broker: FakeAmqpBroker) 
     assert broker.connections[1].closed is False
 
 
-def test_publisher_reconnect_discards_stale_confirm_frames(
+def test_publisher_reconnect_after_confirm_timeout_closes_old_connection(
     broker: FakeAmqpBroker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """旧信道迟到的 confirm 帧不能误确认新连接上的发布。"""
+    """确认超时后重连：旧连接关闭，新连接上的发布不受旧信道影响。"""
     monkeypatch.setattr(logqueue, "CONFIRM_TIMEOUT_SECONDS", 0.05)
     publisher = _connected(broker)
-    old_channel = broker.connections[0].channels[0]
     broker.withhold_confirm = True
     with pytest.raises(TimeoutError, match="no publisher confirm"):
         publisher.publish(["a"])
-    assert old_channel.confirm_callback is not None
-    old_channel.confirm_callback(_FakeFrame(_FakeBasicAck(1)))
     publisher.connect()
-    broker.withhold_confirm = True
-    with pytest.raises(TimeoutError, match="no publisher confirm"):
-        publisher.publish(["b"])
+    assert len(broker.connections) == 2
+    assert broker.connections[0].closed is True
+    broker.withhold_confirm = False
+    publisher.publish(["b"])
+    assert broker.published[-1][2] == "b"
 
 
 def test_publisher_keepalive_checks_liveness(broker: FakeAmqpBroker) -> None:
@@ -850,8 +900,8 @@ def test_publisher_close_swallows_errors(broker: FakeAmqpBroker) -> None:
     publisher.close()
 
 
-def test_forwarder_ships_through_pika_adapter(broker: FakeAmqpBroker) -> None:
-    """转发器 + 真 RabbitMqPublisher + 假 pika：入队的行原样到达交换机；空闲期发现死连接即重连。"""
+def test_forwarder_ships_through_aio_pika_adapter(broker: FakeAmqpBroker) -> None:
+    """转发器 + 真 RabbitMqPublisher + 假 aio_pika：入队的行到达交换机；死连接即重连。"""
     settings = LogQueueSettings(enabled=True, flush_interval_seconds=0.001)
     forwarder = LogQueueForwarder(
         settings, RabbitMqPublisher(settings), start_thread=False, sleep=lambda _d: None
@@ -870,7 +920,9 @@ def test_forwarder_ships_through_pika_adapter(broker: FakeAmqpBroker) -> None:
     assert forwarder.health() == "ok"
 
 
-async def test_build_enabled_uses_real_adapter_with_fake_pika(broker: FakeAmqpBroker) -> None:
+async def test_build_enabled_uses_real_adapter_with_fake_aio_pika(
+    broker: FakeAmqpBroker,
+) -> None:
     """启用路径端到端（无线程时序依赖以外的真实接线）：后台线程经适配器建连并发布。"""
     forwarder = build_log_queue(LogQueueSettings(enabled=True, flush_interval_seconds=0.01))
     assert forwarder is not None
@@ -892,63 +944,66 @@ async def test_build_enabled_uses_real_adapter_with_fake_pika(broker: FakeAmqpBr
     assert all(connection.closed for connection in broker.connections)
 
 
-# ── 替身保真锁：假 pika 必须与真 pika 同形（装了 extra 才跑，不需要 broker） ──
+# ── 替身保真锁：假 aio_pika 必须与真 aio_pika 同形（装了 extra 才跑，不需要 broker） ──
 
 
-def _attr_kind(cls: type, name: str) -> str:
-    attr = inspect.getattr_static(cls, name, None)
-    if attr is None:
-        return "missing"
-    return "property" if isinstance(attr, property) else "method"
+def test_fake_aio_pika_matches_real_aio_pika_shape() -> None:
+    """凡适配器用到的入口，关键字参数要能同时绑定到真 aio-pika 与替身的签名。"""
+    aio_pika = pytest.importorskip("aio_pika")
+    fake = FakeAioPika(FakeAmqpBroker())
 
-
-def test_fake_pika_matches_real_pika_shape() -> None:
-    """背景：假 pika 曾把 ``is_open`` 写成方法，而真 pika 里它是 property——单测全绿，
-    真连即炸（``TypeError: 'bool' object is not callable``，验收步骤 6 抓到）。
-
-    本锁不需要 broker：凡两个适配器用到的入口，属性种类与调用参数名都要能
-    对上真 pika 的签名；对不上说明替身漂了，单测的绿就不可信。
-    """
-    pika = pytest.importorskip("pika")
-    from pika.adapters.thread_safe_connection import Channel, Connection
-
-    for real, fake in ((Connection, FakePikaConnection), (Channel, FakePikaChannel)):
-        for name in ("is_open", "is_closed", "close"):
-            assert _attr_kind(real, name) == _attr_kind(fake, name), f"{real.__name__}.{name}"
-        assert _attr_kind(real, "is_open") == "property"
-    assert _attr_kind(Connection, "channel") == _attr_kind(FakePikaConnection, "channel")
-
-    # 适配器实际发出的调用：关键字参数能绑定到真 pika 的签名，也能绑定到替身的签名。
-    params = pika.URLParameters("amqp://agentbase:agentbase@127.0.0.1:5672/%2F")
-    inspect.signature(Connection).bind(params, timeout=10.0)
-    channel_calls = {
-        "exchange_declare": {"exchange": "x", "exchange_type": "direct", "durable": True},
-        "queue_declare": {"queue": "q", "durable": True},
-        "queue_bind": {"queue": "q", "exchange": "x", "routing_key": "app"},
-        "confirm_delivery": {"ack_nack_callback": lambda frame: None, "timeout": 5.0},
-        "basic_publish": {
-            "exchange": "x",
-            "routing_key": "app",
-            "body": "{}",
-            "properties": None,
-        },
-        "basic_qos": {"prefetch_count": 100},
-        "basic_consume": {"queue": "q", "on_message_callback": lambda *args: None},
-        "basic_ack": {"delivery_tag": 1},
-        "basic_nack": {"delivery_tag": 1, "requeue": True},
-        "queue_delete": {"queue": "q"},
+    inspect.signature(aio_pika.connect).bind("amqp://u:p@127.0.0.1:5672/%2F", timeout=10.0)
+    inspect.signature(FakeAioPika.connect).bind(fake, "amqp://u:p@127.0.0.1:5672/%2F", timeout=10.0)
+    message_kwargs = {
+        "delivery_mode": 2,
+        "content_type": "application/json",
+        "app_id": "agent-base",
+        "message_id": "0" * 32,
+        "timestamp": 1,
+        "headers": {"request_id": "rid"},
     }
-    for name, kwargs in channel_calls.items():
-        inspect.signature(getattr(Channel, name)).bind(None, **kwargs)
-        inspect.signature(getattr(FakePikaChannel, name)).bind(None, **kwargs)
-    credentials = pika.PlainCredentials(params.credentials.username, "pw")
-    assert (credentials.username, credentials.password) == ("agentbase", "pw")
-    properties = pika.BasicProperties(
-        delivery_mode=2, content_type="application/json", app_id="agent-base", message_id="0" * 32
-    )
-    assert properties.delivery_mode == 2
-    assert isinstance(pika.spec.Basic.Nack, type)
-    assert isinstance(pika.spec.Basic.Ack, type)
+    inspect.signature(aio_pika.Message).bind(b"{}", **message_kwargs)
+    inspect.signature(FakeAioPika.Message).bind(b"{}", **message_kwargs)
+
+    calls = [
+        (
+            aio_pika.Connection,
+            FakeAioPikaConnection,
+            "channel",
+            (),
+            {"publisher_confirms": True, "on_return_raises": True},
+        ),
+        (
+            aio_pika.Channel,
+            FakeAioPikaChannel,
+            "declare_exchange",
+            ("x",),
+            {"type": "direct", "durable": True},
+        ),
+        (
+            aio_pika.Channel,
+            FakeAioPikaChannel,
+            "declare_queue",
+            ("q",),
+            {"durable": True, "arguments": None},
+        ),
+        (aio_pika.Channel, FakeAioPikaChannel, "get_exchange", ("",), {"ensure": False}),
+        (aio_pika.Channel, FakeAioPikaChannel, "set_qos", (), {"prefetch_count": 100}),
+        (aio_pika.Queue, FakeAioPikaQueue, "bind", ("x", "app"), {}),
+        (aio_pika.Queue, FakeAioPikaQueue, "consume", (lambda msg: None,), {}),
+        (
+            aio_pika.Exchange,
+            FakeAioPikaExchange,
+            "publish",
+            (None, "app"),
+            {"mandatory": False, "timeout": 5.0},
+        ),
+        (aio_pika.IncomingMessage, FakeAioPikaIncomingMessage, "ack", (), {}),
+        (aio_pika.IncomingMessage, FakeAioPikaIncomingMessage, "nack", (), {"requeue": True}),
+    ]
+    for real_cls, fake_cls, name, args, kwargs in calls:
+        inspect.signature(getattr(real_cls, name)).bind(None, *args, **kwargs)
+        inspect.signature(getattr(fake_cls, name)).bind(None, *args, **kwargs)
 
 
 # ── WP3：消息属性与队列深度指标 ──────────────────────────────────────────

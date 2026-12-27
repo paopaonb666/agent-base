@@ -21,31 +21,37 @@ ADR-007 把定时/事件触发收进进程内调度器，并明确否决了"消�
 - 任务与请求生命周期耦合，长任务（摄取、夜间批）会与请求争抢事件循环；
 - 领域事件（线程创建、记忆更新、文件摄取）没有统一的发布通道。
 
-同时，ADR-015 已经引入 RabbitMQ 作为日志外送通道，并验证了 pika 线程桥接、
-默认关闭、连不上不阻塞启动的口径。WP3 在此基础上把 RabbitMQ 的定位从
-"仅日志外送"升级为**任务 + 领域事件总线**，但保留默认关闭与进程内回退。
+同时，ADR-015 已经引入 RabbitMQ 作为日志外送通道，并验证了默认关闭、
+连不上不阻塞启动的口径。WP3 在此基础上把 RabbitMQ 的定位从"仅日志外送"
+升级为**任务 + 领域事件总线**，但保留默认关闭与进程内回退。D4=A 起客户端
+统一为 aio-pika（Python ≥ 3.11）。
 
 ## 决策
 
 1. **定位（D2=A）**：RabbitMQ 承载两类消息——
    - **任务队列**：`memory_capture` / `ingest` / `scheduler` / `retention`
-     四类后台任务，由独立 worker 进程消费；
+     四类后台任务，默认由 API 进程内嵌 worker 消费（D1=A），也可显式
+     关闭内嵌 worker 后由独立 `agent-base-worker` 进程消费；
    - **领域事件总线**：`thread.created` / `memory.updated` / `file.ingested`
      等事件经 outbox 发布到 topic 交换机，先只发不消费，后续接审计/通知。
    日志外送（ADR-015）继续保留，使用独立交换机/队列，不与任务混用。
-2. **部署形态（D1=D）**：API 与 worker 分离部署。API 只负责发布任务，
-   worker 通过 `agent-base-worker` 独立进程消费；两者共用同一份 `Settings`
-   与 MySQL/Redis。单进程/未启用队列时，API 保留 `spawn_background` 回退。
+2. **部署形态（D1=A）**：默认单机单进程。`TASK_QUEUE_ENABLED=true` 且
+   `TASK_QUEUE_EMBEDDED_WORKER=true`（默认）时，API 进程在 lifespan 内
+   启动内嵌任务消费者；需要独立扩容 worker 时显式设
+   `TASK_QUEUE_EMBEDDED_WORKER=false` 并运行 `agent-base-worker`。两者共用
+   同一份 `Settings` 与 MySQL/Redis。未启用队列时，API 保留
+   `spawn_background` 回退。
 3. **可靠性口径（D3=A / D5=A）**：任务消息**至少一次**投递 + 消费端幂等。
    - 发布端：持久化消息（`delivery_mode=2`）+ publisher confirm；发布失败
      抛 `TaskQueueError`，调用方回退进程内执行或记录错误；
    - 消费端：成功处理后 ack；失败按退避重投；超过最大尝试次数进死信队列；
    - 幂等：消费前用 `message_id` 在 `task_idempotency` 表占位，已完成直接
      ack，失败释放占位允许重投；并发重复消费时后到者 requeue。
-4. **客户端选型（D4=A，待确认）**：Python 下限 3.10，沿用 ADR-015 的
-   `pika.Connection`（`adapters/thread_safe_connection.py`）线程桥接；所有
-   pika 细节封装在 `extensions/amqp.py` 与 `extensions/taskqueue.py`，升到
-   Python 3.11+ 后可评估 aio-pika，不影响上层接口。
+4. **客户端选型（D4=A）**：Python 下限升到 3.11，RabbitMQ 客户端统一为
+   `aio-pika`（`[logqueue]` extra）。任务队列/worker 走原生异步；日志外送/
+   日志消费保留同步外观，由 `AioPikaRunner` 在专属事件循环线程驱动
+   aio-pika。客户端细节封装在 `extensions/amqp.py`、`extensions/taskqueue.py`
+   与 `extensions/logqueue.py`，不影响上层接口。
 5. **拓扑（全部持久化、幂等声明）**：
    - `agent-base.tasks`（direct）：routing key = task type，绑定四个任务队列
      `tasks.memory_capture` / `tasks.ingest` / `tasks.scheduler` /
@@ -73,9 +79,10 @@ ADR-007 把定时/事件触发收进进程内调度器，并明确否决了"消�
    开启后 `TASK_QUEUE_TASK_TYPES` 决定哪些任务类型走队列（默认四类全开），
    未列出的类型保留进程内回退。发布失败（broker 不可达、confirm 超时/被拒）
    时调用方回退进程内执行，不阻塞请求。
-9. **worker 进程（条目 59–63）**：
-   - 命令 `agent-base-worker`，支持 `--once N`（有界运行）与 `--queues`
-     （逗号分隔队列名或 task type）；
+9. **worker（条目 59–63）**：
+   - 默认内嵌在 API 进程（`TASK_QUEUE_EMBEDDED_WORKER=true`）；独立命令
+     `agent-base-worker` 保留为可选扩容形态，支持 `--once N`（有界运行）与
+     `--queues`（逗号分隔队列名或 task type）；
    - `TASK_HANDLERS` 注册表按 task_type 分派；未知类型直接 nack 不重投进 DLQ；
    - 每个任务 `asyncio.wait_for(task_timeout_seconds)`；超时按失败处理；
    - 失败按 `retry_delays_seconds` 投递到 TTL 重试队列（`attempt+1`），超过
@@ -106,9 +113,10 @@ ADR-007 把定时/事件触发收进进程内调度器，并明确否决了"消�
 
 ## 被否方案
 
-- **Celery / Dramatiq**：引入新依赖与独立调度模型，且与现有 pika/ADR-015
-  重复；当前四类任务用轻量注册表 + pika 足够。
-- **aio-pika**：要求 Python ≥ 3.11，项目下限 3.10；先沿用 pika 线程桥接。
+- **Celery / Dramatiq**：引入新依赖与独立调度模型，且与现有 aio-pika/
+  ADR-015 重复；当前四类任务用轻量注册表 + aio-pika 足够。
+- **继续用 pika 线程桥接**：D4=A 已把 Python 下限升到 3.11，统一到
+  aio-pika 可去掉 pika 依赖与双客户端维护成本。
 - **Redis Streams 作为任务队列**：ADR-012 明确 Redis 只做治理状态外置，
   任务/事件与日志共用 RabbitMQ 更符合定位；Redis 故障不应丢任务。
 - **进程内队列 + 多副本**：无法跨进程重试/死信，重启丢任务；不满足 WP3 目标。
@@ -121,7 +129,7 @@ ADR-007 把定时/事件触发收进进程内调度器，并明确否决了"消�
 
 - 后台任务从 API 事件循环解耦，可独立扩容 worker、失败重试、死信可查；
 - 任务与领域事件有统一拓扑、消息属性与脱敏规范；
-- 默认关闭时零行为变化（不导入 pika、不连 broker、全部进程内回退）；
+- 默认关闭时零行为变化（不导入 aio-pika、不连 broker、全部进程内回退）；
 - 发布失败回退进程内执行，broker 故障不阻塞请求；
 - 队列深度与健康状态可观测，积压有文档化告警口径。
 
@@ -131,7 +139,8 @@ ADR-007 把定时/事件触发收进进程内调度器，并明确否决了"消�
   保留期清理（可复用 WP2 审计保留期任务扩展）；
 - 重试队列依赖 RabbitMQ TTL + DLX，消息在重试队列中不可见为"待处理"，
   排查时需同时看主队列、重试队列与 DLQ；
-- worker 与 API 版本需同步升级（消息格式/拓扑变更不向后兼容时需停机窗口）；
+- 内嵌 worker 与 API 同生命周期；独立 worker 与 API 版本需同步升级
+  （消息格式/拓扑变更不向后兼容时需停机窗口）；
 - 单节点 RabbitMQ 是单点；生产高可用需后续集群/quorum queue 方案；
 - `TaskWorker` 的 pending 占位采用"释放后重试占位"，极端并发重复消费时
   可能短暂重复执行，最终由幂等表与业务幂等兜底。

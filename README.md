@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/paopaonb666/agent-base/actions/workflows/ci.yml/badge.svg)](https://github.com/paopaonb666/agent-base/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
+[![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
 
 **简体中文** | [English](README.en.md)
 
@@ -72,7 +72,7 @@ pip-audit）本地与 CI 完全一致，依赖地板锁定（langgraph ≥1.2.6�
 
 ## 环境要求
 
-- Python ≥ 3.10（开发推荐 3.12）
+- Python ≥ 3.11（开发推荐 3.12）
 - 可选：Node.js + pnpm（仅当使用配套前端 agent-base-ui 时）
 
 ## 依赖清单
@@ -139,7 +139,7 @@ docker compose config --quiet  # 仅校验 compose 语法与变量插值
 > MySQL 8.0 与 Redis 7.4 服务容器，`-m "integration or not integration"`
 > 跑全量）与本机显式指定同名 marker 且连接可用时——MySQL 连接参数经
 > `MYSQL_*`、Redis 经 `REDIS_URL` 环境变量传入（探测失败自动 skip）。
-> CI 另有跨平台 test-core job 背书"Windows 可用 / Python ≥3.10"。
+> CI 另有跨平台 test-core job 背书"Windows 可用 / Python ≥3.11"。
 
 ### 配置说明（.env）
 
