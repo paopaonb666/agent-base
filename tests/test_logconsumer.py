@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from collections.abc import Iterator
@@ -31,6 +32,7 @@ from agent_base.entrypoints.logconsumer import (
 from agent_base.extensions.logqueue import RabbitMqPublisher
 from fakes import (
     FakeAioPika,
+    FakeAioPikaChannel,
     FakeAioPikaConnection,
     FakeAmqpBroker,
     FakeMessageSource,
@@ -440,6 +442,26 @@ def test_source_open_failure_releases_connection(broker: FakeAmqpBroker, switch:
     setattr(broker, switch, ConnectionError(f"fake broker: {switch}"))
     with pytest.raises(ConnectionError, match=switch):
         RabbitMqSource(LogQueueSettings()).open()
+    assert all(connection.closed for connection in broker.connections)
+
+
+async def test_source_open_cancellation_closes_partial_connection(
+    broker: FakeAmqpBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """建连阶段被取消（如探活超时）：半开连接必须关闭。"""
+    started = asyncio.Event()
+
+    async def slow_declare(self: Any, *args: Any, **kwargs: Any) -> Any:
+        started.set()
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(FakeAioPikaChannel, "declare_exchange", slow_declare)
+    source = RabbitMqSource(LogQueueSettings())
+    task = asyncio.create_task(source._open_async())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
     assert all(connection.closed for connection in broker.connections)
 
 

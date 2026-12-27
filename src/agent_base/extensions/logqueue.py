@@ -552,7 +552,7 @@ class RabbitMqPublisher:
         try:
             channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
             exchange, _queue = await declare_topology(channel, self._settings)
-        except Exception:
+        except BaseException:
             await close_quietly(channel)
             await close_quietly(connection)
             raise

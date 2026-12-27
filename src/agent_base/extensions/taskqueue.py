@@ -222,7 +222,7 @@ class RabbitMqTaskPublisher:
         try:
             channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
             topology = await declare_task_topology(channel, self._settings)
-        except Exception:
+        except BaseException:
             await close_quietly(channel)
             await close_quietly(connection)
             raise
@@ -490,7 +490,7 @@ class RabbitMqTaskSource:
                 if queue is None:
                     queue = await channel.declare_queue(queue_name, durable=True)
                 await queue.consume(self._on_message)
-        except Exception:
+        except BaseException:
             await close_quietly(channel)
             await close_quietly(connection)
             raise

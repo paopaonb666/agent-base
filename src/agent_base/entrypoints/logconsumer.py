@@ -139,8 +139,8 @@ class RabbitMqSource:
             # 不会压太多；也让空闲的消费者不多占消息。
             await channel.set_qos(prefetch_count=self._batch_size)
             await queue.consume(self._on_message)
-        except Exception:
-            # 半开的连接不能留。
+        except BaseException:
+            # 半开的连接不能留（含取消）。
             await close_quietly(channel)
             await close_quietly(connection)
             raise

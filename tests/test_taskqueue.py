@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from collections.abc import Iterator
@@ -254,6 +255,27 @@ async def test_publisher_connect_failure_marks_error(broker: FakeAmqpBroker) -> 
     await publisher.close()
 
 
+async def test_publisher_connect_cancellation_closes_partial_connection(
+    broker: FakeAmqpBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """建连/拓扑声明被取消（如探活超时）：半开连接必须关闭。"""
+    started = asyncio.Event()
+
+    async def slow_declare(self: Any, *args: Any, **kwargs: Any) -> Any:
+        started.set()
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(FakeAioPikaChannel, "declare_exchange", slow_declare)
+    publisher = RabbitMqTaskPublisher(TaskQueueSettings())
+    task = asyncio.create_task(publisher.connect())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert all(connection.closed for connection in broker.connections)
+    await publisher.close()
+
+
 def test_build_task_queue_respects_switch_and_missing_aio_pika(
     broker: FakeAmqpBroker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -401,6 +423,27 @@ async def test_source_open_failure_releases_connection(broker: FakeAmqpBroker) -
     with pytest.raises(ConnectionError, match="declare failed"):
         await RabbitMqTaskSource(TaskQueueSettings()).open()
     assert all(connection.closed for connection in broker.connections)
+
+
+async def test_source_open_cancellation_closes_partial_connection(
+    broker: FakeAmqpBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """消费端建连/拓扑声明被取消：半开连接必须关闭。"""
+    started = asyncio.Event()
+
+    async def slow_declare(self: Any, *args: Any, **kwargs: Any) -> Any:
+        started.set()
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(FakeAioPikaChannel, "declare_exchange", slow_declare)
+    source = RabbitMqTaskSource(TaskQueueSettings())
+    task = asyncio.create_task(source.open())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert all(connection.closed for connection in broker.connections)
+    await source.close()
 
 
 async def test_build_task_source_uses_configured_queues(broker: FakeAmqpBroker) -> None:

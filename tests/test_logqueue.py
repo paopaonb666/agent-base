@@ -25,6 +25,7 @@ from pydantic import ValidationError
 
 from agent_base.core.config import LogQueueSettings, Settings, SettingsError, _url_password
 from agent_base.extensions import logqueue
+from agent_base.extensions.amqp import AioPikaRunner
 from agent_base.extensions.logqueue import (
     FIELD_MAX_CHARS,
     LogQueueError,
@@ -805,6 +806,55 @@ def test_publisher_connect_failure_releases_connection(broker: FakeAmqpBroker, s
     with pytest.raises(ConnectionError, match=switch):
         RabbitMqPublisher(LogQueueSettings(enabled=True)).connect()
     assert all(connection.closed for connection in broker.connections)
+
+
+def test_publisher_connect_timeout_closes_partial_connection(
+    broker: FakeAmqpBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """建连超时取消拓扑声明：半开连接必须关闭，不能留给后续探测泄漏。"""
+
+    async def slow_declare(self: Any, *args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(FakeAioPikaChannel, "declare_exchange", slow_declare)
+    monkeypatch.setattr(logqueue, "CONNECT_TIMEOUT_SECONDS", 0.05)
+    with pytest.raises(TimeoutError):
+        RabbitMqPublisher(LogQueueSettings(enabled=True)).connect()
+    assert all(connection.closed for connection in broker.connections)
+
+
+def test_aio_pika_runner_timeout_waits_for_cancellation_cleanup() -> None:
+    """run 超时后必须等协程取消清理完成，再让调用方停掉事件循环。"""
+    runner = AioPikaRunner("test-amqp")
+    started = threading.Event()
+    cleaned: list[bool] = []
+    errors: list[BaseException] = []
+
+    async def slow() -> None:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)
+            cleaned.append(True)
+            raise
+
+    def run() -> None:
+        try:
+            runner.run(slow(), timeout=0.2)
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+        assert started.wait(timeout=2.0)
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], TimeoutError)
+        assert cleaned == [True]
+    finally:
+        runner.close()
 
 
 def test_publisher_reconnect_closes_previous_connection(broker: FakeAmqpBroker) -> None:

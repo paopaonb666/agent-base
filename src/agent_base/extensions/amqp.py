@@ -12,6 +12,7 @@ D4=A 起统一使用 ``aio-pika``（Python ≥ 3.11）。任务队列与 worker 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import threading
 from collections.abc import Coroutine
@@ -121,6 +122,7 @@ class AioPikaRunner:
     def __init__(self, name: str = "amqp-loop") -> None:
         self._loop = asyncio.new_event_loop()
         self._closed = False
+        self._tasks: set[asyncio.Task[Any]] = set()
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
         self._thread.start()
 
@@ -129,22 +131,93 @@ class AioPikaRunner:
         self._loop.run_forever()
 
     def run(self, coro: Coroutine[Any, Any, _T], *, timeout: float | None = None) -> _T:
-        """在事件循环线程里执行协程并等待结果。"""
+        """在事件循环线程里执行协程并等待结果。
+
+        超时后取消协程并等待其取消清理完成，再抛出 ``TimeoutError``；
+        否则调用方紧接着 ``close()`` 停掉事件循环，清理协程可能来不及关闭
+        半开的连接。
+        """
         if self._closed:
+            coro.close()
             raise RuntimeError("amqp runner is closed")
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        future: concurrent.futures.Future[_T] = concurrent.futures.Future()
+        task_box: list[asyncio.Task[_T]] = []
+
+        def schedule() -> None:
+            if self._closed:
+                coro.close()
+                if not future.done():
+                    future.set_exception(RuntimeError("amqp runner is closed"))
+                return
+            try:
+                task = self._loop.create_task(coro)
+            except Exception as exc:
+                coro.close()
+                if not future.done():
+                    future.set_exception(exc)
+                return
+            task_box.append(task)
+            self._tasks.add(task)
+
+            def done(t: asyncio.Task[_T]) -> None:
+                self._tasks.discard(t)
+                if future.done():
+                    return
+                if t.cancelled():
+                    future.cancel()
+                    return
+                exc = t.exception()
+                if exc is not None:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(t.result())
+
+            task.add_done_callback(done)
+
+        try:
+            self._loop.call_soon_threadsafe(schedule)
+        except RuntimeError:
+            coro.close()
+            raise
         try:
             return future.result(timeout=timeout)
         except TimeoutError:
-            future.cancel()
+            self._cancel_and_wait(task_box, future)
             raise
 
+    def _cancel_and_wait(
+        self,
+        task_box: list[asyncio.Task[_T]],
+        future: concurrent.futures.Future[_T],
+    ) -> None:
+        def cancel() -> None:
+            if task_box:
+                task_box[0].cancel()
+
+        try:
+            self._loop.call_soon_threadsafe(cancel)
+        except RuntimeError:
+            return
+        with contextlib.suppress(Exception):
+            future.result(timeout=CLOSE_TIMEOUT_SECONDS * 2 + 1.0)
+
     def close(self, timeout: float = CLOSE_TIMEOUT_SECONDS) -> None:
-        """停止事件循环线程；幂等。"""
+        """停止事件循环线程；先取消并等待在途协程清理，幂等。"""
         if self._closed:
             return
         self._closed = True
-        self._loop.call_soon_threadsafe(self._loop.stop)
+
+        async def shutdown() -> None:
+            current = asyncio.current_task()
+            tasks = [task for task in self._tasks if task is not current and not task.done()]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._loop.stop()
+
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(lambda: asyncio.create_task(shutdown()))
         self._thread.join(timeout=timeout)
         if not self._thread.is_alive():
             self._loop.close()
