@@ -189,6 +189,30 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
   本地静态检查 ruff/mypy 通过，冒烟脚本覆盖健康/鉴权/压缩/trace/分页/缓存/
   密钥轮换/上传钩子/故障注入。
 
+### Changed（中间件 D1/D4：内嵌任务 worker 与 Python 3.11/aio-pika）
+
+- **D1=A 单机单进程内嵌任务 worker**：新增配置
+  `TASK_QUEUE_EMBEDDED_WORKER`（默认 `true`）。`TASK_QUEUE_ENABLED=true` 时
+  API 进程在 lifespan 内启动内嵌任务消费者，关停时先停 worker 再关闭运行时；
+  独立 `agent-base-worker` 与 compose `worker` profile 保留为可选扩容形态。
+  **迁移提示**：若仍运行独立 worker，请显式设
+  `TASK_QUEUE_EMBEDDED_WORKER=false`，避免 API 内嵌 worker 与独立 worker
+  重复消费（幂等表会兜底，但会浪费吞吐）；`TASK_QUEUE_ENABLED=false` 默认
+  关闭口径不变，不导入 aio-pika、不连 broker。
+- **D4=A Python 3.11 + aio-pika**：`requires-python` 下限由 3.10 升至 3.11
+  （`agent-base-memory` 同步），ruff/mypy 目标版本与 CI `test-core` 矩阵
+  （3.11/3.13）同步；`[logqueue]` extra 由 `pika` 替换为 `aio-pika>=9.4`。
+  任务队列/worker 改为原生异步 aio-pika；日志外送/日志消费保留同步外观，
+  由 `AioPikaRunner` 在专属事件循环线程驱动 aio-pika。**迁移提示**：部署
+  环境需 Python ≥ 3.11 并重新安装 `.[logqueue]`（不再需要 pika）；
+  `LOG_QUEUE_*` / `TASK_QUEUE_*` 配置键与默认关闭口径保持不变。
+- **取消清理**：AMQP 建连/拓扑声明阶段被取消时关闭半开信道与连接；
+  `AioPikaRunner` 超时后等待取消清理完成，`close()` 先取消并等待在途任务
+  再停事件循环，避免探活超时反复泄漏连接。
+- 更新 `tests/fakes.py` 与日志外送/消费、任务队列、worker 测试；同步
+  ADR-007/015/017、`docs/deployment.md`、`README.md` / `README.en.md`、
+  `CONTRIBUTING.md`、`.env.example` 与 `docker-compose.yml`。
+
 ### Changed（perf：嵌入查询缓存）
 
 - 记忆包 `CachedEmbedding`（0.2.1）：查询侧的单条 embedding 调用（召回 /
