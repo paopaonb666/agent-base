@@ -102,13 +102,17 @@ def _cleanup_run_lock(lock: asyncio.Lock) -> None:
             break
 
 
+class RunLockUnavailable(RuntimeError):
+    """Redis 运行锁不可用，无法建立跨 worker 互斥（调用方应拒绝请求）。"""
+
+
 class RunLock:
     """线程运行权锁：进程内 ``asyncio.Lock`` 或 Redis 分布式锁（带续租）。
 
     调用方只依赖 ``await release()``；``_event_stream`` 在 finally 释放，
-    断连/异常路径都覆盖。分布式锁的续租任务在释放时取消；续租返回
-    False（锁已易主）或 Redis 异常时记 warning 并继续/停止（见
-    ``_renew_loop``）。
+    断连/异常路径都覆盖。分布式锁同时持有进程内门（防止 Redis 故障/恢复
+    窗口内同进程并发），续租任务在释放时取消；续租返回 False（锁已易主）
+    或异常持续超过 TTL 时置 ``lost`` 事件，通知流中止受保护图执行。
     """
 
     def __init__(
@@ -130,6 +134,8 @@ class RunLock:
         self._renewer: asyncio.Task[Any] | None = None
         self._released = False
         self._acquired_at = time.monotonic()
+        self._lost = asyncio.Event()
+        self._last_renewed_at = time.monotonic()
 
     @property
     def distributed(self) -> bool:
@@ -140,6 +146,14 @@ class RunLock:
     def renewing(self) -> bool:
         """续租任务是否仍在运行（测试/诊断用）。"""
         return self._renewer is not None and not self._renewer.done()
+
+    @property
+    def lost(self) -> asyncio.Event:
+        """租约丢失事件：置位后受保护图必须中止。"""
+        return self._lost
+
+    async def wait_lost(self) -> None:
+        await self._lost.wait()
 
     def start_renewal(self) -> None:
         """启动后台续租（仅分布式锁；进程内锁无 TTL 概念）。"""
@@ -163,12 +177,21 @@ class RunLock:
                 )
             except Exception:
                 # 瞬时 Redis 异常不杀续租任务（与 tree_write_lock 同口径）：
-                # 下个心跳重试；只有锁已易主（返回 False）才停手。
+                # 下个心跳重试；但异常持续超过 TTL 时租约已过期，必须置 lost。
+                if time.monotonic() - self._last_renewed_at >= self._ttl_seconds:
+                    logger.warning(
+                        "run lock: 续租持续失败超过 TTL，租约已失效（thread=%s）",
+                        self.thread_id,
+                    )
+                    self._lost.set()
+                    return
                 logger.warning("run lock: 续租请求失败（下个心跳重试）", exc_info=True)
                 continue
             if not renewed:
                 logger.warning("run lock: 锁已易主，停止续租（thread=%s）", self.thread_id)
+                self._lost.set()
                 return
+            self._last_renewed_at = time.monotonic()
 
     async def release(self) -> None:
         """释放运行权（幂等）：取消续租任务，再释放 Redis 锁或进程内锁。"""
@@ -186,7 +209,7 @@ class RunLock:
                 await self._redis.release_lock(redis_keys.run_lock(self.thread_id), self._token)
             except Exception:
                 logger.warning("run lock: 释放失败（TTL 兜底过期）", exc_info=True)
-        elif self._local_lock is not None:
+        if self._local_lock is not None:
             self._local_lock.release()
             _cleanup_run_lock(self._local_lock)
         LOCK_METRICS.observe_hold("run", time.monotonic() - self._acquired_at)
@@ -202,42 +225,47 @@ async def acquire_run_lock(
     """非阻塞认领线程的运行权；已被持有（流在跑）返回 None → 调用方 409。
 
     Redis 在场时用分布式锁（``lock:run:{thread_id}``，非阻塞 SET NX PX，
-    后台续租）；Redis 缺席或故障时回退进程内锁（单进程语义不变）。
-    返回的锁由 ``_event_stream`` 在 finally ``await release()``——断连/
-    异常路径都覆盖。
+    后台续租），并始终持有进程内门；Redis 获取失败抛 ``RunLockUnavailable``
+    （不静默降级）。返回的锁由 ``_event_stream`` 在 finally
+    ``await release()``——断连/异常路径都覆盖。
     """
     started = time.monotonic()
+    local = _run_lock_for(full_thread_id)
+    if local.locked():
+        LOCK_METRICS.timeout("run")
+        return None
+    await local.acquire()
     if redis is not None:
         key = redis_keys.run_lock(full_thread_id)
         try:
             token = await redis.acquire_lock(
                 key, ttl_seconds=ttl_seconds, acquire_timeout_seconds=0.0
             )
-        except Exception:
+        except Exception as exc:
+            local.release()
+            _cleanup_run_lock(local)
             logger.warning(
-                "run lock: Redis 不可用，回退进程内锁（thread=%s）",
+                "run lock: Redis 不可用，拒绝请求（thread=%s）",
                 full_thread_id,
                 exc_info=True,
             )
-        else:
-            LOCK_METRICS.observe_wait("run", time.monotonic() - started)
-            if token is None:
-                LOCK_METRICS.timeout("run")
-                return None
-            lock = RunLock(
-                thread_id=full_thread_id,
-                redis=redis,
-                token=token,
-                ttl_seconds=ttl_seconds,
-                renew_interval=renew_interval,
-            )
-            lock.start_renewal()
-            return lock
-    local = _run_lock_for(full_thread_id)
-    if local.locked():
-        LOCK_METRICS.timeout("run")
-        return None
-    await local.acquire()
+            raise RunLockUnavailable(f"run lock unavailable for {full_thread_id}") from exc
+        if token is None:
+            local.release()
+            _cleanup_run_lock(local)
+            LOCK_METRICS.timeout("run")
+            return None
+        LOCK_METRICS.observe_wait("run", time.monotonic() - started)
+        lock = RunLock(
+            thread_id=full_thread_id,
+            local_lock=local,
+            redis=redis,
+            token=token,
+            ttl_seconds=ttl_seconds,
+            renew_interval=renew_interval,
+        )
+        lock.start_renewal()
+        return lock
     LOCK_METRICS.observe_wait("run", time.monotonic() - started)
     return RunLock(thread_id=full_thread_id, local_lock=local)
 
@@ -602,6 +630,16 @@ async def _event_stream(
         name="sse-producer",
     )
     heartbeat = asyncio.create_task(_heartbeat(queue))
+    lease_watch: asyncio.Task[Any] | None = None
+    if run_lock is not None and run_lock.distributed:
+
+        async def _watch_lease() -> None:
+            await run_lock.wait_lost()
+            producer.cancel()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(ErrorEvent(message="运行锁已失效，本轮已中止"))
+
+        lease_watch = asyncio.create_task(_watch_lease(), name="sse-lease-watch")
     try:
         # 立即发出存活信号，让客户端（和代理）在第一个模型 token
         # 到达之前就知道流已打开。
@@ -618,6 +656,9 @@ async def _event_stream(
         for task in (producer, heartbeat):
             task.cancel()
         internal: list[asyncio.Task[Any]] = [producer, heartbeat]
+        if lease_watch is not None:
+            lease_watch.cancel()
+            internal.append(lease_watch)
         if mirror is not None and mirror.task is not None:
             mirror.task.cancel()
             internal.append(mirror.task)

@@ -21,7 +21,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
@@ -31,6 +31,14 @@ logger = logging.getLogger(__name__)
 
 # 未绑定线程的孤儿附件保留时长（小时），超过后在上传时机会式清理。
 ORPHAN_MAX_AGE_HOURS = 24
+
+
+def _utc_timestamp(value: datetime) -> float:
+    """MySQL 会话时区固定 UTC：naive datetime 按 UTC 解释为 epoch 秒。"""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.timestamp()
+
 
 _MYSQL_DDL = """
 CREATE TABLE IF NOT EXISTS uploaded_files (
@@ -221,7 +229,7 @@ class MysqlUploadedFileStore:
             warning=row[10] or "",
             extracted_text=row[11] or "",
             content=bytes(row[12]) if row[12] is not None else b"",
-            created_at=created.timestamp() if isinstance(created, datetime) else time.time(),
+            created_at=_utc_timestamp(created) if isinstance(created, datetime) else time.time(),
         )
 
     async def save(self, info: UploadedFileInfo) -> None:
@@ -285,7 +293,7 @@ class MysqlUploadedFileStore:
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "DELETE FROM uploaded_files WHERE thread_id = '' AND created_at < %s",
-                (datetime.now() - timedelta(hours=max_age_hours),),
+                (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=max_age_hours),),
             )
             return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 
