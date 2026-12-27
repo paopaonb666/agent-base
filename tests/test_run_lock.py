@@ -110,6 +110,37 @@ async def test_run_lock_renewal_stops_when_lock_lost() -> None:
     await lock.release()
 
 
+async def test_run_lock_watchdog_marks_lost_at_ttl_without_renewal() -> None:
+    """续租失败时看门狗在 TTL 到点即置 lost，不等待下一个心跳。"""
+
+    class _BrokenRenewRedis(FakeRedisService):
+        async def renew_lock(self, key: str, token: str, *, ttl_seconds: int) -> bool:
+            raise ConnectionError("redis down")
+
+    redis = _BrokenRenewRedis()
+    lock = await acquire_run_lock(
+        "chat:watch-1", redis=redis, ttl_seconds=0.05, renew_interval=0.01
+    )
+    assert lock is not None
+    await asyncio.sleep(0.15)
+    assert lock.lost.is_set()
+    await lock.release()
+
+
+async def test_run_lock_cancellation_releases_local_gate() -> None:
+    """Redis 获取期间被取消时释放本地门，后续请求不会永久 409。"""
+
+    class _CancelledRedis:
+        async def acquire_lock(self, key: str, **kwargs: Any) -> str | None:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await acquire_run_lock("chat:cancel-1", redis=_CancelledRedis())  # type: ignore[arg-type]
+    lock = await acquire_run_lock("chat:cancel-1")
+    assert lock is not None
+    await lock.release()
+
+
 async def test_run_lock_redis_failure_rejects_and_releases_local_gate() -> None:
     """Redis 故障时拒绝请求（不静默降级），并释放已拿到的进程内门。"""
     broken = _BrokenRedis()
