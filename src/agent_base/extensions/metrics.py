@@ -242,3 +242,182 @@ class LlmMetrics:
 
 
 LLM_METRICS = LlmMetrics()
+
+
+# 缓存名的封闭枚举（WP1 条目 35）：label 不接纳任意字符串，防基数爆炸。
+CACHE_NAMES: tuple[str, ...] = ("embedding", "snapshot", "bm25", "tool_vectors")
+
+
+class CacheMetrics:
+    """进程内缓存命中/未命中/错误计数（WP1 条目 35）。
+
+    label 只允许 ``CACHE_NAMES`` 中的封闭集合；未发生的序列不渲染，
+    保持 /metrics 输出紧凑。多 worker 下各进程独立计数，聚合在采集侧。
+    """
+
+    def __init__(self) -> None:
+        self._hits: dict[str, int] = {}
+        self._misses: dict[str, int] = {}
+        self._errors: dict[str, int] = {}
+
+    @staticmethod
+    def _check(cache: str) -> None:
+        if cache not in CACHE_NAMES:
+            raise ValueError(f"unknown cache {cache!r}; expected {CACHE_NAMES}")
+
+    def hit(self, cache: str) -> None:
+        self._check(cache)
+        self._hits[cache] = self._hits.get(cache, 0) + 1
+
+    def miss(self, cache: str) -> None:
+        self._check(cache)
+        self._misses[cache] = self._misses.get(cache, 0) + 1
+
+    def error(self, cache: str) -> None:
+        self._check(cache)
+        self._errors[cache] = self._errors.get(cache, 0) + 1
+
+    def render(self) -> str:
+        lines: list[str] = []
+        for cache in CACHE_NAMES:
+            if cache in self._hits:
+                lines.append(f'cache_hits_total{{cache="{cache}"}} {self._hits[cache]}')
+            if cache in self._misses:
+                lines.append(f'cache_misses_total{{cache="{cache}"}} {self._misses[cache]}')
+            if cache in self._errors:
+                lines.append(f'cache_errors_total{{cache="{cache}"}} {self._errors[cache]}')
+        return ("\n".join(lines) + "\n") if lines else ""
+
+
+CACHE_METRICS = CacheMetrics()
+
+
+# Redis 命令类别的封闭枚举（WP1 条目 36）。
+REDIS_COMMANDS: tuple[str, ...] = (
+    "get",
+    "set_ex",
+    "set_nx",
+    "delete",
+    "delete_prefix",
+    "compare_and_delete",
+    "compare_and_set",
+    "publish",
+    "acquire_lock",
+    "release_lock",
+    "renew_lock",
+    "rate_limit",
+    "pipeline",
+)
+
+
+class RedisMetrics(_LabeledHistogram):
+    """Redis 命令延迟直方图 + 失败计数（WP1 条目 36）。
+
+    在 ``RedisService`` 原语层统一埋点：``redis_commands_total{cmd,status}``
+    与 ``redis_command_duration_seconds{cmd}``；``cmd`` 为封闭枚举。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.total_name = "redis_commands_total"
+        self.bucket_prefix = "redis_command_duration_seconds"
+
+    def observe(self, cmd: str, duration: float, *, ok: bool = True) -> None:
+        if cmd not in REDIS_COMMANDS:
+            raise ValueError(f"unknown redis command {cmd!r}; expected {REDIS_COMMANDS}")
+        self._record((cmd, "ok" if ok else "error"), cmd, duration)
+
+    def render(self) -> str:
+        def counter_labels(key: tuple[str, ...]) -> str:
+            cmd, status = key
+            return f'cmd="{cmd}",status="{status}"'
+
+        return self._render(
+            counter_labels, lambda cmd: f'cmd="{cmd}"', trailing_newline_when_empty=False
+        )
+
+
+REDIS_METRICS = RedisMetrics()
+
+
+# 锁名的封闭枚举（WP1 条目 45）。
+LOCK_NAMES: tuple[str, ...] = ("run", "tree", "capture")
+
+
+class LockMetrics:
+    """锁等待/持有直方图 + 超时计数（WP1 条目 45）。"""
+
+    def __init__(self) -> None:
+        self._waits: dict[str, deque[float]] = {}
+        self._holds: dict[str, deque[float]] = {}
+        self._timeouts: dict[str, int] = {}
+
+    @staticmethod
+    def _check(lock: str) -> None:
+        if lock not in LOCK_NAMES:
+            raise ValueError(f"unknown lock {lock!r}; expected {LOCK_NAMES}")
+
+    def observe_wait(self, lock: str, seconds: float) -> None:
+        self._check(lock)
+        self._waits.setdefault(lock, deque(maxlen=MAX_SAMPLES_PER_ROUTE)).append(seconds)
+
+    def observe_hold(self, lock: str, seconds: float) -> None:
+        self._check(lock)
+        self._holds.setdefault(lock, deque(maxlen=MAX_SAMPLES_PER_ROUTE)).append(seconds)
+
+    def timeout(self, lock: str) -> None:
+        self._check(lock)
+        self._timeouts[lock] = self._timeouts.get(lock, 0) + 1
+
+    @staticmethod
+    def _render_histogram(name: str, series: dict[str, deque[float]]) -> list[str]:
+        lines: list[str] = []
+        for lock, durations in sorted(series.items()):
+            for bound in BUCKETS:
+                cum = sum(1 for d in durations if d <= bound)
+                lines.append(f'{name}_bucket{{lock="{lock}",le="{bound}"}} {cum}')
+            lines.append(f'{name}_bucket{{lock="{lock}",le="+Inf"}} {len(durations)}')
+            lines.append(f'{name}_sum{{lock="{lock}"}} {sum(durations):.6f}')
+            lines.append(f'{name}_count{{lock="{lock}"}} {len(durations)}')
+        return lines
+
+    def render(self) -> str:
+        lines = self._render_histogram("lock_wait_seconds", self._waits)
+        lines += self._render_histogram("lock_hold_seconds", self._holds)
+        for lock, count in sorted(self._timeouts.items()):
+            lines.append(f'lock_timeouts_total{{lock="{lock}"}} {count}')
+        return ("\n".join(lines) + "\n") if lines else ""
+
+
+LOCK_METRICS = LockMetrics()
+
+
+# 服务端计数器的封闭枚举（WP1 条目 47/48/29/30）。
+SERVER_COUNTERS: tuple[str, ...] = (
+    "auth_nonce_replay_total",
+    "auth_nonce_redis_fallback_total",
+    "sse_mirror_dropped_total",
+    "rate_limit_rejected_total",
+    "rate_limit_redis_fallback_total",
+    "idempotency_conflicts_total",
+    "idempotency_redis_fallback_total",
+)
+
+
+class ServerMetrics:
+    """服务端零散计数器（nonce 重放 / SSE 镜像丢弃 / 限流 / 幂等）。"""
+
+    def __init__(self) -> None:
+        self._counters: dict[str, int] = {}
+
+    def inc(self, name: str, value: int = 1) -> None:
+        if name not in SERVER_COUNTERS:
+            raise ValueError(f"unknown server counter {name!r}; expected {SERVER_COUNTERS}")
+        self._counters[name] = self._counters.get(name, 0) + value
+
+    def render(self) -> str:
+        lines = [f"{name} {count}" for name, count in sorted(self._counters.items())]
+        return ("\n".join(lines) + "\n") if lines else ""
+
+
+SERVER_METRICS = ServerMetrics()

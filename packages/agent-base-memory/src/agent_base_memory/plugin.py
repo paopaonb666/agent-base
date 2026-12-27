@@ -56,7 +56,13 @@ async def build(
         )
         snapshots = RedisSnapshotCache(redis, ttl_seconds=settings.redis.snapshot_ttl_seconds)
     service = await build_memory_service(
-        settings, llm, fast_llm=fast_llm, store=store, locks=locks, snapshots=snapshots
+        settings,
+        llm,
+        fast_llm=fast_llm,
+        store=store,
+        locks=locks,
+        snapshots=snapshots,
+        redis=redis,
     )
     if service is None:  # pragma: no cover - enabled 已在上面判定
         return None
@@ -64,13 +70,14 @@ async def build(
     return MemoryPlugin(service=service, tools=tools)
 
 
-def build_embedder(settings: Settings) -> EmbeddingClient:
+def build_embedder(settings: Settings, *, redis: Any = None) -> EmbeddingClient:
     """嵌入客户端入口（``agent_base.memory`` 组的 ``embedder`` 名）。
 
     与 ``MEMORY_ENABLED`` 无关——工具向量路由（ADR-010）与工具 few-shot
     （ADR-011）经它共享嵌入提供方；内部自带降级（未配 key → Null）。
+    ``redis`` 在场时查询缓存增加 Redis 二级缓存（WP1 条目 31/111）。
     """
-    return build_embedding_client(settings)
+    return build_embedding_client(settings, redis=redis)
 
 
 __all__ = ["EmbeddingClient", "MemoryService", "build", "build_embedder"]

@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -35,8 +36,10 @@ from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, Tool
 from langgraph.graph import START
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
+from agent_base.core import redis_keys
 from agent_base.core.context import content_text, is_injected_system
 from agent_base.core.storage.models import MessageNode
+from agent_base.extensions.metrics import LOCK_METRICS
 
 logger = logging.getLogger(__name__)
 
@@ -93,21 +96,31 @@ async def tree_write_lock(
         # 极小，且仅在 REDIS_ENABLED=false 的本地开发/测试路径启用）——
         # 不能事后从 dict 摘除：并发等待者可能仍持有该对象引用。
         lock = _process_lock_for(full_thread_id)
+        started = time.monotonic()
         try:
             await asyncio.wait_for(lock.acquire(), timeout=_TREE_LOCK_TIMEOUT_SECONDS)
         except asyncio.TimeoutError as exc:
+            LOCK_METRICS.observe_wait("tree", time.monotonic() - started)
+            LOCK_METRICS.timeout("tree")
             raise TreeBusyError("会话正忙（另一写方持锁），请稍后再试") from exc
+        LOCK_METRICS.observe_wait("tree", time.monotonic() - started)
+        hold_started = time.monotonic()
         try:
             yield
         finally:
             lock.release()
+            LOCK_METRICS.observe_hold("tree", time.monotonic() - hold_started)
         return
-    key = f"lock:tree:{full_thread_id}"
+    key = redis_keys.tree_lock(full_thread_id)
+    started = time.monotonic()
     token = await redis.acquire_lock(
         key, ttl_seconds=_TREE_LOCK_TTL_SECONDS, acquire_timeout_seconds=_TREE_LOCK_TIMEOUT_SECONDS
     )
+    LOCK_METRICS.observe_wait("tree", time.monotonic() - started)
     if token is None:
+        LOCK_METRICS.timeout("tree")
         raise TreeBusyError("会话正忙（另一写方持锁），请稍后再试")
+    hold_started = time.monotonic()
 
     async def _renew() -> None:
         interval = renew_interval if renew_interval is not None else _TREE_LOCK_TTL_SECONDS / 3
@@ -136,6 +149,7 @@ async def tree_write_lock(
             await redis.release_lock(key, token)
         except Exception:
             logger.warning("tree: 会话锁释放失败（TTL 兜底过期）", exc_info=True)
+        LOCK_METRICS.observe_hold("tree", time.monotonic() - hold_started)
 
 
 def new_node_id() -> str:

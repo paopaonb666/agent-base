@@ -137,16 +137,6 @@ def create_app(
     # 没有它，预检请求会到达路由器并以 405 Method Not Allowed 失败。
     # 来源来自配置（CORS_ORIGINS，默认 localhost:3000）。
     cors_settings = runtime.settings if runtime is not None else Settings()
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=cors_settings.cors_origins,
-        allow_methods=["*"],
-        allow_headers=["*"],
-        # X-Request-ID 是非简单响应头：不 expose 的话浏览器 JS 读不到，
-        # 前端无法用它做端到端追踪。
-        expose_headers=["X-Request-ID"],
-        allow_credentials=False,
-    )
 
     # 请求体上限 + 可观测性（perf，2026-12-25）：两个横切面此前都是
     # ``@app.middleware("http")`` 形态——每个请求孵化两层 BaseHTTPMiddleware
@@ -247,6 +237,30 @@ def create_app(
                 scope.get("method", ""), template, status, time.perf_counter() - started
             )
 
+    # WP1 限流 / 幂等（条目 29/30/93）：默认关闭，开启才挂载；中间件在
+    # 请求时从 app.state.runtime 取真实 settings 与 Redis（lifespan 装配）。
+    # add_middleware 后注册的在外层：栈序（外→内）为
+    # observability → body_limit → CORS → rate_limit → idempotency。
+    # CORS 包住限流/幂等，预检 OPTIONS 先由 CORS 应答，400/409/429 也带
+    # Access-Control-Allow-Origin；限流在幂等外层，429 不会消耗幂等占位。
+    if cors_settings.idempotency.enabled:
+        from agent_base.entrypoints.server.middleware import IdempotencyMiddleware
+
+        app.add_middleware(IdempotencyMiddleware, settings=cors_settings)
+    if cors_settings.rate_limit.enabled:
+        from agent_base.entrypoints.server.middleware import RateLimitMiddleware
+
+        app.add_middleware(RateLimitMiddleware, settings=cors_settings)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_settings.cors_origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        # X-Request-ID 是非简单响应头：不 expose 的话浏览器 JS 读不到，
+        # 前端无法用它做端到端追踪。
+        expose_headers=["X-Request-ID"],
+        allow_credentials=False,
+    )
     app.add_middleware(_BodySizeLimitMiddleware)
     app.add_middleware(_ObservabilityMiddleware)
 

@@ -328,7 +328,7 @@ async def create_runtime(settings: Settings | None = None) -> AgentRuntime:
     # 包缺席/未配 key 都安静退回"不启用"）；未启用时两者均为 None，
     # 图工厂保持建图时全量绑定的快路径，行为零变化。
     embedder = (
-        build_tool_embedder(resolved)
+        build_tool_embedder(resolved, redis=redis_service)
         if (resolved.toolkit.routing_enabled or resolved.toolkit.fewshot_enabled)
         else None
     )

@@ -84,6 +84,44 @@
    `test` job 挂 redis 服务容器，integration 标记的真连测试仿 MySQL 模式
    （importorskip + 探活跳过 + 每次运行唯一键前缀）。
 
+8. **WP1 补全（限流 / 幂等 / 缓存下沉 / 分级降级 / 指标）**：
+   - **键命名规范**：`core/redis_keys.py` 集中定义全部逻辑键（nonce /
+     run_lock / tree_lock / capture_lock / scheduler_lock / snapshot /
+     sse_channel / embedding / embedding_lock / rate_limit / idempotency），
+     调用方不再散落硬编码前缀；`RedisService` 仍统一拼接 `REDIS_KEY_PREFIX`。
+   - **同线程运行互斥**：`lock:run:{thread_id}`（`SET NX PX` + token + Lua
+     安全释放 + TTL/3 续租）；Redis 缺席或故障回退进程内锁。
+   - **限流**（`RATE_LIMIT_*`，默认关闭）：按 `user_id` + 归一化路径做令牌桶
+     （Redis Lua 原子；Redis 缺席/故障按 `RATE_LIMIT_FAIL_OPEN` 回退进程内或
+     放行）；超限 429 + `Retry-After`。
+   - **幂等键**（`IDEMPOTENCY_*`，默认关闭）：受保护路径的写请求带
+     `Idempotency-Key` 时 `SET NX EX` 占位；重复键返回 409（处理中/已完成），
+     完成后写结果指针，5xx/异常释放占位允许重试；Redis 故障 fail-open。
+   - **缓存下沉**：`CachedEmbedding` 增加 Redis 二级缓存（`emb:{model}:{sha256}`，
+     TTL 3600s ±10% 抖动，回源重建锁 `lock:emb:{sha256}` 防击穿）；快照缓存
+     同样加 TTL 抖动与命中/未命中/错误计数；Redis 故障回退本地 LRU。
+   - **分级降级口径**（故障注入测试覆盖）：
+
+     | 操作 | Redis 故障时 | 方向 |
+     | --- | --- | --- |
+     | nonce 防重放 | 回退进程内 LRU | fail-open（最多少拦一次跨 worker 重放） |
+     | 注入快照 / embedding 缓存 | 按未命中处理、放弃写回 | fail-open（下轮重建） |
+     | run lock / tree lock / capture lock | 回退进程内锁（单进程仍串行） | 明确回退 |
+     | 限流 | `RATE_LIMIT_FAIL_OPEN=true` 放行/进程内；`false` 拒绝 | 可配置 |
+     | 幂等键 | 放行请求（不占位） | fail-open |
+     | SSE 镜像 | 丢弃并计数（at-most-once） | fail-open |
+
+   - **指标**：`cache_hits_total{cache}` / `cache_misses_total{cache}` /
+     `cache_errors_total{cache}`、`redis_commands_total{cmd,status}` /
+     `redis_command_duration_seconds{cmd}`、`lock_wait_seconds{lock}` /
+     `lock_hold_seconds{lock}` / `lock_timeouts_total{lock}`、
+     `auth_nonce_replay_total` / `auth_nonce_redis_fallback_total` /
+     `sse_mirror_dropped_total` / `rate_limit_rejected_total` /
+     `idempotency_conflicts_total`；label 全部为封闭枚举。
+   - **运维**：Redis `maxmemory-policy` 用 `noeviction`（`volatile-lru` 会淘汰
+     带 TTL 的锁/nonce）；生产建议 ACL 限制键前缀与命令；定期
+     `redis-cli --bigkeys --hotkeys` 巡检（见 `docs/deployment.md` §4b）。
+
 ## 被否方案
 
 - **Celery / 消息队列 / 任务系统**：ADR-007 已否决（部署形态升级与基座定位

@@ -689,6 +689,7 @@ async def build_memory_service(
     store: MemoryStore | None = None,
     locks: CaptureLocks | None = None,
     snapshots: SnapshotCache | None = None,
+    redis: Any = None,
 ) -> MemoryService | None:
     """按 settings 装配记忆服务；未启用或后端不可用时返回 None。
 
@@ -707,7 +708,7 @@ async def build_memory_service(
         store = await build_memory_store(settings)
     if store is None:
         return None
-    embedder = build_embedding_client(settings)
+    embedder = build_embedding_client(settings, redis=redis)
     return MemoryService(
         store=store,
         embedder=embedder,

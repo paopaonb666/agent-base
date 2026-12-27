@@ -192,6 +192,8 @@ class FakeRedisService:
         self._expiry: dict[str, float] = {}
         # 频道 → 订阅者队列（publish 扇出）。
         self._channels: dict[str, list[asyncio.Queue[str]]] = {}
+        # 令牌桶状态：键 → (tokens, 上次时间戳)。
+        self._buckets: dict[str, tuple[float, float]] = {}
         # 置 True 后 ping 抛错（/health 的 error 分支与失败路径测试）。
         self.fail_ping = False
         self.closed = False
@@ -240,6 +242,24 @@ class FakeRedisService:
                 self._expiry.pop(full, None)
                 removed += 1
         return removed
+
+    async def compare_and_delete(self, key: str, expected: str) -> bool:
+        full = self._k(key)
+        if self._alive(full) and self._data.get(full) == expected:
+            self._data.pop(full, None)
+            self._expiry.pop(full, None)
+            return True
+        return False
+
+    async def compare_and_set(
+        self, key: str, expected: str, value: str, *, ttl_seconds: int
+    ) -> bool:
+        full = self._k(key)
+        if self._alive(full) and self._data.get(full) == expected:
+            self._data[full] = value
+            self._expiry[full] = self._clock() + max(ttl_seconds, 0)
+            return True
+        return False
 
     async def delete_prefix(self, prefix: str) -> int:
         matched = [k for k in self._data if k.startswith(f"{self._prefix}{prefix}")]
@@ -293,6 +313,59 @@ class FakeRedisService:
             self._expiry[full] = self._clock() + max(ttl_seconds, 0)
             return True
         return False
+
+    async def rate_limit_allow(
+        self,
+        key: str,
+        *,
+        rate_per_second: float,
+        burst: int,
+        now: float,
+        ttl_seconds: int,
+    ) -> bool:
+        """令牌桶（与 RedisService.rate_limit_allow 同语义，进程内实现）。"""
+        full = self._k(key)
+        tokens, ts = self._buckets.get(full, (float(burst), now))
+        tokens = min(float(burst), tokens + max(0.0, now - ts) * rate_per_second)
+        allowed = tokens >= 1.0
+        if allowed:
+            tokens -= 1.0
+        self._buckets[full] = (tokens, now)
+        return allowed
+
+    def pipeline(self) -> FakeRedisPipeline:
+        return FakeRedisPipeline(self)
+
+
+class FakeRedisPipeline:
+    """FakeRedisService 的 pipeline 替身：按顺序记录命令，execute 一次执行。"""
+
+    def __init__(self, service: FakeRedisService) -> None:
+        self._service = service
+        self._ops: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def get(self, key: str) -> FakeRedisPipeline:
+        self._ops.append(("get", (key,), {}))
+        return self
+
+    def set_ex(self, key: str, value: str, *, ttl_seconds: int) -> FakeRedisPipeline:
+        self._ops.append(("set_ex", (key, value), {"ttl_seconds": ttl_seconds}))
+        return self
+
+    def set_nx(self, key: str, value: str, *, ttl_seconds: int) -> FakeRedisPipeline:
+        self._ops.append(("set_nx", (key, value), {"ttl_seconds": ttl_seconds}))
+        return self
+
+    def delete(self, *keys: str) -> FakeRedisPipeline:
+        self._ops.append(("delete", keys, {}))
+        return self
+
+    async def execute(self) -> list[Any]:
+        results: list[Any] = []
+        for name, args, kwargs in self._ops:
+            results.append(await getattr(self._service, name)(*args, **kwargs))
+        self._ops.clear()
+        return results
 
 
 # WP1 起新测试统一用 FakeRedis 这个名字（与 FakeRedisService 同一实现）。

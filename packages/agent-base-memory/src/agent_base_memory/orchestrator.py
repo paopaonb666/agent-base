@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import TYPE_CHECKING, Any, Protocol
 
+from agent_base.core import redis_keys
+from agent_base.extensions.metrics import CACHE_METRICS, LOCK_METRICS
 from agent_base_memory.context import (
     compose_frozen_context,
     compose_recall_context,
@@ -101,7 +105,8 @@ class RedisCaptureLocks:
     def for_user(self, user_id: str) -> AbstractAsyncContextManager[bool]:
         @asynccontextmanager
         async def _ctx() -> AsyncIterator[bool]:
-            key = f"lock:capture:{user_id}"
+            key = redis_keys.capture_lock(user_id)
+            started = time.monotonic()
             try:
                 token = await self._redis.acquire_lock(
                     key,
@@ -113,10 +118,13 @@ class RedisCaptureLocks:
                 async with self._fallback.for_user(user_id):
                     yield True
                 return
+            LOCK_METRICS.observe_wait("capture", time.monotonic() - started)
             if token is None:
+                LOCK_METRICS.timeout("capture")
                 logger.warning("memory: 用户 %s 的捕获锁等待超时（本轮跳过，下一轮补上）", user_id)
                 yield False
                 return
+            hold_started = time.monotonic()
             try:
                 yield True
             finally:
@@ -124,6 +132,7 @@ class RedisCaptureLocks:
                     await self._redis.release_lock(key, token)
                 except Exception:
                     logger.warning("memory: 捕获锁释放失败（TTL 兜底过期）", exc_info=True)
+                LOCK_METRICS.observe_hold("capture", time.monotonic() - hold_started)
 
         return _ctx()
 
@@ -158,6 +167,9 @@ class ContextSnapshotCache:
         cached = self._entries.get(key)
         if cached is not None:
             self._entries.move_to_end(key)
+            CACHE_METRICS.hit("snapshot")
+        else:
+            CACHE_METRICS.miss("snapshot")
         return cached
 
     async def put(self, key: tuple[str, str, str], value: str, *, max_entries: int) -> None:
@@ -193,25 +205,33 @@ class RedisSnapshotCache:
         # 树模式（ADR-013）追加命中的摘要节点段，切分支自然换键。
         user_id, agent_id, thread_id = key[0], key[1], key[2]
         summary_node = key[3] if len(key) > 3 else ""
-        base = f"snap:{thread_id}/{user_id}/{agent_id}"
-        return f"{base}/{summary_node}" if summary_node else base
+        return redis_keys.snapshot(user_id, agent_id, thread_id, summary_node)
 
     async def get(self, key: tuple[str, str, str]) -> str | None:
         try:
-            return await self._redis.get(self._key(key))
+            value = await self._redis.get(self._key(key))
         except Exception:
+            CACHE_METRICS.error("snapshot")
             logger.warning("memory: 快照缓存读取失败（按未命中处理）", exc_info=True)
             return None
+        if value is None:
+            CACHE_METRICS.miss("snapshot")
+        else:
+            CACHE_METRICS.hit("snapshot")
+        return value
 
     async def put(self, key: tuple[str, str, str], value: str, *, max_entries: int) -> None:
+        # TTL ±10% 抖动（WP1 条目 40）：避免多实例整点集中过期。
+        ttl = max(1, int(self._ttl_seconds * (0.9 + 0.2 * random.random())))
         try:
-            await self._redis.set_ex(self._key(key), value, ttl_seconds=self._ttl_seconds)
+            await self._redis.set_ex(self._key(key), value, ttl_seconds=ttl)
         except Exception:
+            CACHE_METRICS.error("snapshot")
             logger.warning("memory: 快照缓存写回失败（下轮重建）", exc_info=True)
 
     async def purge_thread(self, thread_id: str) -> int:
         try:
-            return await self._redis.delete_prefix(f"snap:{thread_id}/")
+            return await self._redis.delete_prefix(f"{redis_keys.SNAPSHOT_PREFIX}{thread_id}/")
         except Exception:
             logger.warning("memory: 快照缓存线程清理失败（TTL 兜底过期）", exc_info=True)
             return 0

@@ -40,7 +40,8 @@ services:
   redis:
     image: redis:7.4
     # AOF 持久化：nonce/锁等治理状态跨重启保留（每秒 fsync，够用且轻）。
-    command: ["redis-server", "--appendonly", "yes"]
+    # noeviction：volatile-lru 会淘汰带 TTL 的锁/nonce（ADR-012 决策 8）。
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
     ports:
       - "${REDIS_PORT:-6379}:6379"
     volumes:

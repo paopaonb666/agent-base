@@ -40,6 +40,7 @@ from agent_base.extensions.events import (
     ToolCallEvent,
     encode_sse,
 )
+from agent_base.extensions.metrics import LOCK_METRICS, SERVER_METRICS
 
 if TYPE_CHECKING:  # pragma: no cover - import avoided at runtime
     from agent_base.extensions.redissvc import RedisService
@@ -133,6 +134,7 @@ class RunLock:
         self._renewer: asyncio.Task[Any] | None = None
         self._watchdog: asyncio.Task[Any] | None = None
         self._released = False
+        self._acquired_at = time.monotonic()
         self._lost = asyncio.Event()
         self._last_renewed_at = time.monotonic()
 
@@ -231,6 +233,7 @@ class RunLock:
         if self._local_lock is not None:
             self._local_lock.release()
             _cleanup_run_lock(self._local_lock)
+        LOCK_METRICS.observe_hold("run", time.monotonic() - self._acquired_at)
 
 
 async def acquire_run_lock(
@@ -247,8 +250,10 @@ async def acquire_run_lock(
     （不静默降级）。返回的锁由 ``_event_stream`` 在 finally
     ``await release()``——断连/异常路径都覆盖。
     """
+    started = time.monotonic()
     local = _run_lock_for(full_thread_id)
     if local.locked():
+        LOCK_METRICS.timeout("run")
         return None
     await local.acquire()
     if redis is not None:
@@ -273,7 +278,9 @@ async def acquire_run_lock(
         if token is None:
             local.release()
             _cleanup_run_lock(local)
+            LOCK_METRICS.timeout("run")
             return None
+        LOCK_METRICS.observe_wait("run", time.monotonic() - started)
         lock = RunLock(
             thread_id=full_thread_id,
             local_lock=local,
@@ -284,6 +291,7 @@ async def acquire_run_lock(
         )
         lock.start_renewal()
         return lock
+    LOCK_METRICS.observe_wait("run", time.monotonic() - started)
     return RunLock(thread_id=full_thread_id, local_lock=local)
 
 
@@ -324,6 +332,7 @@ class _SseMirror:
             self._queue.put_nowait(payload)
         except asyncio.QueueFull:
             self.dropped += 1
+            SERVER_METRICS.inc("sse_mirror_dropped_total")
             if self.dropped == 1 or self.dropped % SSE_MIRROR_DROP_WARN_EVERY == 0:
                 logger.warning(
                     "sse: 镜像队列已满，已丢弃 %d 条镜像事件（at-most-once，不影响本地流）",

@@ -27,6 +27,7 @@ core 不 import 记忆包（ADR-003 的约束方向，由测试静态把守）�
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 from collections.abc import Iterable, Sequence
@@ -68,12 +69,13 @@ class NullToolEmbedder:
         return None
 
 
-def build_tool_embedder(settings: Settings) -> ToolEmbedder:
+def build_tool_embedder(settings: Settings, *, redis: Any = None) -> ToolEmbedder:
     """经 entry point 发现嵌入客户端（基座源码不 import 记忆包）。
 
     记忆包在 ``agent_base.memory`` 组注册 ``embedder`` 入口；共享
     ``MEMORY_EMBEDDING_*`` 提供方（一进程一个嵌入源，路由不为再配一套
     key）。未启用/未配 key/记忆包缺席 → NullToolEmbedder，安静降级。
+    ``redis``（WP1 条目 31/111）：按工厂签名选择性透传，用于查询缓存下沉。
     """
     memory = settings.memory
     if not (memory.embedding_enabled and memory.embedding_api_key.get_secret_value().strip()):
@@ -84,7 +86,11 @@ def build_tool_embedder(settings: Settings) -> ToolEmbedder:
         return NullToolEmbedder()
     try:
         factory = matches[0].load()
-        embedder = factory(settings)
+        try:
+            params: Any = inspect.signature(factory).parameters
+        except (TypeError, ValueError):
+            params = {}
+        embedder = factory(settings, redis=redis) if "redis" in params else factory(settings)
     except Exception:
         # 「装了但坏了」（版本漂移/入口抛错）也在降级链内（审查 P2-5）：
         # 路由是优化不是依赖——记忆包损坏不该炸掉 create_runtime。

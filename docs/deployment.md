@@ -103,6 +103,10 @@ Prometheus 文本格式，主要指标：
 
 - `http_requests_total{method,route,status}` / `http_request_duration_seconds`（route 用模板，避免基数爆炸）
 - `tool_calls_total{tool,outcome}`、`memory_operations_total{op,outcome}`
+- `cache_hits_total{cache}` / `cache_misses_total{cache}` / `cache_errors_total{cache}`（cache 封闭集：embedding / snapshot / bm25 / tool_vectors）
+- `redis_commands_total{cmd,status}` / `redis_command_duration_seconds{cmd}`（Redis 原语层埋点）
+- `lock_wait_seconds{lock}` / `lock_hold_seconds{lock}` / `lock_timeouts_total{lock}`（lock 封闭集：run / tree / capture）
+- `auth_nonce_replay_total` / `auth_nonce_redis_fallback_total` / `sse_mirror_dropped_total` / `rate_limit_rejected_total` / `idempotency_conflicts_total`
 - `log_queue_*`（仅在 `LOG_QUEUE_ENABLED=true` 时出现，见 §4c）
 
 指标是**进程内聚合**：多 worker 时需在采集侧按 instance 聚合，不能假设单点数值。
@@ -131,8 +135,12 @@ Prometheus 文本格式，主要指标：
 | 能力 | Redis 承载 | 语义 |
 | --- | --- | --- |
 | nonce 防重放 | `nonce:{user_id}:{nonce}`（`SET NX EX 2×窗口`） | 跨 worker 重放被拒；Redis 故障回退进程内 LRU |
+| 同线程运行互斥 | `lock:run:{thread_id}`（`SET NX PX` + token + Lua 安全释放 + TTL/3 续租） | 多 worker 下同线程并发 invoke 第二个得 409；Redis 故障拒绝请求（503），不静默降级 |
 | 记忆捕获锁 | `lock:capture:{user_id}`（`SET NX PX` + token + Lua 安全释放） | 同用户捕获跨进程串行；等待超时跳过本轮（下一轮补上），不死等 |
-| 注入快照缓存 | `snap:{thread_id}/{user_id}/{agent_id}`（TTL 限界） | 冻结注入段跨 worker 逐字节一致 |
+| 注入快照缓存 | `snap:{thread_id}/{user_id}/{agent_id}`（TTL 限界，±10% 抖动） | 冻结注入段跨 worker 逐字节一致；命中/未命中/错误进指标 |
+| embedding 查询缓存 | `emb:{model}:{sha256}`（TTL 3600s ±10% 抖动；重建锁 `lock:emb:{sha256}`） | 多 worker 共享命中；Redis 故障回退本地 LRU；防击穿 |
+| 限流（默认关闭） | `rl:{route_template}:{user_id}`（Lua 令牌桶） | 按认证主体 + 路由模板限流；超限 429 + `Retry-After`；Redis 故障按 `RATE_LIMIT_FAIL_OPEN` 回退进程内或放行 |
+| 幂等键（默认关闭） | `idem:{user_id}:{key}`（`SET NX EX` 占位 + owner token 条件写回/释放） | 按认证主体隔离；重复键 409；5xx/429/异常释放占位；Redis 故障 fail-open 且不写回 |
 | 夜间捕获批 | `lock:nightly_capture` 全局锁 | 多实例只跑一份，其余让位（`reason=locked`） |
 | SSE 事件镜像 | Pub/Sub 频道 `sse:{thread_id}` | invoke/resume 的事件 best-effort 双写；只读观察端点 `GET /v1/agents/{module}/threads/{id}/events` 跨实例订阅（at-most-once，主链路不受影响） |
 
@@ -150,6 +158,27 @@ Prometheus 文本格式，主要指标：
 3. **SSE**：多 worker 下 invoke/resume 本就是请求内闭环（状态在共享
    checkpointer 里，落在哪个 worker 就在那个 worker 流），镜像与观察端点
    解决的是"跨实例旁路观察/前端重挂"，不是主链路扇出。
+4. **maxmemory-policy 用 `noeviction`**（compose 已配置）：`volatile-lru`
+   会淘汰带 TTL 的锁/nonce，导致互斥失效或重放窗口被绕过；内存不足时
+   宁可写入报错并告警，也不要静默丢治理状态。缓存与治理状态如需隔离，
+   拆到不同实例/DB。
+5. **ACL（生产建议）**：为应用创建受限用户，只允许 `~agent_base:*` 键前缀
+   与所需命令（`get/set/del/expire/eval/evalsha/script|load/scan/publish/subscribe/ping`），
+   禁用 `flushall/keys/config` 等管理命令；示例：
+   `ACL SETUSER agent_app on >密码 ~agent_base:* +@read +@write +@pubsub +eval +evalsha +script|load +ping -@dangerous`。
+   `redis-py` 的 `register_script` 会先发 `EVALSHA`，脚本未缓存时再发
+   `SCRIPT LOAD`；缺少这两个命令会导致限流/锁续租在 PING 正常时仍失败。
+6. **巡检**：定期执行 `redis-cli --bigkeys` 与 `redis-cli --hotkeys`
+   （需 `maxmemory-policy` 非 `noeviction` 时 hotkeys 才可用，可临时在从库
+   或维护窗口执行）；关注大 key（>1 MB）与热 key（QPS 显著高于均值）。
+7. **限流 / 幂等**（默认关闭，开启即纳入测试矩阵）：
+   - `RATE_LIMIT_ENABLED=true`、`RATE_LIMIT_REQUESTS_PER_MINUTE`（默认 60）、
+     `RATE_LIMIT_BURST`（默认 10）、`RATE_LIMIT_FAIL_OPEN`（默认 true）、
+     `RATE_LIMIT_PROTECTED_PREFIXES`（默认 `/v1/agents/`）。
+   - `IDEMPOTENCY_ENABLED=true`、`IDEMPOTENCY_TTL_SECONDS`（默认 300）、
+     `IDEMPOTENCY_PROTECTED_PREFIXES`（默认 `/v1/agents/`）；客户端在
+     写请求上带 `Idempotency-Key` 头。
+   - 分级降级口径见 `docs/adr/012-redis-shared-state.md` 决策 8。
 
 ## 4c. 日志外送队列（ADR-015，可选，默认关闭）
 
