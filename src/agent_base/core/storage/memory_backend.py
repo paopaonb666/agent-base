@@ -21,6 +21,8 @@ class CoreMemoryStore:
         self._plans: dict[str, dict[str, Any]] = {}
         self._nodes: dict[str, dict[str, MessageNode]] = {}
         self._pointers: dict[str, str] = {}
+        self._outbox: dict[str, dict[str, Any]] = {}
+        self._task_idempotency: dict[str, str] = {}
 
     # -- 会话索引（thread_index；S1 线程作用域） --------------------------------
     async def upsert_thread_index(self, entry: ThreadIndex) -> None:
@@ -48,16 +50,20 @@ class CoreMemoryStore:
         return []
 
     async def claim_thread_index(self, entry: ThreadIndex) -> ThreadIndex:
+        row, _created = await self.claim_or_get_thread_index(entry)
+        return row
+
+    async def claim_or_get_thread_index(self, entry: ThreadIndex) -> tuple[ThreadIndex, bool]:
         # get→写之间没有 await：asyncio 单线程事件循环下这段是原子的。
         current = self._threads.get(entry.thread_id)
         if current is None:
             self._threads[entry.thread_id] = entry
-            return entry
+            return entry, True
         if current.user_id != entry.user_id:
-            return current
+            return current, False
         refreshed = replace(current, updated_at=entry.updated_at)
         self._threads[entry.thread_id] = refreshed
-        return refreshed
+        return refreshed, False
 
     # -- 计划快照（plan_snapshots；M10 跨轮延续） --------------------------------
     async def save_plan(
@@ -99,13 +105,22 @@ class CoreMemoryStore:
         return self._nodes.get(thread_id, {}).get(node_id)
 
     async def list_nodes(
-        self, thread_id: str, *, include_deleted: bool = False
+        self,
+        thread_id: str,
+        *,
+        include_deleted: bool = False,
+        after_seq: int | None = None,
+        limit: int | None = None,
     ) -> list[MessageNode]:
         nodes = self._nodes.get(thread_id, {}).values()
         ordered = sorted(nodes, key=lambda node: node.seq)
-        if include_deleted:
-            return list(ordered)
-        return [node for node in ordered if not node.deleted]
+        if not include_deleted:
+            ordered = [node for node in ordered if not node.deleted]
+        if after_seq is not None:
+            ordered = [node for node in ordered if node.seq > after_seq]
+        if limit is not None:
+            ordered = ordered[: max(1, int(limit))]
+        return list(ordered)
 
     async def update_node_meta(
         self,
@@ -153,8 +168,53 @@ class CoreMemoryStore:
         self._nodes.pop(thread_id, None)
         self._pointers.pop(thread_id, None)
 
+    # -- outbox / task_idempotency（WP2 条目 23/24） ---------------------------
+    async def insert_outbox_event(self, event_id: str, event_type: str, payload_json: str) -> None:
+        self._outbox[event_id] = {
+            "event_id": event_id,
+            "event_type": event_type,
+            "payload_json": payload_json,
+            "status": "pending",
+            "attempts": 0,
+            "created_at": time.time(),
+            "published_at": None,
+        }
+
+    async def list_pending_outbox_events(self, limit: int = 100) -> list[dict[str, Any]]:
+        pending = [dict(item) for item in self._outbox.values() if item["status"] == "pending"]
+        pending.sort(key=lambda item: (item["created_at"], item["event_id"]))
+        return pending[: max(1, limit)]
+
+    async def mark_outbox_published(self, event_id: str) -> None:
+        item = self._outbox.get(event_id)
+        if item is not None:
+            item["status"] = "published"
+            item["published_at"] = time.time()
+
+    async def mark_outbox_failed(self, event_id: str) -> None:
+        item = self._outbox.get(event_id)
+        if item is not None:
+            item["attempts"] = int(item["attempts"]) + 1
+
+    async def claim_task_idempotency(self, task_id: str) -> bool:
+        if task_id in self._task_idempotency:
+            return False
+        self._task_idempotency[task_id] = "pending"
+        return True
+
+    async def complete_task_idempotency(self, task_id: str, result_ref: str = "") -> None:
+        self._task_idempotency[task_id] = "done"
+
+    async def release_task_idempotency(self, task_id: str) -> None:
+        self._task_idempotency.pop(task_id, None)
+
+    async def get_task_idempotency(self, task_id: str) -> str | None:
+        return self._task_idempotency.get(task_id)
+
     async def aclose(self) -> None:
         self._threads.clear()
         self._plans.clear()
         self._nodes.clear()
         self._pointers.clear()
+        self._outbox.clear()
+        self._task_idempotency.clear()

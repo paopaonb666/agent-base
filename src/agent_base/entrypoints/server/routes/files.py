@@ -38,7 +38,12 @@ _UPLOAD_CHUNK_BYTES = 1 << 20
 
 
 async def _owned_file(
-    rt: Any, file_id: str, user_id: str, *, allow_unowned: bool = False
+    rt: Any,
+    file_id: str,
+    user_id: str,
+    *,
+    allow_unowned: bool = False,
+    mode: str = "meta",
 ) -> UploadedFileInfo:
     """取附件并校验属主；404 掩蔽（filestore 缺席由调用方先判）。
 
@@ -50,7 +55,7 @@ async def _owned_file(
     file_store = rt.file_store
     if file_store is None:
         raise HTTPException(status_code=503, detail="附件存储未启用（存储后端不可用）")
-    infos = await file_store.get_many([file_id])
+    infos = await file_store.get_many([file_id], mode=mode)
     info = infos[0] if infos else None
     owned = info is not None and (info.user_id == user_id or (allow_unowned and info.user_id == ""))
     if not owned:
@@ -212,7 +217,7 @@ async def preview_file(
     rt = get_runtime(request)
     if not known_module(rt, module):
         raise HTTPException(status_code=404, detail=f"unknown module {module!r}")
-    info = await _owned_file(rt, file_id, user_id)
+    info = await _owned_file(rt, file_id, user_id, mode="text")
     return {
         "file_id": info.file_id,
         "filename": info.filename,
@@ -265,7 +270,7 @@ async def download_file_raw(
     rt = get_runtime(request)
     if not known_module(rt, module):
         raise HTTPException(status_code=404, detail=f"unknown module {module!r}")
-    info = await _owned_file(rt, file_id, user_id)
+    info = await _owned_file(rt, file_id, user_id, mode="full")
     if not info.content:
         raise HTTPException(status_code=404, detail="文件内容不可用")
     headers: dict[str, str] = {}

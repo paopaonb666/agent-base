@@ -52,18 +52,28 @@ class MysqlMemoryStore(_SqlMemoryStoreBase):
         self._table_ready = True
 
     async def _execute(self, sql: str, params: Sequence[Any] = ()) -> int:
-        pool = await self._get_pool()
-        async with pool.acquire() as conn, conn.cursor() as cur:
-            await self._ensure_tables(cur)
-            await cur.execute(self._sql(sql), tuple(params))
-            return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        from agent_base.core.storage.mysql_pool import run_with_mysql_retry
+
+        async def _op() -> int:
+            pool = await self._get_pool()
+            async with pool.acquire() as conn, conn.cursor() as cur:
+                await self._ensure_tables(cur)
+                await cur.execute(self._sql(sql), tuple(params))
+                return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+        return await run_with_mysql_retry(_op, write=True)
 
     async def _fetch_all(self, sql: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
-        pool = await self._get_pool()
-        async with pool.acquire() as conn, conn.cursor() as cur:
-            await self._ensure_tables(cur)
-            await cur.execute(self._sql(sql), tuple(params))
-            return list(await cur.fetchall())
+        from agent_base.core.storage.mysql_pool import run_with_mysql_retry
+
+        async def _op() -> list[tuple[Any, ...]]:
+            pool = await self._get_pool()
+            async with pool.acquire() as conn, conn.cursor() as cur:
+                await self._ensure_tables(cur)
+                await cur.execute(self._sql(sql), tuple(params))
+                return list(await cur.fetchall())
+
+        return await run_with_mysql_retry(_op)
 
     async def aclose(self) -> None:
         """归还并关闭自建连接池（注入的共享池由运行时统一关闭）。"""

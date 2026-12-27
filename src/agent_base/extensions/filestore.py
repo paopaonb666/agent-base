@@ -102,7 +102,9 @@ class UploadedFileStore(Protocol):
 
     async def save(self, info: UploadedFileInfo) -> None: ...
 
-    async def get_many(self, file_ids: list[str]) -> list[UploadedFileInfo]: ...
+    async def get_many(
+        self, file_ids: list[str], *, mode: str = "meta"
+    ) -> list[UploadedFileInfo]: ...
 
     async def list_for_user(
         self, user_id: str, *, module: str | None = None, limit: int = 200
@@ -126,7 +128,7 @@ class MemoryUploadedFileStore:
     async def save(self, info: UploadedFileInfo) -> None:
         self._files[info.file_id] = info
 
-    async def get_many(self, file_ids: list[str]) -> list[UploadedFileInfo]:
+    async def get_many(self, file_ids: list[str], *, mode: str = "meta") -> list[UploadedFileInfo]:
         # 按 get_many 的请求顺序返回，注入顺序与前端附件列表一致。
         rank = {fid: idx for idx, fid in enumerate(file_ids)}
         found = sorted(
@@ -259,18 +261,74 @@ class MysqlUploadedFileStore:
                 ),
             )
 
-    _SELECT = (
+    _SELECT_META = (
+        "SELECT file_id, thread_id, module, user_id, filename, format, pages, paragraphs,"
+        " truncated, text_len, warning, created_at"
+        " FROM uploaded_files"
+    )
+    _SELECT_TEXT = (
+        "SELECT file_id, thread_id, module, user_id, filename, format, pages, paragraphs,"
+        " truncated, text_len, warning, extracted_text, created_at"
+        " FROM uploaded_files"
+    )
+    _SELECT_FULL = (
         "SELECT file_id, thread_id, module, user_id, filename, format, pages, paragraphs,"
         " truncated, text_len, warning, extracted_text, content, created_at"
         " FROM uploaded_files"
     )
+    _SELECT = _SELECT_FULL
 
-    async def get_many(self, file_ids: list[str]) -> list[UploadedFileInfo]:
+    @staticmethod
+    def _to_info_meta(row: Any) -> UploadedFileInfo:
+        created = row[11]
+        return UploadedFileInfo(
+            file_id=row[0],
+            thread_id=row[1],
+            module=row[2],
+            user_id=row[3] or "",
+            filename=row[4],
+            format=row[5],
+            pages=row[6],
+            paragraphs=row[7],
+            truncated=bool(row[8]),
+            text_len=row[9],
+            warning=row[10] or "",
+            created_at=created.timestamp() if isinstance(created, datetime) else time.time(),
+        )
+
+    @staticmethod
+    def _to_info_text(row: Any) -> UploadedFileInfo:
+        created = row[12]
+        return UploadedFileInfo(
+            file_id=row[0],
+            thread_id=row[1],
+            module=row[2],
+            user_id=row[3] or "",
+            filename=row[4],
+            format=row[5],
+            pages=row[6],
+            paragraphs=row[7],
+            truncated=bool(row[8]),
+            text_len=row[9],
+            warning=row[10] or "",
+            extracted_text=row[11] or "",
+            created_at=created.timestamp() if isinstance(created, datetime) else time.time(),
+        )
+
+    async def get_many(self, file_ids: list[str], *, mode: str = "meta") -> list[UploadedFileInfo]:
+        """按需取列（WP2 条目 16）：meta 不含正文/字节，text 含正文，full 全量。"""
+        if mode not in ("meta", "text", "full"):
+            raise ValueError(f"unknown filestore mode {mode!r}; expected meta/text/full")
+        select, mapper = {
+            "meta": (self._SELECT_META, self._to_info_meta),
+            "text": (self._SELECT_TEXT, self._to_info_text),
+            "full": (self._SELECT_FULL, self._to_info),
+        }[mode]
         async with self._connection() as conn, conn.cursor() as cur:
             placeholders = ",".join("%s" for _ in file_ids)
-            await cur.execute(f"{self._SELECT} WHERE file_id IN ({placeholders})", file_ids)
+            await cur.execute(f"{select} WHERE file_id IN ({placeholders})", file_ids)
             rows = await cur.fetchall()
-        infos = {info.file_id: info for info in map(self._to_info, rows)}
+        infos = {info.file_id: info for info in map(mapper, rows)}
         found = [infos[fid] for fid in file_ids if fid in infos]
         return found
 
@@ -305,11 +363,7 @@ class MysqlUploadedFileStore:
     async def list_for_user(
         self, user_id: str, *, module: str | None = None, limit: int = 200
     ) -> list[UploadedFileInfo]:
-        sql = (
-            "SELECT file_id, thread_id, module, user_id, filename, format, pages,"
-            " paragraphs, truncated, text_len, warning, extracted_text, content, created_at"
-            " FROM uploaded_files WHERE user_id = %s"
-        )
+        sql = f"{self._SELECT_META} WHERE user_id = %s"
         params: list[Any] = [user_id]
         if module is not None:
             sql += " AND module = %s"
@@ -318,7 +372,7 @@ class MysqlUploadedFileStore:
         params.append(max(1, limit))
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(sql, tuple(params))
-            return [self._to_info(row) for row in await cur.fetchall()]
+            return [self._to_info_meta(row) for row in await cur.fetchall()]
 
 
 async def build_uploaded_file_store(

@@ -346,14 +346,13 @@ class MemoryOrchestrator:
             cached = await self._snapshots.get(key)
             if cached is not None:
                 return cached
-            global_blocks = await self._store.list_blocks(user_id, "*")
-            agent_blocks = await self._store.list_blocks(user_id, agent_id)
+            blocks = await self._store.list_blocks_for(user_id, agent_id)
             profile = (
                 await self._profile.get_profile(user_id) if self._settings.profile_enabled else None
             )
             frozen = compose_frozen_context(
                 profile=profile,
-                blocks=[*global_blocks, *agent_blocks],
+                blocks=blocks,
                 max_chars=self._settings.context_max_chars,
             )
         except Exception:
@@ -381,11 +380,14 @@ class MemoryOrchestrator:
         """
         try:
             summary_text: str | None = None
-            for node_id in (node_id for node_id in summary_nodes if node_id):
-                record = await self._store.get_node_summary(user_id, node_id)
-                if record is not None:
-                    summary_text = record.summary
-                    break
+            candidates = [node_id for node_id in summary_nodes if node_id]
+            if candidates:
+                summaries = await self._store.get_node_summaries(user_id, candidates)
+                for node_id in candidates:
+                    record = summaries.get(node_id)
+                    if record is not None:
+                        summary_text = record.summary
+                        break
             if summary_text is None:
                 thread_record = await self._store.get_summary(user_id, thread_id)
                 summary_text = thread_record.summary if thread_record else None

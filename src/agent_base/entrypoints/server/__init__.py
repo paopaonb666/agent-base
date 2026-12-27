@@ -83,6 +83,20 @@ __all__ = [
     "setup_logging",
 ]
 
+# 请求体上限（parity-11 / WP2 条目 86）：默认 10MB；上传 50MB、
+# invoke/continue/resume 1MB（按端点收紧，避免对话 JSON 载荷过大）。
+_MAX_BODY_BYTES = 10 * 1024 * 1024
+_UPLOAD_BODY_BYTES = 50 * 1024 * 1024
+_INVOKE_BODY_BYTES = 1 * 1024 * 1024
+
+
+def _body_limit_for(path: str) -> int:
+    if path.endswith("/files"):
+        return _UPLOAD_BODY_BYTES
+    if path.endswith(("/invoke", "/continue", "/resume")):
+        return _INVOKE_BODY_BYTES
+    return _MAX_BODY_BYTES
+
 
 def create_app(
     runtime: AgentRuntime | None = None, *, auth_backend: AuthBackend | None = None
@@ -126,8 +140,6 @@ def create_app(
             await rt.close()
 
     app = FastAPI(title="agent-base", version=__version__, lifespan=lifespan)
-    # 请求体上限（parity-11）：10MB 覆盖最大附件注入与合法 JSON 载荷。
-    _MAX_BODY_BYTES = 10 * 1024 * 1024
     metrics = Metrics()
     app.state.metrics = metrics
     app.state.auth_backend = auth_backend if auth_backend is not None else HmacHeaderAuth()
@@ -166,14 +178,11 @@ def create_app(
                 if key == b"content-length":
                     content_length = value.decode("latin-1")
                     break
-            if (
-                content_length
-                and content_length.isdigit()
-                and int(content_length) > _MAX_BODY_BYTES
-            ):
+            limit = _body_limit_for(scope.get("path", ""))
+            if content_length and content_length.isdigit() and int(content_length) > limit:
                 response = JSONResponse(
                     status_code=413,
-                    content={"detail": f"请求体过大：> {_MAX_BODY_BYTES} 字节"},
+                    content={"detail": f"请求体过大：> {limit} 字节"},
                 )
                 await response(scope, receive, send)
                 return

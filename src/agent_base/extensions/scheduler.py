@@ -518,10 +518,115 @@ async def _run_thread_retention(rt: AgentRuntime, params: dict[str, Any]) -> dic
     return await run_thread_retention(rt, force_dry_run=bool(params.get("dry_run", False)))
 
 
+# ─────────────────────────── 审计/版本表保留期清理（WP2 条目 19） ───────────────────────────
+
+AUDIT_RETENTION_LOCK = "lock:audit_retention"
+
+
+async def run_audit_retention(rt: AgentRuntime, *, force_dry_run: bool = False) -> dict[str, Any]:
+    """删除超过 ``audit_days`` 天的工具调用审计与记忆操作/版本记录。
+
+    与 ``run_thread_retention`` 同口径的两道闸：``RETENTION_AUDIT_ENABLED``
+    默认 False（删数据必须显式打开）；``RETENTION_DRY_RUN`` 默认 True（首次
+    只打日志确认范围）。多实例经 Redis 全局锁 ``lock:audit_retention`` 去重，
+    持锁期间心跳续租。工具审计与记忆审计各自独立失败，不互相阻塞。
+    """
+    settings = rt.settings.retention
+    counts: dict[str, Any] = {
+        "tool_calls": 0,
+        "memory_ops": 0,
+        "memory_versions": 0,
+        "failed": 0,
+        "dry_run": True,
+    }
+    if not settings.audit_enabled:
+        logger.warning(
+            "scheduler: RETENTION_AUDIT_ENABLED=false，audit_retention 不执行"
+            "（删数据的功能必须显式打开）"
+        )
+        return {**counts, "reason": "disabled"}
+    recorder = rt.tool_recorder
+    memory = rt.memory
+    purge_audit = getattr(memory, "purge_audit", None) if memory is not None else None
+    if recorder is None and purge_audit is None:
+        logger.warning("scheduler: 审计存储未装配，audit_retention 无事可做")
+        return {**counts, "reason": "storage_unavailable"}
+    dry_run = settings.dry_run or force_dry_run
+    counts["dry_run"] = dry_run
+    cutoff = time.time() - settings.audit_days * 86400.0
+
+    lock_token: str | None = None
+    if rt.redis is not None:
+        lock_token = await rt.redis.acquire_lock(
+            AUDIT_RETENTION_LOCK,
+            ttl_seconds=rt.settings.redis.lock_ttl_seconds,
+            acquire_timeout_seconds=0.0,
+        )
+        if lock_token is None:
+            logger.info("scheduler: 审计保留期清理全局锁被持有（其他实例在跑），本实例让位")
+            return {**counts, "reason": "locked"}
+
+    renew_task: asyncio.Task[None] | None = None
+    try:
+        if rt.redis is not None and lock_token is not None:
+            renew_task = asyncio.create_task(
+                _renew_lock_heartbeat(
+                    rt.redis,
+                    AUDIT_RETENTION_LOCK,
+                    lock_token,
+                    rt.settings.redis.lock_ttl_seconds,
+                )
+            )
+        if dry_run:
+            logger.info(
+                "audit_retention: [dry-run] 将删除早于 %.1f 天前的审计记录（cutoff=%.0f）",
+                settings.audit_days,
+                cutoff,
+            )
+            return {**counts, "reason": "dry_run", "cutoff": cutoff}
+        if recorder is not None:
+            delete_older = getattr(recorder, "delete_older_than", None)
+            if delete_older is None:
+                logger.warning("scheduler: 当前工具审计后端不支持 delete_older_than，跳过")
+            else:
+                try:
+                    counts["tool_calls"] = int(await delete_older(cutoff))
+                except Exception:
+                    counts["failed"] += 1
+                    logger.warning("scheduler: 工具审计保留期清理失败", exc_info=True)
+        if purge_audit is not None:
+            try:
+                purged = await purge_audit(cutoff)
+                counts["memory_ops"] = int(purged.get("memory_ops", 0))
+                counts["memory_versions"] = int(purged.get("memory_versions", 0))
+            except Exception:
+                counts["failed"] += 1
+                logger.warning("scheduler: 记忆审计保留期清理失败", exc_info=True)
+    finally:
+        if renew_task is not None:
+            renew_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renew_task
+        if lock_token is not None and rt.redis is not None:
+            try:
+                await rt.redis.release_lock(AUDIT_RETENTION_LOCK, lock_token)
+            except Exception:
+                logger.warning(
+                    "scheduler: 审计保留期清理全局锁释放失败（TTL 兜底过期）", exc_info=True
+                )
+    logger.info("scheduler: audit_retention 完成：%s", counts)
+    return counts
+
+
+async def _run_audit_retention(rt: AgentRuntime, params: dict[str, Any]) -> dict[str, Any]:
+    return await run_audit_retention(rt, force_dry_run=bool(params.get("dry_run", False)))
+
+
 register_job_type("noop", _run_noop)
 register_job_type("memory_nightly_capture", _run_memory_nightly_capture)
 register_job_type("miner_batch", _run_miner_batch)
 register_job_type("thread_retention", _run_thread_retention)
+register_job_type("audit_retention", _run_audit_retention)
 
 
 # ─────────────────────────── 调度器 ───────────────────────────

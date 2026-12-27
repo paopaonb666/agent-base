@@ -79,9 +79,38 @@ CREATE TABLE IF NOT EXISTS plan_snapshots (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 """
 
+# outbox 事件表（WP2 条目 23）：业务写与事件同库，WP3 relay 轮询未发布行。
+_OUTBOX_EVENTS_MYSQL = """
+CREATE TABLE IF NOT EXISTS outbox_events (
+  event_id VARCHAR(32) NOT NULL,
+  event_type VARCHAR(64) NOT NULL,
+  payload_json LONGTEXT NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'pending',
+  attempts INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  published_at TIMESTAMP(6) NULL,
+  PRIMARY KEY (event_id),
+  KEY idx_outbox_status (status, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
+
+# 任务消费幂等表（WP2 条目 24）：worker 消费前 INSERT IGNORE 占位。
+_TASK_IDEMPOTENCY_MYSQL = """
+CREATE TABLE IF NOT EXISTS task_idempotency (
+  task_id VARCHAR(128) NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'pending',
+  result_ref VARCHAR(255) NOT NULL DEFAULT '',
+  created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (task_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
+
 _MYSQL_DDLS = (
     _THREAD_INDEX_MYSQL,
     _MESSAGE_NODES_MYSQL,
     _TREE_POINTERS_MYSQL,
     _PLAN_SNAPSHOTS_MYSQL,
+    _OUTBOX_EVENTS_MYSQL,
+    _TASK_IDEMPOTENCY_MYSQL,
 )

@@ -270,6 +270,78 @@ Prometheus 文本格式，主要指标：
 ——线程索引每线程一行，量级小，可接受。**已有数据不会被自动清理**，直到
 这两道闸被显式打开。
 
+checkpoint 表（langgraph 状态库）随线程删除一并清理：`purge_thread_data`
+已包含 checkpoint 清理（WP2 条目 18），无需另写清理任务；生产启用步骤同上，
+先保持 `RETENTION_DRY_RUN=true` 观察日志，再关闭演练。
+
+## 4e. 审计/版本表保留期清理（WP2 条目 19，默认关闭）
+
+工具调用审计（`tool_call_records`）与记忆操作/版本史（`memory_ops`、
+`memory_versions`）只增不减。调度任务 `audit_retention` 按 `created_at`
+删除超过 `RETENTION_AUDIT_DAYS` 天的记录：
+
+| 开关 | 默认 | 含义 |
+| --- | --- | --- |
+| `RETENTION_AUDIT_ENABLED` | `false` | 总闸；关闭时任务只打 warning 不执行 |
+| `RETENTION_AUDIT_DAYS` | `90` | 保留天数（必须 ≥ 1） |
+| `RETENTION_DRY_RUN` | `true` | 与线程保留期共用：只打日志确认范围，不删数据 |
+
+启用步骤：`RETENTION_AUDIT_ENABLED=true` 并保持 `RETENTION_DRY_RUN=true`，
+在 `SCHEDULER_JOBS_JSON` 声明
+`{"name":"audit_retention","type":"audit_retention","schedule":{"daily_at":"03:45"},"params":{}}`；
+确认日志 `audit_retention: [dry-run] 将删除早于 … 天前的审计记录` 后，再设
+`RETENTION_DRY_RUN=false`。多实例经 Redis 全局锁 `lock:audit_retention` 去重
+（抢不到即让位，持锁期间心跳续租）；工具审计与记忆审计各自独立失败，不互相
+阻塞。任务参数 `{"dry_run": true}` 可对单次运行强制只读演练。
+
+## 4f. 慢查询与备份恢复（WP2 条目 20/25）
+
+**慢查询**：`docker-compose.yml` 的 `mysql` 服务已开启
+`--slow_query_log=1 --long_query_time=0.2`，日志写入容器内
+`/var/lib/mysql/slow.log`。排查步骤：
+
+```bash
+docker compose exec mysql cat /var/lib/mysql/slow.log
+docker compose exec mysql mysql -uroot -p -e "SHOW GLOBAL STATUS LIKE 'Slow_queries'"
+```
+
+对慢查询用 `EXPLAIN` 复核执行计划，结论记录到 `docs/plans/`；本机 MySQL 5.7
+或非 compose 部署可在 `my.cnf` 加同样的 `slow_query_log` / `long_query_time`
+参数。
+
+**备份**：每日全量逻辑备份（RPO 24h；需要更低 RPO 时开启 binlog 并保留
+binlog 归档，RPO 可到 ~1 min）：
+
+```bash
+# 方式一：脚本（密码走临时 defaults 文件，gzip 校验，默认保留 7 天）
+MYSQL_HOST=127.0.0.1 MYSQL_USER=root MYSQL_PASSWORD=*** MYSQL_DATABASE=agent_base \
+  scripts/backup_mysql.sh
+
+# 方式二：手工（--single-transaction 对 InnoDB 一致性快照，不锁表）
+mysqldump --single-transaction --quick --routines --triggers --events \
+  --set-gtid-purged=OFF -h 127.0.0.1 -u root -p agent_base | gzip -9 > agent_base-$(date +%F).sql.gz
+
+# 容器内
+docker compose exec mysql sh -c 'mysqldump --single-transaction --routines --triggers --events \
+  --set-gtid-purged=OFF -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' | gzip -9 > agent_base-$(date +%F).sql.gz
+```
+
+**恢复**（恢复到空库验证，演练清单）：
+
+```bash
+mysql -h 127.0.0.1 -u root -p -e "CREATE DATABASE agent_base_restore CHARACTER SET utf8mb4"
+gunzip -c agent_base-YYYY-MM-DD.sql.gz | mysql -h 127.0.0.1 -u root -p agent_base_restore
+# 校验：两条迁移链版本 + 关键表行数
+mysql -h 127.0.0.1 -u root -p agent_base_restore -e \
+  "SELECT * FROM alembic_version; SELECT * FROM alembic_version_memory; \
+   SELECT COUNT(*) FROM thread_index; SELECT COUNT(*) FROM uploaded_files;"
+```
+
+演练清单：① 备份文件 `gzip -t` 通过且大小非零；② 空库恢复成功；③ 两条
+迁移链版本与源库一致；④ 启动应用指向恢复库，`/health` 为 `ok`、能读到一个
+历史线程；⑤ 记录 RTO（恢复耗时）与备份文件保留策略。升级前必须先做一次
+备份（见「升级」）。
+
 ## 5. 数据库迁移（MySQL）
 
 表结构由 Alembic 版本化管理，**两条独立的链**：
@@ -383,7 +455,8 @@ docker compose config --quiet     # 校验语法与变量插值
 docker compose up --build
 ```
 
-- `mysql` 服务：`mysql:8.0`、utf8mb4、健康检查、命名卷 `mysql_data`；
+- `mysql` 服务：`mysql:8.0`、utf8mb4、健康检查、命名卷 `mysql_data`；已开启
+  慢查询日志（`long_query_time=0.2`，见 4f）；
 - `app` 服务：`depends_on` 等 MySQL 健康后启动，先迁移再起服务；
 - `app_data` 卷保留临时文件；
 - 停止：`docker compose down`（加 `-v` 会删除数据卷，慎用）。

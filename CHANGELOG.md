@@ -84,6 +84,39 @@ miner 数据挖掘管线（ADR-014）：五阶段图（规划→发现→抽取�
   `tests/test_filestore.py` 与 `tests/test_miner_continue_endpoint.py`；bench
   结果 `experiments/api_bench/results-p0-after{,2,3}.{json,md}`。
 
+### Changed（中间件 WP2：MySQL 数据层）
+
+- **连接池指标与瞬时错误重试（条目 4/22）**：`mysql_pool.py` 新增池登记表与
+  `render_pool_metrics()`（`mysql_pool_size/freesize/used/maxsize/waiters{pool=...}`，
+  接入 `/metrics`）；`run_with_mysql_retry` 对 1213/1205/2006/2013 做 3 次指数
+  退避（读全重试、写仅重试死锁/锁等待），core 与 memory 的 MySQL 后端接入。
+- **claim 合并与历史分页（条目 9/11/81）**：`claim_or_get_thread_index` 一次
+  往返完成认领并返回 `(row, created)`；`list_nodes` 支持 `after_seq`/`limit`，
+  `GET /threads/{tid}` 支持分页查询参数并返回 `next_cursor`（旧调用方行为不变）。
+- **批量写（条目 12/13/14/110）**：`put_chunks`、`upsert_memories`、`record_ops`
+  改多行 REPLACE/INSERT（每批 ≤200）；`backfill_embeddings` 按批写回；
+  `capture_turn` 每轮收集操作后一次落库。
+- **filestore 列裁剪（条目 16/85）**：`_SELECT_META`/`_SELECT_TEXT`/`_SELECT_FULL`
+  拆分，`get_many(mode=...)` 默认 META，附件注入用 FULL、预览用 TEXT、
+  `list_for_user` 用 META；`routes/files.py` 与 `routes/agents.py` 透传。
+- **outbox 与任务幂等表（条目 23/24/140）**：新增迁移
+  `0012_middleware_tables`（`outbox_events`、`task_idempotency`）与
+  `ddl.py` 运行时 DDL；`CoreStore` 新增 outbox / task_idempotency 方法
+  （MySQL 与内存后端），为 WP3 事件总线与消费幂等做准备。
+- **审计/版本表保留期（条目 19）**：`scheduler.run_audit_retention` 任务
+  （`RETENTION_AUDIT_ENABLED=false` 默认关闭、`RETENTION_DRY_RUN=true` 演练、
+  Redis 锁 `lock:audit_retention`），清理 `tool_call_records` / `memory_ops` /
+  `memory_versions`；`toollog` 新增 `delete_older_than`。
+- **请求链路（条目 78/86/90）**：记忆三段上下文并行组装（保持注入顺序与
+  各自降级）；请求体上限按端点（默认 10MB、上传 50MB、invoke/continue/resume
+  1MB）；`LLM_MAX_CONCURRENCY`（默认 2）接入 `ResilientLLM`（与
+  `LLM_FAST_CONCURRENCY` 取较小值）。
+- **运维（条目 20/25）**：compose MySQL 开启慢查询日志（`long_query_time=0.2`）；
+  `docs/deployment.md` 补慢查询、备份恢复演练与审计保留期；新增
+  `scripts/backup_mysql.sh`。
+- 新增测试 `tests/test_middleware_wp2.py`；bench 结果
+  `experiments/api_bench/results-wp2-after.{json,md}`。
+
 ### Changed（perf：嵌入查询缓存）
 
 - 记忆包 `CachedEmbedding`（0.2.1）：查询侧的单条 embedding 调用（召回 /

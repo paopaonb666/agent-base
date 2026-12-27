@@ -103,6 +103,8 @@ class ToolCallRecorder(Protocol):
 
     async def list_recent(self, *, since_ts: float, limit: int = 5000) -> list[dict[str, Any]]: ...
 
+    async def delete_older_than(self, cutoff: float) -> int: ...
+
 
 class MemoryToolCallRecorder:
     """进程内环形缓冲；memory 后端（重启即丢）与测试用。"""
@@ -127,6 +129,14 @@ class MemoryToolCallRecorder:
                 {**r.as_dict(), "created_at": ts} for r, ts in self._records if ts >= since_ts
             ]
         return matched[-limit:]
+
+    async def delete_older_than(self, cutoff: float) -> int:
+        with self._lock:
+            kept = [(r, ts) for r, ts in self._records if ts >= cutoff]
+            removed = len(self._records) - len(kept)
+            self._records.clear()
+            self._records.extend(kept)
+        return removed
 
 
 class MySqlToolCallRecorder:
@@ -256,6 +266,22 @@ class MySqlToolCallRecorder:
                 }
                 for r in reversed(rows)
             ]
+        finally:
+            self._pool_handle.release(conn)
+
+    async def delete_older_than(self, cutoff: float) -> int:
+        """删除早于 ``cutoff``（epoch 秒）的审计记录（WP2 条目 19）。"""
+        conn = await self._acquire_conn()
+        try:
+            async with conn.cursor() as cur:
+                if not self._table_ready:
+                    await cur.execute(_MYSQL_DDL)
+                    self._table_ready = True
+                await cur.execute(
+                    "DELETE FROM tool_call_records WHERE created_at < FROM_UNIXTIME(%s)",
+                    (cutoff,),
+                )
+                return int(cur.rowcount or 0)
         finally:
             self._pool_handle.release(conn)
 
