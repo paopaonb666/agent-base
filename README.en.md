@@ -1,5 +1,11 @@
 # agent-base
 
+> **This repository is frozen as a reference implementation (reference only).**
+> No new features are accepted; the canonical implementation is
+> [`paopaonb666/agent-base-java`](https://github.com/paopaonb666/agent-base-java).
+> Only security and blocking bug fixes are accepted; see
+> [`docs/frozen-policy.md`](docs/frozen-policy.md) for details.
+
 [![CI](https://github.com/paopaonb666/agent-base/actions/workflows/ci.yml/badge.svg)](https://github.com/paopaonb666/agent-base/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)

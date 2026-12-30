@@ -1,5 +1,9 @@
 # agent-base
 
+> **本仓库已冻结为对照实现（reference only）**：不再新增功能；规范源见
+> [`paopaonb666/agent-base-java`](https://github.com/paopaonb666/agent-base-java)。
+> 仅接受安全修复与阻断性缺陷修复；冻结口径见 [`docs/frozen-policy.md`](docs/frozen-policy.md)。
+
 [![CI](https://github.com/paopaonb666/agent-base/actions/workflows/ci.yml/badge.svg)](https://github.com/paopaonb666/agent-base/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
